@@ -39,7 +39,7 @@ The design is modeled on [Slippi's `.slp` format](https://github.com/project-sli
 
 Every `.rmgr` file always contains the **core** event set: `MatchStart` (player names, port slot types), `InputFrame` (controller state, one per seated port per frame), and `MatchEnd` (final frame count, end reason). This is deliberately close to a `.krec`-equivalent recording — enough to know who played, on which ports, and what they pressed, for *any* N64 title, whether or not this recorder has ever heard of it.
 
-A file *additionally* contains a **game-family extension** event set when `FileHeader.gameFamily` is non-empty — i.e. when this recorder specifically knows how to read that title's memory layout. Right now exactly one family is defined, `smash64` (§5), covering Smash Remix today; support for vanilla SSB64 and 19XXTE is forthcoming. A future family (e.g. Mario Kart 64) would define its own, entirely separate extension event set under its own `gameFamily` string — it would never carry Smash-only fields like `damagePercent` or `stocksRemaining`, the same way `smash64` files never carry fields a future racing-game family would need.
+A file *additionally* contains a **game-family extension** event set when `FileHeader.gameFamily` is non-empty — i.e. when this recorder specifically knows how to read that title's memory layout. Right now exactly one family is defined, `smash64` (§5), covering Smash Remix, vanilla SSB64 (US and JP), and 19XXTE 1.6 (US and JP). A future family (e.g. Mario Kart 64) would define its own, entirely separate extension event set under its own `gameFamily` string — it would never carry Smash-only fields like `damagePercent` or `stocksRemaining`, the same way `smash64` files never carry fields a future racing-game family would need.
 
 `gameFamily` is a coarser identity than `goodName` (§3.2): `goodName` pins down the exact ROM build a file came from; `gameFamily` tells a reader which extension event *definitions* apply, without that reader needing to maintain its own list of every `goodName` string that has ever meant "this is Smash." A new Smash Remix build is automatically readable by any tool that already understands `gameFamily == "smash64"`, with zero changes to that tool, the moment its recorder starts stamping that family string.
 
@@ -172,7 +172,18 @@ Final per-port results (e.g. Smash's stocks-remaining placements) are not a univ
 
 ## 5. `smash64` game-family extension events
 
-Present only when `FileHeader.gameFamily == "smash64"`. Covers Smash Remix today; the events below are `smash64` family version `1`.
+Present only when `FileHeader.gameFamily == "smash64"`. The events below are `smash64` family version `1` (`FileHeader.familyVersion == 1`).
+
+**Recognized builds.** Besides Smash Remix 2.0.1 (`goodName == "SmashRemix2.0.1"`, matched via mupen64plus's ROM database), the recorder recognizes Super Smash Bros. (U) v1.0 (`goodName == "Smash64US"`), 19XXTE 1.6 (`goodName == "19XXTE1.6"`), vanilla JP (`NALJ`, `goodName == "Smash64JP"`), and 19XXTE-JP 1.6 (`goodName == "19XXTEJP1.6"`, built from 19XX `master`, which upstream calls not fully tested). These four are matched by internal ROM header name + CRC1/CRC2 rather than the mupen64plus database. All five builds share `familyVersion == 1` and the exact same event layouts (§3.2), with these differences for vanilla and 19XXTE:
+
+- `MatchSettings` is the same size (75 bytes), but the 39 Remix `Toggles.asm` fields are always `0` (not applicable; see §3.2).
+- Salty Runback does not exist, so a match only ends via `game_status == 5` (or abort/reset).
+- `gameType` is the raw byte (vanilla stock-only is `2`, not Remix's forced `3`); don't infer stock mode from it.
+- Combo fields keep the same addresses but use vanilla combo rules (no Remix `Combo.asm` chain extension). Character IDs are `0x00`-`0x1B`, stage IDs `0x00`-`0x10`. On 19XXTE, stage `0x0E` is labeled "Battlefield" (Duel Zone in vanilla).
+- 19XXTE's handicap hook (starting stocks = handicap − 1) and its `Stages.frozen_mode` flag (`0x8038D7A8`) are not recorded yet.
+- On the JP releases (`Smash64JP`, `19XXTEJP1.6`), seven absolute addresses (screen, reset flag, match info pointer, RNG seed, GObj link table, Whispy) differ from US while all struct offsets are identical. JP gameplay constants differ from US by design (e.g. reflect multiplier 1.5 vs 1.8), so `goodName` tells a reader which ruleset the match was played under.
+
+None of the vanilla/19XXTE addresses have been validated against a live emulator run yet — they are derived from the decomp and the 19XX source (`ram-map-vanilla-us.md`, `ram-map-19xxte-1.6.md`, `ram-map-vanilla-jp.md`, `ram-map-19xxte-jp.md`).
 
 ### 5.0 Event Payloads — code `0x01`
 
