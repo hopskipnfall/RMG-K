@@ -11,6 +11,7 @@
 #define MAINWINDOW_HPP
 
 #include "Thread/EmulationThread.hpp"
+#include "MainWindowChrome.hpp"
 #include "EventFilter.hpp"
 #include "RaphnetWarningPolicy.hpp"
 #include "ControllerStartupNotice.hpp"
@@ -28,6 +29,7 @@
 #include "Dialog/Netplay/NetplaySessionDialog.hpp"
 #include "Dialog/Lobby/RollbackLobbyDialog.hpp"
 #include "KailleraSessionManager.hpp"
+#include "StreamViewer/StreamViewerProtocol.hpp"
 #endif // NETPLAY
 #include "Dialog/LogDialog.hpp"
 
@@ -54,6 +56,10 @@ class QTimer;
 
 namespace UserInterface
 {
+#ifdef NETPLAY
+class StreamViewerClient;
+#endif // NETPLAY
+
 class MainWindow : public QMainWindow, private Ui::MainWindow
 {
     Q_OBJECT
@@ -66,6 +72,10 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     void OpenROM(QString file, QString disk, bool fullscreen, bool quitAfterEmulation, int stateSlot);
 #ifdef NETPLAY
     QString ResolveKailleraRomByName(QString gameName);
+    // Makes this a live replay viewer window (--stream-viewer): it plays the
+    // one stream the main window sends down the named pipe, with a window
+    // stripped to watching. Call before Init.
+    void SetStreamViewer(const QString& serverName, const QByteArray& token);
 #endif
 
   private:
@@ -93,6 +103,21 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     EventFilter *ui_EventFilter                    = nullptr;
     InputMethodFilter *ui_InputMethodFilter        = nullptr;
     QLabel *ui_StatusBar_Label                     = nullptr;
+
+    // The header band in the toolbar, the game count and the plugin links
+    // in the status bar (MainWindowChrome). A viewer window has none.
+    MainHeader *ui_MainHeader                      = nullptr;
+    QLabel *ui_StatusBar_GameCount                 = nullptr;
+    PluginLinks *ui_PluginLinks                    = nullptr;
+    int ui_ChromeStyledDark                        = -1;
+    void configureChrome(void);
+    void applyChromeStyle(void);
+    void updatePluginLinks(bool inEmulation);
+
+    // Last played: set when a game of this PC's own starts (not a replay,
+    // nor a live replay), recorded once it runs and again when it ends.
+    bool    ui_PlayHistoryPending = false;
+    QString ui_PlayHistoryMd5;
 
     QByteArray ui_Geometry;
     bool ui_Geometry_Maximized = false;
@@ -215,6 +240,8 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     int     ui_SpectateRateLastBehind = 0;  // "behind" at the last rate sample
     qint64  ui_SpectateRateLastMs     = 0;  // wall-clock of the last rate sample
     QString ui_SpectateSavedTitle;          // window title to restore after catch-up (bar lives in the title while headless)
+    // What the lobby's Watching strip was last told about this stream.
+    int     ui_SpectateReportedState = -1;
     // Lazily creates rollbackLobbyDialog and wires its signals (once).
     void ensureRollbackLobbyDialog();
     // Creates the KailleraSessionManager + callback wiring if absent. Shared by
@@ -223,6 +250,43 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     // Lobby spectate lifecycle.
     void stopLobbySpectate();
     void cleanupLobbySpectateSession();
+    // Where a live replay comes from: the lobby window, or (in a viewer
+    // window) the main window's pipe. These tell it what the shared playback
+    // code above did.
+    void reportSpectateState(StreamViewer::State state);
+    void reportSpectateStopped();
+    void reportSpectateError(const QString& title, const QString& text);
+    // The catch-up bar: the main window writes it in its title (the overlay
+    // can't draw while the game runs headless); a viewer window keeps its
+    // title, which the taskbar and capture tools know it by.
+    void showSpectateProgress(const QString& text);
+    void clearSpectateProgress();
+    // The main window's watch's sound, for the lobby's Watching strip.
+    void reportSpectateMuted();
+
+    // ── Live replay viewer window (MainWindowStreamViewer.cpp) ──
+    StreamViewerClient* ui_StreamViewer = nullptr; // set in a viewer window only
+    QString ui_StreamViewerServer;
+    QByteArray ui_StreamViewerToken;
+    QString ui_StreamViewerTitle;
+    // A sound state asked for before the game ran (the main window's start
+    // muted, or the switch); the game takes it once its audio is up.
+    bool    ui_StreamViewerMutePending = false;
+    bool    ui_StreamViewerMuted = false;       // what the Mute button says
+    bool    ui_StreamViewerClosing = false;
+    QLabel* ui_StreamViewerPage = nullptr;   // what shows before the game, and after it
+    QLabel* ui_StreamViewerStatus = nullptr; // the toolbar's catch-up progress
+    QAction* action_StreamViewer_Mute = nullptr;
+    QAction* action_StreamViewer_Close = nullptr;
+    void configureStreamViewerUI(void);
+    void connectStreamViewer(void);
+    void showStreamViewerPage(const QString& text);
+    void updateStreamViewerTitle(void);
+    void applyStreamViewerMute(void);
+    void setStreamViewerMuted(bool muted);
+    void raiseStreamViewer(void);
+    // Ends the window: now, or after showing why for a moment.
+    void closeStreamViewer(const QString& message = QString());
     struct PendingLocalChatEcho
     {
         QString message;
@@ -230,6 +294,10 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     };
     std::deque<PendingLocalChatEcho> ui_PendingLocalChatEchoes;
 #endif // NETPLAY
+
+    // A live replay viewer window (see SetStreamViewer); always false
+    // without netplay.
+    bool isStreamViewer(void) const;
 
     // Opens the Kaillera launcher; initialTab >= 0 jumps to that tab
     // (0=Server delay, 1=Peer to Peer), -1 uses the persisted last tab.
@@ -293,6 +361,7 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
   protected:
     void showEvent(QShowEvent *event) Q_DECL_OVERRIDE;
     void timerEvent(QTimerEvent *event) Q_DECL_OVERRIDE;
+    void changeEvent(QEvent *event) Q_DECL_OVERRIDE;
 
   private slots:
     void on_EventFilter_KeyPressed(QKeyEvent *event);

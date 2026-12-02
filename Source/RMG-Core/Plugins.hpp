@@ -47,6 +47,11 @@ bool CoreApplyRomPluginSettings(void);
 // hooked and ready for emulation
 bool CoreArePluginsReady(void);
 
+// retrieves the file and name of the currently
+// loaded plugin of given type, returns false
+// when none is loaded
+bool CorePluginsGetCurrent(CorePluginType type, CorePlugin& plugin);
+
 // returns wether the currently used plugin
 // of given type has a config GUI
 bool CorePluginsHasConfig(CorePluginType type);
@@ -55,10 +60,13 @@ bool CorePluginsHasConfig(CorePluginType type);
 // used plugin of given type
 bool CorePluginsOpenConfig(CorePluginType type, void* parent = nullptr);
 
-// Runs the frontend's binding editor through the active USB plugin's device
-// handoff and settings reload, without pausing or replacing the running plugin.
+// Runs the frontend's binding editor through the active plugin. The dialog
+// receives a raw adapter state reader when the native GameCube plugin is active.
+struct GameCubeAdapterControllerState;
+using ReadGameCubeControllerState = void (*)(int port, GameCubeAdapterControllerState& state);
+using ShowLiveInputDialog = void (*)(void* context, ReadGameCubeControllerState readGameCubeState);
 bool CorePluginsCanConfigureInputLive(void);
-bool CorePluginsConfigureInputLive(void (*showDialog)(void*), void* context);
+bool CorePluginsConfigureInputLive(ShowLiveInputDialog showDialog, void* context);
 
 // returns wether the currently used plugin
 // of the given type has a ROM config GUI
@@ -101,8 +109,13 @@ bool CorePluginsSetGfxVulkanOverlay(const RmgkVulkanOverlayHooks* hooks);
 // plugin use the shared interrupt timing.
 bool CorePluginsApplyNetplayMode(bool synced);
 
-// -1: unavailable, 0: no valid response, 1: normal/checking, 2: slow USB.
-int CoreGetRaphnetHealth(void);
+// Whether the loaded graphics plugin writes RDRAM only with the CPU, inside its
+// plugin calls, so the core's RDRAM write tracking (rollback delta saves) sees
+// every write. False for plugins it doesn't know.
+bool CorePluginsGfxRdramWritesTracked(void);
+
+bool CoreRaphnetAutoUsesCache(void);
+bool CoreHasRaphnetLatencyWarning(void);
 using RaphnetHintCallback = void (*)(std::uint64_t, unsigned int, unsigned int);
 using RaphnetArmHint = void (*)(std::uint64_t, unsigned int, RaphnetHintCallback);
 RaphnetArmHint CoreGetRaphnetArmHint();

@@ -22,6 +22,8 @@
 #include "m64p/PluginApi.hpp"
 #include "m64p/Api.hpp"
 
+#include <3rdParty/mupen64plus-input-raphnetraw/src/polling_health.h>
+
 #include <filesystem>
 #include <algorithm>
 #include <stdexcept>
@@ -37,7 +39,8 @@
 static m64p::PluginApi l_Plugins[4];
 static std::string     l_PluginFiles[4];
 static char l_PluginContext[4][20];
-static std::atomic<int> l_RaphnetHealth{-1};
+static std::atomic<CoreLibraryHandle> l_LiveInputConfigHandle{nullptr};
+static std::atomic<int> l_RaphnetHealth{0};
 static std::atomic<int> l_RaphnetMonitorPauseDepth{0};
 static void raphnet_health_changed(int state) { l_RaphnetHealth.store(state); }
 
@@ -213,7 +216,7 @@ static bool apply_plugin_settings(const std::array<std::string, 4>& pluginSettin
 
         if (settingValue != l_PluginFiles[i])
         {
-            if (pluginType == CorePluginType::Input) l_RaphnetHealth.store(-1);
+            if (pluginType == CorePluginType::Input) l_RaphnetHealth.store(0);
             m64p::PluginApi& plugin = l_Plugins[i];
 
             // shutdown plugin when hooked
@@ -232,7 +235,11 @@ static bool apply_plugin_settings(const std::array<std::string, 4>& pluginSettin
 
                 // reset plugin
                 plugin.Unhook();
-                if (pluginType == CorePluginType::Input) l_RaphnetHealth.store(-1);
+                if (pluginType == CorePluginType::Input)
+                {
+                    l_LiveInputConfigHandle.store(nullptr);
+                    l_RaphnetHealth.store(0);
+                }
             }
 
             // ensure library file exists
@@ -300,6 +307,8 @@ static bool apply_plugin_settings(const std::array<std::string, 4>& pluginSettin
             }
 
             if (pluginType == CorePluginType::Input) {
+                if (CoreGetLibrarySymbol(handle, "RMGInputConfigureLive"))
+                    l_LiveInputConfigHandle.store(handle);
                 using SetHealthCallback = void (*)(void (*)(int));
                 auto setCallback = reinterpret_cast<SetHealthCallback>(
                     CoreGetLibrarySymbol(handle, "RaphnetSetHealthCallback"));
@@ -503,6 +512,26 @@ CORE_EXPORT bool CoreArePluginsReady(void)
     return true;
 }
 
+CORE_EXPORT bool CorePluginsGetCurrent(CorePluginType type, CorePlugin& plugin)
+{
+    if (static_cast<int>(type) < 1 ||
+        static_cast<int>(type) > 4)
+    {
+        return false;
+    }
+
+    m64p::PluginApi& api = get_plugin(type);
+    const std::string& file = l_PluginFiles[static_cast<int>(type) - 1];
+    if (!api.IsHooked() || file.empty())
+    {
+        return false;
+    }
+
+    const std::string fileName = std::filesystem::path(file).filename().string();
+    plugin = {fileName, get_plugin_name(api, fileName), type};
+    return true;
+}
+
 CORE_EXPORT bool CorePluginsHasConfig(CorePluginType type)
 {
     std::string error;
@@ -622,7 +651,11 @@ CORE_EXPORT bool CorePluginsShutdown(void)
 
             // reset plugin
             plugin->Unhook();
-            if (static_cast<CorePluginType>(i + 1) == CorePluginType::Input) l_RaphnetHealth.store(-1);
+            if (static_cast<CorePluginType>(i + 1) == CorePluginType::Input)
+            {
+                l_LiveInputConfigHandle.store(nullptr);
+                l_RaphnetHealth.store(0);
+            }
         }
     }
 
@@ -651,34 +684,46 @@ RaphnetArmPadSamples CoreGetRaphnetArmPadSamples()
 }
 
 // The UI reads a core-owned atomic, never a possibly unloading plugin handle.
-CORE_EXPORT int CoreGetRaphnetHealth(void)
+CORE_EXPORT bool CoreRaphnetAutoUsesCache(void)
 {
-    return l_RaphnetHealth.load();
+    return (l_RaphnetHealth.load() & RAPHNET_HEALTH_AUTO_CACHED) != 0;
+}
+
+CORE_EXPORT bool CoreHasRaphnetLatencyWarning(void)
+{
+    return (l_RaphnetHealth.load() & RAPHNET_HEALTH_LATENCY_WARNING) != 0;
 }
 
 using ConfigureInputLive = m64p_error (CALL *)(void (*)(void*), void*);
 
-static ConfigureInputLive get_live_input_config(void)
-{
-    auto& plugin = get_plugin(CorePluginType::Input);
-    return plugin.IsHooked() ? reinterpret_cast<ConfigureInputLive>(
-        CoreGetLibrarySymbol(plugin.GetHandle(), "RMGInputConfigureLive")) : nullptr;
-}
-
 CORE_EXPORT bool CorePluginsCanConfigureInputLive(void)
 {
-    return get_live_input_config() != nullptr;
+    return l_LiveInputConfigHandle.load() != nullptr;
 }
 
-CORE_EXPORT bool CorePluginsConfigureInputLive(void (*showDialog)(void*), void* context)
+CORE_EXPORT bool CorePluginsConfigureInputLive(ShowLiveInputDialog showDialog, void* context)
 {
-    const auto configure = get_live_input_config();
-    if (!configure || !showDialog)
+    // Resolve both functions from one handle. Plugin libraries stay loaded
+    // when a ROM ends and the core restores the globally selected plugin.
+    const auto handle = l_LiveInputConfigHandle.load();
+    if (!handle || !showDialog)
     {
         CoreSetError("The active input plugin does not support live binding configuration.");
         return false;
     }
-    const m64p_error result = configure(showDialog, context);
+    const auto configure = std::bit_cast<ConfigureInputLive>(CoreGetLibrarySymbol(handle, "RMGInputConfigureLive"));
+    struct DialogContext
+    {
+        ShowLiveInputDialog showDialog;
+        void* context;
+        ReadGameCubeControllerState readGameCubeState;
+    } dialog{showDialog, context, std::bit_cast<ReadGameCubeControllerState>(
+        CoreGetLibrarySymbol(handle, "RMGGameCubeReadControllerState"))};
+    const m64p_error result = configure([](void* data)
+    {
+        const auto& config = *static_cast<DialogContext*>(data);
+        config.showDialog(config.context, config.readGameCubeState);
+    }, &dialog);
     if (result != M64ERR_SUCCESS)
         CoreSetError("Live input configuration failed: " + std::string(m64p::Core.ErrorMessage(result)));
     return result == M64ERR_SUCCESS;
@@ -737,6 +782,17 @@ CORE_EXPORT bool CorePluginsSetGfxSkipHiddenRendering(bool skip)
     }
     setSkipRendering(skip ? 1 : 0);
     return true;
+}
+
+CORE_EXPORT bool CorePluginsGfxRdramWritesTracked(void)
+{
+    // GLideN64 writes RDRAM (frame buffer copies) with the CPU inside its plugin
+    // calls, and so does angrylion-rdp-plus, whose worker threads finish before
+    // its call returns. ParaLLEl-RDP hands RDRAM to Vulkan and the GPU writes it.
+    const std::string gfxFile = std::filesystem::path(
+        l_PluginFiles[static_cast<int>(CorePluginType::Gfx) - 1]).filename().string();
+    return gfxFile.find("GLideN64") != std::string::npos ||
+           gfxFile.find("angrylion") != std::string::npos;
 }
 
 CORE_EXPORT bool CorePluginsApplyNetplayMode(bool synced)

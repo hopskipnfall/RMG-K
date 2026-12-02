@@ -275,7 +275,8 @@ public:
 
 signals:
     void watchRequested(quint64 roomId);
-    void stopWatchingRequested();
+    void watchInWindowRequested(quint64 roomId);
+    void stopWatchingRequested(quint64 roomId);
     void joinRequested(quint64 roomId);
     void contextMenuRequested(quint64 roomId, const QPoint& globalPos);
     void playerMenuRequested(const QString& name, const QPoint& globalPos);
@@ -283,13 +284,49 @@ signals:
 protected:
     bool canWatch() const
     {
-        return m_view.matchId != 0 && m_view.hasRom && !m_view.inRoom && !m_view.watching;
+        return m_view.matchId != 0 && m_view.hasRom && !m_view.inRoom && !m_view.watching && !m_view.mine;
+    }
+
+    // A window of its own can open from inside a room, or beside a game; never
+    // on this client's own match.
+    bool canWatchInWindow() const
+    {
+        return m_view.matchId != 0 && m_view.hasRom && !m_view.mine;
+    }
+
+    // Watch's own way in (kWatchOpensViewerWindow): a window, or the main window.
+    bool canWatchByDefault() const
+    {
+        return kWatchOpensViewerWindow ? canWatchInWindow() : canWatch();
+    }
+
+    // The button beside Watch, there only while Watch plays in the main window.
+    bool showsWindowButton() const
+    {
+        return !kWatchOpensViewerWindow && canWatchInWindow();
+    }
+
+    // The main window shows a live replay, this one or another.
+    bool watchingHere() const
+    {
+        return (m_view.watching && !m_view.watchingInWindow) || m_view.watchingOther;
     }
 
     bool canJoin() const
     {
         return m_view.openSeats > 0 && m_view.openSeats >= m_view.seatsNeeded && m_view.hasRom && !m_view.inRoom &&
-               !m_view.watching && !m_view.watchingOther;
+               !watchingHere();
+    }
+
+    // The button beside Watch that opens the match in a window of its own.
+    void applyWindowButton(IconButton* button) const
+    {
+        button->setVisible(showsWindowButton());
+        button->setToolTip(m_view.watchingInWindow
+            ? tr("Bring its window to the front")
+            : tr("Watch in a new window (Ctrl+double-click)"));
+        // An icon alone says nothing to a screen reader.
+        button->setAccessibleName(button->toolTip());
     }
 
     // The watch button's face for this match's state, shared so the row and the
@@ -318,7 +355,20 @@ protected:
         {
             button->setText(tr("Stop"));
             button->setIconName(QStringLiteral("stop-fill"));
-            button->setToolTip(tr("Stop watching this match."));
+            button->setToolTip(m_view.watchingInWindow ? tr("Stop watching this match and close its window.")
+                                                       : tr("Stop watching this match."));
+        }
+        else if (m_view.mine)
+        {
+            button->setText(tr("Watch"));
+            button->setEnabled(false);
+            button->setToolTip(tr("You're in this match."));
+        }
+        else if (kWatchOpensViewerWindow)
+        {
+            // A window of its own opens from a room too, and beside another watch.
+            button->setText(tr("Watch"));
+            button->setToolTip(tr("Watch in a window of its own. Right-click the match to watch it in the main window instead."));
         }
         else if (m_view.inRoom)
         {
@@ -358,7 +408,7 @@ protected:
     void onWatchClicked()
     {
         if (m_view.watching)
-            emit stopWatchingRequested();
+            emit stopWatchingRequested(m_view.roomId);
         else
             emit watchRequested(m_view.roomId);
     }
@@ -380,8 +430,36 @@ protected:
 
     void mouseDoubleClickEvent(QMouseEvent* event) override
     {
-        if (event->button() == Qt::LeftButton && canWatch())
+        if (event->button() != Qt::LeftButton)
+            return;
+        // Ctrl opens a window of its own. A match already being watched
+        // brings its window forward, wherever that is.
+        if ((event->modifiers() & Qt::ControlModifier) && canWatchInWindow())
+            emit watchInWindowRequested(m_view.roomId);
+        else if (canWatchByDefault() || (m_view.watching && canWatchInWindow()))
             emit watchRequested(m_view.roomId);
+    }
+
+    // Taken, so the release that opens the window comes here too.
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::MiddleButton)
+        {
+            event->accept();
+            return;
+        }
+        QFrame::mousePressEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::MiddleButton && canWatchInWindow() &&
+            rect().contains(event->position().toPoint()))
+        {
+            emit watchInWindowRequested(m_view.roomId);
+            return;
+        }
+        QFrame::mouseReleaseEvent(event);
     }
 
     void contextMenuEvent(QContextMenuEvent* event) override
@@ -451,8 +529,7 @@ public:
         meta->setContentsMargins(0, 0, 0, 0);
         meta->setSpacing(2);
         m_time = new QLabel(m_meta);
-        m_time->setFont(LobbyTheme::pixelFont(11));
-        centerDisplayCaps(m_time);
+        m_time->setFont(LobbyTheme::uiFont(12, QFont::Bold));
         m_time->setProperty("role", "heading");
         m_time->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         meta->addWidget(m_time);
@@ -484,6 +561,14 @@ public:
         m_watch->setButtonSize(LobbyButton::Size::Small);
         m_watch->setMinimumWidth(widestWatchFace(m_watch));
         actions->addWidget(m_watch);
+        m_watchWindow = new IconButton(QStringLiteral("external-link-line"), 22, this);
+        m_watchWindow->setObjectName("MatchWatchWindowButton");
+        // Kept in the layout while hidden, so the columns still line up; not
+        // when Watch opens a window itself, and the button never shows.
+        QSizePolicy windowPolicy = m_watchWindow->sizePolicy();
+        windowPolicy.setRetainSizeWhenHidden(!kWatchOpensViewerWindow);
+        m_watchWindow->setSizePolicy(windowPolicy);
+        actions->addWidget(m_watchWindow);
         m_more = new IconButton(QStringLiteral("arrow-right-s-line"), 22, this);
         m_more->setObjectName("MatchMoreButton");
         m_more->setToolTip(tr("Show details"));
@@ -530,6 +615,10 @@ public:
             button->setVisible(false);
             gameLine->addWidget(button);
         }
+        m_hoverWatchWindow = new IconButton(QStringLiteral("external-link-line"), 22, m_compactGameBox);
+        m_hoverWatchWindow->setObjectName("MatchHoverWatchWindowButton");
+        m_hoverWatchWindow->setVisible(false);
+        gameLine->addWidget(m_hoverWatchWindow);
         m_compactSeats = new ElidedLabel(Role::Ok, m_compactGameBox);
         m_compactSeats->setFont(LobbyTheme::uiFont(11, QFont::DemiBold));
         m_compactSeats->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
@@ -540,8 +629,7 @@ public:
         compactMeta->setContentsMargins(0, 0, 0, 0);
         compactMeta->setSpacing(3);
         m_compactTime = new QLabel(m_compactMeta);
-        m_compactTime->setFont(LobbyTheme::pixelFont(11));
-        centerDisplayCaps(m_compactTime);
+        m_compactTime->setFont(LobbyTheme::uiFont(12, QFont::Bold));
         m_compactTime->setProperty("role", "heading");
         compactMeta->addWidget(m_compactTime);
         compactMeta->addSpacing(7);
@@ -605,8 +693,10 @@ public:
         m_details->setVisible(false);
 
         connect(m_watch, &QPushButton::clicked, this, [this]() { onWatchClicked(); });
+        connect(m_watchWindow, &QToolButton::clicked, this, [this]() { emit watchInWindowRequested(m_view.roomId); });
         connect(m_join, &QPushButton::clicked, this, [this]() { emit joinRequested(m_view.roomId); });
         connect(m_hoverWatch, &QPushButton::clicked, m_watch, &QPushButton::click);
+        connect(m_hoverWatchWindow, &QToolButton::clicked, m_watchWindow, &QToolButton::click);
         connect(m_hoverJoin, &QPushButton::clicked, m_join, &QPushButton::click);
         connect(m_more, &QToolButton::clicked, this, [this]() { emit toggled(m_view.roomId); });
         connect(m_compactMore, &QToolButton::clicked, this, [this]() { emit toggled(m_view.roomId); });
@@ -640,6 +730,9 @@ public:
         updateDuration();
 
         applyWatchButton(m_watch);
+        applyWindowButton(m_watchWindow);
+        m_hoverWatchWindow->setToolTip(m_watchWindow->toolTip());
+        m_hoverWatchWindow->setAccessibleName(m_watchWindow->toolTip());
         m_join->setVisible(joinable);
         applyDim();
 
@@ -768,7 +861,9 @@ protected:
     // The minimal list opens a row only from its chevron.
     void mousePressEvent(QMouseEvent* event) override
     {
-        if (event->button() == Qt::LeftButton && !m_minimal)
+        if (event->button() == Qt::MiddleButton)
+            LiveMatchBase::mousePressEvent(event);
+        else if (event->button() == Qt::LeftButton && !m_minimal)
             emit toggled(m_view.roomId);
     }
 
@@ -834,6 +929,7 @@ private:
         const bool hovered = m_minimal && !m_expanded && underMouse();
         const bool watch = !m_watch->isHidden() && m_watch->isEnabled();
         m_hoverWatch->setVisible(hovered && watch);
+        m_hoverWatchWindow->setVisible(hovered && showsWindowButton());
         m_hoverJoin->setVisible(hovered && !watch && canJoin());
     }
 
@@ -854,6 +950,7 @@ private:
     ElidedLabel* m_viewers = nullptr;
     LobbyButton* m_join = nullptr;
     LobbyButton* m_watch = nullptr;
+    IconButton* m_watchWindow = nullptr;
     IconButton* m_more = nullptr;
     QWidget* m_details = nullptr;
     DetailLine m_lines[4];
@@ -866,6 +963,7 @@ private:
     ElidedLabel* m_compactGame = nullptr;
     LobbyButton* m_hoverJoin = nullptr;
     LobbyButton* m_hoverWatch = nullptr;
+    IconButton* m_hoverWatchWindow = nullptr;
     ElidedLabel* m_compactSeats = nullptr;
     QWidget* m_compactMeta = nullptr;
     QLabel* m_compactTime = nullptr;
@@ -924,17 +1022,24 @@ public:
         stats->addWidget(m_viewers);
         stats->addSpacing(10);
         m_time = new QLabel(this);
-        m_time->setFont(LobbyTheme::pixelFont(13));
-        centerDisplayCaps(m_time);
+        m_time->setFont(LobbyTheme::uiFont(13, QFont::Bold));
         stats->addWidget(m_time);
         right->addLayout(stats);
         m_watch = new LobbyButton(tr("Watch"), LobbyButton::Kind::Secondary, this);
         m_watch->setObjectName("MatchWatchButton");
         m_watch->setButtonSize(LobbyButton::Size::Medium);
-        right->addWidget(m_watch, 0, Qt::AlignRight);
+        m_watchWindow = new IconButton(QStringLiteral("external-link-line"), 28, this);
+        m_watchWindow->setObjectName("MatchWatchWindowButton");
+        auto* buttons = new QHBoxLayout;
+        buttons->setSpacing(6);
+        buttons->addStretch(1);
+        buttons->addWidget(m_watchWindow);
+        buttons->addWidget(m_watch);
+        right->addLayout(buttons);
         outer->addLayout(right);
 
         connect(m_watch, &QPushButton::clicked, this, [this]() { onWatchClicked(); });
+        connect(m_watchWindow, &QToolButton::clicked, this, [this]() { emit watchInWindowRequested(m_view.roomId); });
     }
 
     void apply(const LiveMatchView& view) override
@@ -954,6 +1059,7 @@ public:
         m_viewers->setText(tr("%1 watching").arg(view.viewers));
         updateDuration();
         applyWatchButton(m_watch);
+        applyWindowButton(m_watchWindow);
     }
 
     void updateDuration() override
@@ -989,7 +1095,7 @@ protected:
         QColor border = t.line;
         if (m_view.watching)
             border = t.stateWatch;
-        else if (underMouse() && canWatch())
+        else if (underMouse() && canWatchByDefault())
             border = t.line2.lighter(t.dark ? 130 : 90);
         painter.strokePath(path, QPen(border, 1.0));
     }
@@ -1004,6 +1110,7 @@ private:
     QLabel* m_viewers = nullptr;
     QLabel* m_time = nullptr;
     LobbyButton* m_watch = nullptr;
+    IconButton* m_watchWindow = nullptr;
 };
 
 // ── LiveGallery ──────────────────────────────────────────────────────
@@ -1024,11 +1131,6 @@ LiveGallery::LiveGallery(QWidget* parent)
     head->setSpacing(6);
     head->addWidget(new SectionMarker(SectionMarker::Kind::OnAir, header));
     head->addWidget(makeSectionLabel(tr("Live now"), header));
-    head->addSpacing(2);
-    m_countLabel = new QLabel(header);
-    m_countLabel->setFont(LobbyTheme::uiFont(11));
-    m_countLabel->setProperty("role", "muted");
-    head->addWidget(m_countLabel);
     head->addStretch(1);
 
     const auto makeChip = [](const QString& name, QWidget* parent) {
@@ -1133,6 +1235,7 @@ LiveGallery::LiveGallery(QWidget* parent)
 void LiveGallery::connectMatch(LiveMatchBase* match)
 {
     connect(match, &LiveMatchBase::watchRequested, this, &LiveGallery::watchRequested);
+    connect(match, &LiveMatchBase::watchInWindowRequested, this, &LiveGallery::watchInWindowRequested);
     connect(match, &LiveMatchBase::stopWatchingRequested, this, &LiveGallery::stopWatchingRequested);
     connect(match, &LiveMatchBase::joinRequested, this, &LiveGallery::joinRequested);
     connect(match, &LiveMatchBase::contextMenuRequested, this, &LiveGallery::contextMenuRequested);
@@ -1240,15 +1343,8 @@ void LiveGallery::rebuild()
     for (const auto& match : visible)
         m_order.append(match.roomId);
 
-    int totalViewers = 0;
-    int sameGame = 0;
-    for (const auto& match : m_matches)
-    {
-        totalViewers += match.matchId != 0 ? match.viewers : 0;
-        sameGame += match.sameGame ? 1 : 0;
-    }
-    const QString matchCount = m_matches.size() == 1 ? tr("1 match") : tr("%1 matches").arg(m_matches.size());
-    m_countLabel->setText(QStringLiteral("%1 · %2").arg(matchCount, tr("%1 watching").arg(totalViewers)));
+    const auto sameGame = std::count_if(m_matches.cbegin(), m_matches.cend(),
+        [](const LiveMatchView& match) { return match.sameGame; });
     m_allChip->setText(QStringLiteral("%1  %2").arg(tr("All")).arg(m_matches.size()));
     m_thisGameChip->setText(QStringLiteral("%1  %2").arg(tr("This game")).arg(sameGame));
     fitHeader();
@@ -1338,8 +1434,8 @@ void LiveGallery::setExpandedRoom(quint64 roomId)
 void LiveGallery::fitHeader()
 {
     // A narrow list sheds its header's extras, least useful first.
-    QLayout* header = m_countLabel->parentWidget()->layout();
-    QWidget* const extras[] = {m_countLabel, m_sortCombo, m_thisGameChip};
+    QLayout* header = m_sortCombo->parentWidget()->layout();
+    QWidget* const extras[] = {m_sortCombo, m_thisGameChip};
     for (QWidget* extra : extras)
         extra->setVisible(true);
     for (QWidget* extra : extras)
