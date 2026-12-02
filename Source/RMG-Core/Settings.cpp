@@ -15,6 +15,7 @@
 #include "Version.hpp"
 #include "String.hpp"
 #include "Error.hpp"
+#include "Core.hpp"
 
 #include "m64p/Api.hpp"
 #include "m64p/api/m64p_types.h"
@@ -766,20 +767,22 @@ static l_Setting get_setting(SettingsID settingId)
     case SettingsID::RomBrowser_MaxItems:
         setting = {SETTING_SECTION_ROMBROWSER, "MaxItems", 2048};
         break;
+    // favorite, the original nine (name first), last played
     case SettingsID::RomBrowser_ColumnVisibility:
-        setting = {SETTING_SECTION_ROMBROWSER, "ColumnVisibility", std::string("1;1;1;0;0;0;0;0;0;")};
+        setting = {SETTING_SECTION_ROMBROWSER, "ColumnVisibility", std::string("1;1;1;1;0;0;0;0;0;0;1;")};
         break;
     case SettingsID::RomBrowser_ColumnOrder:
-        setting = {SETTING_SECTION_ROMBROWSER, "ColumnOrder", std::string("0;1;2;3;4;5;6;7;8;")};
+        setting = {SETTING_SECTION_ROMBROWSER, "ColumnOrder", std::string("0;1;2;3;4;5;6;7;8;9;10;")};
         break;
     case SettingsID::RomBrowser_ColumnSizes:
-        setting = {SETTING_SECTION_ROMBROWSER, "ColumnSizes", std::string("-1;-1;-1;-1;-1;-1;-1;-1;-1;")};
+        setting = {SETTING_SECTION_ROMBROWSER, "ColumnSizes", std::string("30;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;")};
         break;
     case SettingsID::RomBrowser_ViewMode:
         setting = {SETTING_SECTION_ROMBROWSER, "ViewMode", 0};
         break;
     case SettingsID::RomBrowser_ListViewSortSection:
-        setting = {SETTING_SECTION_ROMBROWSER, "ListViewSortSection", 0};
+        // the name column
+        setting = {SETTING_SECTION_ROMBROWSER, "ListViewSortSection", 1};
         break;
     case SettingsID::RomBrowser_ListViewSortOrder:
         setting = {SETTING_SECTION_ROMBROWSER, "ListViewSortOrder", 0};
@@ -884,7 +887,7 @@ static l_Setting get_setting(SettingsID settingId)
         setting = {"", "DeviceGUID"};
         break;
     case SettingsID::Input_Deadzone:
-        setting = {"", "Deadzone"};
+        setting = {"", "Deadzone", 5};
         break;
     case SettingsID::Input_Range:
         setting = {"", "Range"};
@@ -1619,6 +1622,9 @@ static l_Setting get_setting(SettingsID settingId)
     case SettingsID::GCAInput_RightTriggerAnalog:
         setting = {SETTING_SECTION_GCA, "RightTriggerAnalog", true};
         break;
+    case SettingsID::GCAInput_TriggerModePromptShown:
+        setting = {SETTING_SECTION_GCA, "TriggerModePromptShown", false};
+        break;
     case SettingsID::GCAInput_SwapZL:
         setting = {SETTING_SECTION_GCA, "GCAInput_SwapZL", true};
         break;
@@ -2075,6 +2081,13 @@ CORE_EXPORT bool CoreSettingsSave(void)
     if (!m64p::Config.IsHooked())
     {
         return false;
+    }
+
+    // A viewer window keeps its changes in memory; the file is the main
+    // window's. (The core would skip the write too.)
+    if (CoreUserFilesReadOnly())
+    {
+        return true;
     }
 
     ret = m64p::Config.SaveFile();

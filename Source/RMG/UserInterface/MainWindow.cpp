@@ -28,10 +28,14 @@
 #include "Dialog/Netplay/NetplaySessionDialog.hpp"
 #include "KailleraUIBridge.hpp"
 #include "Dialog/Kaillera/KailleraPlaybackDialog.hpp"
+#include "StreamViewer/StreamViewerClient.hpp"
 #include "n02_client.h"
 #include "kailleraclient.h"
 #endif // NETPLAY
+#include <RMG-Core/Volume.hpp>
 #include "UserInterface/EventFilter.hpp"
+#include "UserInterface/Dialog/Lobby/LobbyTheme.hpp"
+#include "UserInterface/Widget/RomBrowser/RomLibrary.hpp"
 #include "Utilities/QtKeyToSdl3Key.hpp"
 #include "Utilities/QtMessageBox.hpp"
 #include "OnScreenDisplay.hpp"
@@ -69,6 +73,7 @@
 #include <QDialog>
 #include <QDir>
 #include <QUrl>
+#include <QLayout>
 #include <QRegularExpression>
 #include <QScreen>
 
@@ -1656,7 +1661,19 @@ MainWindow::~MainWindow()
 
 bool MainWindow::Init(QApplication* app, bool showUI, bool launchROM)
 {
-    this->applyAutomaticInputSelection();
+#ifdef NETPLAY
+    if (this->isStreamViewer())
+    {
+        // Watching takes no controller input, and a backend like raphnet's
+        // would take the adapter from the main window: a viewer window uses
+        // the built-in one. Its settings stay in memory.
+        CoreSettingsSetValue(SettingsID::Core_INPUT_Plugin, plugin_filename_from_type(InputPluginType::USB));
+    }
+    else
+#endif // NETPLAY
+    {
+        this->applyAutomaticInputSelection();
+    }
 
     if (!CoreApplyPluginSettings())
     {
@@ -1669,7 +1686,10 @@ bool MainWindow::Init(QApplication* app, bool showUI, bool launchROM)
     this->initializeActions();
     this->configureUI(app, showUI);
 #ifdef NETPLAY
-    this->refreshKailleraRecordingStorageStatus(true);
+    // A viewer window records nothing, so the recordings folder's warnings
+    // belong to the main window.
+    if (!this->isStreamViewer())
+        this->refreshKailleraRecordingStorageStatus(true);
     // A replay or live replay relabels its ports when a player leaves or joins
     // mid-match. Called on the playback's thread; the labels have a lock.
     n02::setPlaybackPortNamesCallback([](const char (*names)[32]) {
@@ -1682,16 +1702,22 @@ bool MainWindow::Init(QApplication* app, bool showUI, bool launchROM)
 
     this->connectActionSignals();
     this->configureActions();
+#ifdef NETPLAY
+    if (this->isStreamViewer())
+        this->configureStreamViewerUI();
+#endif // NETPLAY
     this->updateActions(false, false);
 
 #ifdef UPDATER
-    this->checkForUpdates(true, false);
+    if (!this->isStreamViewer())
+        this->checkForUpdates(true, false);
 #else
     this->action_Help_Update->setVisible(false);
 #endif // UPDATER
 
 #ifndef NETPLAY
     this->menuNetplay->menuAction()->setVisible(false);
+    this->action_Netplay_Replays->setVisible(false);
 #endif // NETPLAY
 
     this->initializeEmulationThread();
@@ -1726,9 +1752,17 @@ bool MainWindow::Init(QApplication* app, bool showUI, bool launchROM)
     this->ui_AutoStartNetplayOnStartupPending =
         showUI &&
         !launchROM &&
+        !this->isStreamViewer() &&
         CoreSettingsGetBoolValue(SettingsID::GUI_AutoStartNetplayOnStartup);
     // Note: tryAutoStartNetplayOnStartup() is called from showEvent()
     // to ensure the main window is visible before opening Kaillera dialog
+
+    if (this->isStreamViewer())
+    {
+        // The controller notices are the main window's to show.
+        this->connectStreamViewer();
+        return true;
+    }
 #endif // NETPLAY
 
     this->raphnetWarningPolicy.warningShown = QString::fromStdString(
@@ -1738,6 +1772,15 @@ bool MainWindow::Init(QApplication* app, bool showUI, bool launchROM)
     inputHealthTimer->start(1000);
 
     return true;
+}
+
+bool MainWindow::isStreamViewer(void) const
+{
+#ifdef NETPLAY
+    return !this->ui_StreamViewerServer.isEmpty();
+#else
+    return false;
+#endif // NETPLAY
 }
 
 void MainWindow::OpenROM(QString file, QString disk, bool fullscreen, bool quitAfterEmulation, int stateSlot)
@@ -1858,6 +1901,16 @@ void MainWindow::closeEvent(QCloseEvent *event)
 {
     bool inEmulation = this->emulationThread->isRunning();
 
+#ifdef NETPLAY
+    // Closing a viewer window just stops watching: nothing to confirm, and
+    // nothing of the main window's to store.
+    if (this->isStreamViewer())
+    {
+        this->ui_StreamViewerClosing = true;
+        this->ui_ForceClose = true;
+    }
+#endif // NETPLAY
+
     if (this->ui_ShowUI &&
         !this->ui_ForceClose &&
         inEmulation &&
@@ -1879,14 +1932,18 @@ void MainWindow::closeEvent(QCloseEvent *event)
     // for the ROM browser when emulation
     // isn't running (or hasn't run at all)
     if (!this->ui_QuitAfterEmulation &&
-        !inEmulation)
+        !inEmulation &&
+        !this->isStreamViewer())
     {
         this->storeGeometry();
     }
 
     // store toolbar location to settings
-    Qt::ToolBarArea toolbarArea = this->toolBarArea(this->toolBar);
-    CoreSettingsSetValue(SettingsID::GUI_ToolbarArea, this->getToolbarSettingAreaFromArea(toolbarArea));
+    if (!this->isStreamViewer())
+    {
+        Qt::ToolBarArea toolbarArea = this->toolBarArea(this->toolBar);
+        CoreSettingsSetValue(SettingsID::GUI_ToolbarArea, this->getToolbarSettingAreaFromArea(toolbarArea));
+    }
 
     // attempt to shutdown emulation
     this->ui_NoSwitchToRomBrowser = true;
@@ -2031,7 +2088,12 @@ void MainWindow::configureUI(QApplication* app, bool showUI)
 
     QString geometry = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::RomBrowser_Geometry));
     bool maximized = CoreSettingsGetBoolValue(SettingsID::RomBrowser_Maximized);
-    if (maximized)
+    if (this->isStreamViewer())
+    {
+        // The saved place is the main window's; a viewer opens where the
+        // system puts new windows, and takes the game's size once it runs.
+    }
+    else if (maximized)
     {
         this->showMaximized();
     }
@@ -2078,12 +2140,186 @@ void MainWindow::configureUI(QApplication* app, bool showUI)
     this->ui_Widgets->addWidget(this->ui_Widget_Dummy);
     this->ui_Widgets->setCurrentWidget(this->ui_Widget_RomBrowser);
 
+    // a viewer window keeps its own plain toolbar (MainWindowStreamViewer)
+    if (!this->isStreamViewer())
+    {
+        this->configureChrome();
+    }
+
     this->setFocusPolicy(Qt::FocusPolicy::StrongFocus);
     this->installEventFilter(this->ui_EventFilter);
     this->ui_Widget_Dummy->installEventFilter(this->ui_EventFilter);
 
     this->ui_WindowTitle = this->getWindowTitle();
     this->setWindowTitle(this->ui_WindowTitle);
+}
+
+void MainWindow::configureChrome(void)
+{
+    // The header band takes the toolbar's place. It stays a QToolBar, so
+    // View > Toolbar and the game window's size sums keep working; it can
+    // sit at the top or the bottom, not down a side.
+    this->toolBar->clear();
+    this->toolBar->setMovable(false);
+    this->toolBar->setFloatable(false);
+    this->toolBar->setAllowedAreas(Qt::TopToolBarArea | Qt::BottomToolBarArea);
+    this->toolBar->setStyleSheet(MainToolBarStyleSheet());
+    this->toolBar->layout()->setContentsMargins(0, 0, 0, 0);
+    this->toolBar->layout()->setSpacing(0);
+    const Qt::ToolBarArea area = this->toolBarArea(this->toolBar);
+    if (area != Qt::TopToolBarArea && area != Qt::BottomToolBarArea)
+    {
+        this->removeToolBar(this->toolBar);
+        this->addToolBar(Qt::TopToolBarArea, this->toolBar);
+        this->toolBar->setVisible(this->ui_ShowToolbar);
+    }
+
+    // System > Reset's title, without its mnemonic
+    QString resetLabel = this->menuReset->title();
+    resetLabel.remove(QRegularExpression(QStringLiteral("\\(&.\\)")));
+    resetLabel.remove(QLatin1Char('&'));
+
+    MainHeader::Actions actions;
+    actions.startRom = this->action_System_StartRom;
+    actions.shutdown = this->action_System_Shutdown;
+    actions.netplay = this->action_Netplay_Start;
+    actions.replays = this->action_Netplay_Replays;
+    actions.pause = this->action_System_Pause;
+    actions.reset = this->action_System_SoftReset;
+    actions.screenshot = this->action_System_Screenshot;
+    actions.saveState = this->action_System_SaveState;
+    actions.loadState = this->action_System_LoadState;
+    actions.fullscreen = this->action_View_Fullscreen;
+    actions.input = this->action_Toolbar_Input;
+    actions.plugins = this->action_Settings_Plugins;
+    actions.settings = this->action_Settings_Settings;
+    actions.saveSlotMenu = this->menuCurrent_Save_State;
+    actions.resetLabel = resetLabel.trimmed();
+#ifdef NETPLAY
+    actions.showNetplay = true;
+#endif // NETPLAY
+
+    this->ui_MainHeader = new MainHeader(actions, this->toolBar);
+    this->toolBar->addWidget(this->ui_MainHeader);
+
+    // the header's search and the bar under the list filter the same way
+    connect(this->ui_MainHeader, &MainHeader::SearchTextChanged,
+            this->ui_Widget_RomBrowser, &Widget::RomBrowserWidget::SetSearchText);
+    connect(this->ui_Widget_RomBrowser, &Widget::RomBrowserWidget::SearchTextChanged,
+            this->ui_MainHeader, &MainHeader::SetSearchText);
+    // collapsed to its icon, the search opens the bar under the list
+    connect(this->ui_MainHeader, &MainHeader::SearchRequested, this, [this]()
+    {
+        if (!this->ui_Widget_RomBrowser->IsSearchBarVisible())
+        {
+            this->ui_Widget_RomBrowser->SetToggleSearch();
+        }
+    });
+
+    // the status bar: how many games, the messages, then the plugins
+    this->ui_StatusBar_GameCount = new QLabel(this);
+    this->ui_StatusBar_GameCount->setObjectName("GameCount");
+    this->ui_StatusBar_GameCount->hide();
+    this->statusBar()->insertWidget(0, this->ui_StatusBar_GameCount);
+    connect(this->ui_Widget_RomBrowser, &Widget::RomBrowserWidget::GameCountChanged, this,
+            [this](int shown, int total)
+    {
+        QString text;
+        if (total <= 0)
+        {
+            text.clear();
+        }
+        else if (shown != total)
+        {
+            text = tr("%1 of %2 games").arg(shown).arg(total);
+        }
+        else
+        {
+            text = total == 1 ? tr("1 game") : tr("%1 games").arg(total);
+        }
+        this->ui_StatusBar_GameCount->setText(text);
+        this->ui_StatusBar_GameCount->setVisible(!text.isEmpty() &&
+            this->ui_Widgets->currentWidget() == this->ui_Widget_RomBrowser);
+    });
+
+    this->ui_PluginLinks = new PluginLinks(this->action_Settings_Graphics, this->action_Settings_Input,
+                                           this->action_Settings_Audio, this->action_Settings_Rsp, this);
+    this->statusBar()->addPermanentWidget(this->ui_PluginLinks);
+
+    // View > Sort By, after the list and grid choices
+    const QList<QAction*> viewActions = this->menuView->actions();
+    const qsizetype gridIndex = viewActions.indexOf(this->action_View_GameGrid);
+    QAction* before = gridIndex >= 0 && gridIndex + 1 < viewActions.size() ? viewActions.at(gridIndex + 1) : nullptr;
+    this->menuView->insertMenu(before, this->ui_Widget_RomBrowser->GetSortMenu());
+
+    this->applyChromeStyle();
+}
+
+void MainWindow::applyChromeStyle(void)
+{
+    if (this->ui_MainHeader == nullptr)
+    {
+        return;
+    }
+
+    // the window hears of a palette change for sure; its children may not
+    const int dark = Dialog::LobbyTheme::appIsDark() ? 1 : 0;
+    if (dark != this->ui_ChromeStyledDark)
+    {
+        this->ui_ChromeStyledDark = dark;
+        this->statusBar()->setStyleSheet(MainStatusBarStyleSheet());
+    }
+    this->ui_MainHeader->RefreshTheme();
+    this->ui_PluginLinks->update();
+    this->ui_Widget_RomBrowser->RefreshTheme();
+}
+
+void MainWindow::updatePluginLinks(bool inEmulation)
+{
+    // a running game can load other plugins for itself (per game settings,
+    // netplay); the links name what's configured
+    if (this->ui_PluginLinks == nullptr || inEmulation)
+    {
+        return;
+    }
+
+    const struct
+    {
+        PluginLinks::Plugin link;
+        CorePluginType type;
+        QString toolTip;
+    } plugins[] =
+    {
+        { PluginLinks::Graphics, CorePluginType::Gfx,   tr("Graphics plugin: %1") },
+        { PluginLinks::Input,    CorePluginType::Input, tr("Input plugin: %1") },
+        { PluginLinks::Audio,    CorePluginType::Audio, tr("Audio plugin: %1") },
+        { PluginLinks::Rsp,      CorePluginType::Rsp,   tr("RSP plugin: %1") },
+    };
+
+    for (const auto& plugin : plugins)
+    {
+        CorePlugin current;
+        if (!CorePluginsGetCurrent(plugin.type, current))
+        {
+            this->ui_PluginLinks->SetPlugin(plugin.link, QString(), QString());
+            continue;
+        }
+
+        const QString name = PluginShortName(QString::fromStdString(current.File), static_cast<int>(plugin.type));
+        this->ui_PluginLinks->SetPlugin(plugin.link, name, plugin.toolTip.arg(QString::fromStdString(current.Name)));
+    }
+}
+
+void MainWindow::changeEvent(QEvent* event)
+{
+    QMainWindow::changeEvent(event);
+
+    // the application's light or dark can change while it runs
+    if (event->type() == QEvent::PaletteChange ||
+        event->type() == QEvent::ApplicationPaletteChange)
+    {
+        this->applyChromeStyle();
+    }
 }
 
 void MainWindow::configureTheme(QApplication* app)
@@ -2235,6 +2471,8 @@ void MainWindow::reapplyTheme(void)
         widget->style()->polish(widget);
         widget->update();
     }
+
+    this->applyChromeStyle();
 }
 
 QString MainWindow::getWindowTitle(void)
@@ -2384,6 +2622,12 @@ void MainWindow::updateUI(bool inEmulation, bool isPaused)
         this->updateActions(inEmulation, isPaused);
     }
 
+    if (this->ui_MainHeader != nullptr)
+    {
+        this->ui_MainHeader->SetPlaying(inEmulation);
+        this->ui_StatusBar_GameCount->setVisible(!inEmulation && !this->ui_StatusBar_GameCount->text().isEmpty());
+    }
+
     if (inEmulation)
     {
         CoreRomSettings settings;
@@ -2404,6 +2648,11 @@ void MainWindow::updateUI(bool inEmulation, bool isPaused)
 
             this->setWindowTitle(goodName + QString(" - ") + this->ui_WindowTitle);
         }
+#ifdef NETPLAY
+        // A viewer window goes by its players, in the taskbar and in capture tools.
+        if (this->isStreamViewer())
+            this->updateStreamViewerTitle();
+#endif // NETPLAY
 
         if (this->ui_VidExtRenderMode == VidExtRenderMode::OpenGL)
         {
@@ -2425,6 +2674,17 @@ void MainWindow::updateUI(bool inEmulation, bool isPaused)
 
         this->storeGeometry();
     }
+#ifdef NETPLAY
+    else if (this->isStreamViewer())
+    {
+        // No ROM browser here: the page saying how the stream stands.
+        this->updateStreamViewerTitle();
+        if (this->ui_StreamViewerPage != nullptr)
+            this->ui_Widgets->setCurrentWidget(this->ui_StreamViewerPage);
+        this->loadGeometry();
+        this->ui_NoSwitchToRomBrowser = false;
+    }
+#endif // NETPLAY
     else if (!this->ui_NoSwitchToRomBrowser)
     {
         this->setWindowTitle(this->ui_WindowTitle);
@@ -2629,7 +2889,10 @@ void MainWindow::launchEmulationThread(QString cartRom, QString diskRom, bool re
         return;
     }
 
-    const bool startInFullscreen = this->ui_LaunchInFullscreen || CoreSettingsGetBoolValue(SettingsID::GUI_AutomaticFullscreen);
+    // Viewer windows sit beside each other, so they don't take the screen
+    // on their own.
+    const bool startInFullscreen = this->ui_LaunchInFullscreen ||
+        (CoreSettingsGetBoolValue(SettingsID::GUI_AutomaticFullscreen) && !this->isStreamViewer());
 #ifdef _WIN32
     const bool useNativeFullscreenStartup = startInFullscreen &&
         CoreSettingsGetBoolValue(SettingsID::GUI_ExclusiveFullscreen) &&
@@ -2695,11 +2958,23 @@ void MainWindow::launchEmulationThread(QString cartRom, QString diskRom, bool re
     this->ui_ExclusiveFullscreen = CoreSettingsGetBoolValue(SettingsID::GUI_ExclusiveFullscreen);
 #endif
 
-    if (this->ui_ShowUI)
+    if (this->ui_ShowUI && !this->isStreamViewer())
     {
         this->ui_ShowToolbar = CoreSettingsGetBoolValue(SettingsID::GUI_Toolbar);
         this->ui_ShowStatusbar = CoreSettingsGetBoolValue(SettingsID::GUI_StatusBar);
     }
+
+    // Last played counts this PC's own games, offline or online (lobby
+    // matches, peer to peer, Kaillera); watching a replay or a live replay
+    // isn't playing it. (Set here, after any previous game has ended.)
+    this->ui_PlayHistoryMd5.clear();
+    this->ui_PlayHistoryPending = !this->isStreamViewer();
+#ifdef NETPLAY
+    if (this->ui_SpectateActive || CoreIsKailleraPlaybackMode())
+    {
+        this->ui_PlayHistoryPending = false;
+    }
+#endif // NETPLAY
 
     this->emulationThread->SetRomFile(cartRom);
     this->emulationThread->SetDiskFile(diskRom);
@@ -2894,6 +3169,14 @@ void MainWindow::updateActions(bool inEmulation, bool isPaused)
     keyBinding = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::KeyBinding_ToggleMuteVolume));
     this->action_Audio_ToggleVolumeMute->setShortcut(QKeySequence(keyBinding));
     this->action_Audio_ToggleVolumeMute->setEnabled(inEmulation);
+
+    // like the list and grid choices, sorting is for the ROM browser
+    this->ui_Widget_RomBrowser->GetSortMenu()->menuAction()->setEnabled(!inEmulation);
+    if (this->ui_MainHeader != nullptr)
+    {
+        this->ui_MainHeader->SetSaveSlot(currentSlot);
+    }
+    this->updatePluginLinks(inEmulation);
 }
 
 void MainWindow::updateSaveStateSlotActions(bool inEmulation, bool isPaused)
@@ -3233,6 +3516,16 @@ void MainWindow::connectActionSignals(void)
     connect(this->action_Netplay_P2P, &QAction::triggered, this, &MainWindow::on_Action_Netplay_P2P);
 #ifdef NETPLAY
     connect(this->action_Rollback_Lobby, &QAction::triggered, this, &MainWindow::on_Action_Rollback_Lobby);
+    // The lobby's Lag Stats window, from the game's window too. Its numbers
+    // come from the lobby, so it needs the lobby to have been opened; with no
+    // match yet, the window says how it fills in.
+    connect(this->menuNetplay, &QMenu::aboutToShow, this, [this]() {
+        this->action_Netplay_LagStats->setEnabled(this->rollbackLobbyDialog != nullptr);
+    });
+    connect(this->action_Netplay_LagStats, &QAction::triggered, this, [this]() {
+        if (this->rollbackLobbyDialog != nullptr)
+            this->rollbackLobbyDialog->showLagStats();
+    });
 #endif
 
     connect(this->action_Help_Github, &QAction::triggered, this, &MainWindow::on_Action_Help_Github);
@@ -3543,13 +3836,14 @@ void MainWindow::timerEvent(QTimerEvent *event)
                                   std::string(barW - filled, '-') + "]  " +
                                   std::to_string(static_cast<int>(seconds + 0.5)) + "/" +
                                   std::to_string(targetSeconds) + "s";
-                this->setWindowTitle(QString::fromStdString(msg));
+                this->showSpectateProgress(QString::fromStdString(msg));
+                this->reportSpectateState(StreamViewer::State::CatchingUp);
                 return;
             }
             if (this->ui_SpectateBuffering)
             {
                 this->ui_SpectateBuffering = false;
-                this->setWindowTitle(this->ui_SpectateSavedTitle);
+                this->clearSpectateProgress();
             }
 
             // Fast-forward while there's buffered krec ahead of us, then settle near
@@ -3586,7 +3880,7 @@ void MainWindow::timerEvent(QTimerEvent *event)
                 // Reached the settle point — restore the title; the core already
                 // resumed rendering at realtime, so the next presented frame is live.
                 OnScreenDisplaySetCenterMessage("");
-                this->setWindowTitle(this->ui_SpectateSavedTitle);
+                this->clearSpectateProgress();
                 this->ui_SpectateFastForward = false;
                 this->ui_SpectateBannerPending = false;
             }
@@ -3633,8 +3927,10 @@ void MainWindow::timerEvent(QTimerEvent *event)
                     msg += "  ~" + std::to_string(etaSec) + "s";
                 }
                 // Bar goes in the title (UI thread) so it updates even with zero presents.
-                this->setWindowTitle(QString::fromStdString(msg));
+                this->showSpectateProgress(QString::fromStdString(msg));
             }
+            this->reportSpectateState(this->ui_SpectateFastForward ? StreamViewer::State::CatchingUp
+                                                                   : StreamViewer::State::Live);
         }
     }
 #endif // NETPLAY
@@ -4269,7 +4565,7 @@ void MainWindow::updateControllerConnectionNotice(void)
     const bool romListVisible = !inGame && this->isVisible() && this->statusBar()->isVisible() &&
         this->ui_Widgets->currentWidget() == this->ui_Widget_RomBrowser;
     const bool previouslyShown = this->controllerStartupNotice.shown;
-    const bool show = this->controllerStartupNotice.observe(CoreGetRaphnetHealth() == 2, romListVisible, nowMs);
+    const bool show = this->controllerStartupNotice.observe(CoreHasRaphnetLatencyWarning(), romListVisible, nowMs);
     if (show)
     {
         // Use the existing single-line status area; never add a browser row or
@@ -4293,13 +4589,12 @@ void MainWindow::updateControllerConnectionNotice(void)
 
 void MainWindow::checkRaphnetConnection(void)
 {
-    const int health = CoreGetRaphnetHealth();
     this->updateControllerConnectionNotice();
     if (this->emulationThread->isRunning() && this->raphnetWarningBox) this->raphnetWarningBox->close();
     const bool canShow = this->isVisible() &&
         QApplication::applicationState() == Qt::ApplicationActive &&
         !this->emulationThread->isRunning() && !QApplication::activeModalWidget() && !this->raphnetWarningBox;
-    if (!this->raphnetWarningPolicy.observe(health, canShow)) return;
+    if (!this->raphnetWarningPolicy.observe(CoreHasRaphnetLatencyWarning(), canShow)) return;
 
     CoreSettingsSetValue(SettingsID::RaphnetInput_LastUsbWarning,
         std::to_string(QDateTime::currentSecsSinceEpoch()));
@@ -4320,15 +4615,16 @@ void MainWindow::on_Action_Settings_Input(void)
     if (this->emulationThread->isRunning() || CoreIsEmulationRunning())
     {
         if (!CorePluginsCanConfigureInputLive()) return;
-        if (!CorePluginsConfigureInputLive([](void* context)
+        if (!CorePluginsConfigureInputLive([](void* context, ReadGameCubeControllerState readGameCubeState)
         {
             auto* window = static_cast<MainWindow*>(context);
-            Dialog::UnifiedInputDialog dialog(window, InputPluginType::USB, true);
+            const auto plugin = readGameCubeState ? InputPluginType::Gamecube : InputPluginType::USB;
+            Dialog::UnifiedInputDialog dialog(window, plugin, true, readGameCubeState);
             dialog.exec();
             if (dialog.ShouldRememberInputChoice())
             {
                 // The running ROM can override the globally configured plugin.
-                CoreSettingsSetValue(SettingsID::GUI_PreferredInputPlugin, static_cast<int>(InputPluginType::USB));
+                CoreSettingsSetValue(SettingsID::GUI_PreferredInputPlugin, static_cast<int>(plugin));
                 CoreSettingsSave();
             }
         }, this))
@@ -4398,23 +4694,20 @@ void MainWindow::on_Lobby_SpectateLaunch(quint64 matchId, QString gameName, QStr
     }
     if (this->emulationThread->isRunning())
     {
-        this->showErrorMessage("Busy", "Stop the current game before watching a live replay.");
-        if (this->rollbackLobbyDialog != nullptr)
-            this->rollbackLobbyDialog->stopSpectating();
+        this->reportSpectateError("Busy", "Stop the current game before watching a live replay.");
+        this->reportSpectateStopped();
         return;
     }
     if (this->kailleraSessionManager != nullptr)
     {
-        this->showErrorMessage("Busy", "Close the current netplay window before watching a live replay.");
-        if (this->rollbackLobbyDialog != nullptr)
-            this->rollbackLobbyDialog->stopSpectating();
+        this->reportSpectateError("Busy", "Close the current netplay window before watching a live replay.");
+        this->reportSpectateStopped();
         return;
     }
     if (!CoreInitKaillera())
     {
-        this->showErrorMessage("Live Replay Error", QString::fromStdString(CoreGetError()));
-        if (this->rollbackLobbyDialog != nullptr)
-            this->rollbackLobbyDialog->stopSpectating();
+        this->reportSpectateError("Live Replay Error", QString::fromStdString(CoreGetError()));
+        this->reportSpectateStopped();
         return;
     }
     this->ensureKailleraSessionManager();
@@ -4429,6 +4722,8 @@ void MainWindow::on_Lobby_SpectateLaunch(quint64 matchId, QString gameName, QStr
     this->ui_SpectateLiveFrame = 0; // updated from broadcaster-stamped SPECTATE_DATA
     this->ui_SpectateNamesShown = false; // set once the krec header arrives
     this->ui_SpectateExpectedOffset = 0;
+    this->ui_SpectateReportedState = -1;
+    this->reportSpectateState(StreamViewer::State::Connecting);
     CoreClearSpectateKeyframe(); // drop any stale keyframe from a previous spectate
 
     // ~60 Hz: drive the playback state machine + fast-forward.
@@ -4455,7 +4750,7 @@ void MainWindow::on_Lobby_SpectateData(QByteArray bytes, int liveFrame, qint64 o
             .arg(this->ui_SpectateExpectedOffset)
             .arg(offset);
         this->stopLobbySpectate();
-        this->showErrorMessage(QStringLiteral("Live Replay Error"), reason);
+        this->reportSpectateError(QStringLiteral("Live Replay Error"), reason);
         return;
     }
     // Track the broadcaster's live edge (monotonic) — the fast-forward target.
@@ -4464,7 +4759,7 @@ void MainWindow::on_Lobby_SpectateData(QByteArray bytes, int liveFrame, qint64 o
     if (!n02::playbackAppendBytes(bytes.constData(), static_cast<int>(bytes.size())))
     {
         this->stopLobbySpectate();
-        this->showErrorMessage(QStringLiteral("Live Replay Error"),
+        this->reportSpectateError(QStringLiteral("Live Replay Error"),
             QStringLiteral("The live replay sent data that can't be played. Playback was stopped."));
         return;
     }
@@ -4526,7 +4821,7 @@ void MainWindow::stopLobbySpectate()
         this->ui_SpectateTimerId = 0;
     }
     if (this->ui_SpectateFastForward || this->ui_SpectateBuffering)
-        this->setWindowTitle(this->ui_SpectateSavedTitle);
+        this->clearSpectateProgress();
     this->ui_SpectateFastForward = false;
     this->ui_SpectateBuffering = false;
     this->ui_SpectateBannerPending = false;
@@ -4544,9 +4839,81 @@ void MainWindow::stopLobbySpectate()
         this->cleanupLobbySpectateSession();
     }
     // Tell the lobby to drop us from the broadcast (idempotent if already done).
-    if (this->rollbackLobbyDialog != nullptr)
+    this->reportSpectateStopped();
+}
+
+void MainWindow::reportSpectateState(StreamViewer::State state)
+{
+    if (static_cast<int>(state) == this->ui_SpectateReportedState)
+        return;
+    this->ui_SpectateReportedState = static_cast<int>(state);
+    if (this->ui_StreamViewer != nullptr)
+        this->ui_StreamViewer->sendState(state);
+    else if (this->rollbackLobbyDialog != nullptr)
+        this->rollbackLobbyDialog->setMainStreamState(state);
+}
+
+void MainWindow::reportSpectateStopped()
+{
+    if (this->ui_StreamViewer == nullptr)
     {
-        this->rollbackLobbyDialog->stopSpectating();
+        if (this->rollbackLobbyDialog != nullptr)
+            this->rollbackLobbyDialog->stopSpectating();
+        return;
+    }
+    // The stream ran out. An error that stopped it says so right after this,
+    // and closes the window itself; give it that turn before saying it ended.
+    QTimer::singleShot(0, this, [this]() {
+        if (!this->ui_StreamViewerClosing)
+            this->closeStreamViewer(tr("The live replay ended."));
+    });
+}
+
+void MainWindow::reportSpectateError(const QString& title, const QString& text)
+{
+    if (this->ui_StreamViewer == nullptr)
+    {
+        this->showErrorMessage(title, text);
+        return;
+    }
+    // The lobby shows it once, rather than a box in each window.
+    this->ui_StreamViewer->sendFailed(text);
+    this->closeStreamViewer();
+}
+
+void MainWindow::showSpectateProgress(const QString& text)
+{
+    if (this->ui_StreamViewerStatus != nullptr)
+        this->ui_StreamViewerStatus->setText(text);
+    else
+        this->setWindowTitle(text);
+}
+
+void MainWindow::clearSpectateProgress()
+{
+    if (this->ui_StreamViewerStatus != nullptr)
+        this->ui_StreamViewerStatus->clear();
+    else
+        this->setWindowTitle(this->ui_SpectateSavedTitle);
+}
+
+void MainWindow::reportSpectateMuted()
+{
+    if (!CoreIsEmulationRunning())
+        return;
+    const bool muted = CoreIsVolumeMuted();
+    if (this->ui_StreamViewer != nullptr)
+    {
+        if (this->ui_StreamViewerMuted != muted)
+        {
+            this->ui_StreamViewerMuted = muted;
+            this->updateStreamViewerTitle();
+        }
+        this->ui_StreamViewer->sendMuted(muted);
+    }
+    else if (this->rollbackLobbyDialog != nullptr)
+    {
+        this->rollbackLobbyDialog->setMainStreamMuted(muted);
     }
 }
 
@@ -4560,6 +4927,7 @@ void MainWindow::cleanupLobbySpectateSession()
     CoreSetNetplayCheats({}); // also clear a manifest staged before the ROM opened
     CoreClearNetplaySaveData();
     CoreClearNetplayGameOptions();
+    CoreClearNetplayRomSettings();
 
     if (this->kailleraSessionManager != nullptr)
     {
@@ -4649,12 +5017,11 @@ void MainWindow::on_Action_Settings_Settings(void)
     }
 
     Dialog::SettingsDialog dialog(this);
-    dialog.SetControllerConfigAction(this->action_Toolbar_Input);
+    dialog.SetConfigActions(this->action_Toolbar_Input, this->action_Settings_Graphics);
     const int result = dialog.exec();
 
     if (result == QDialog::Accepted)
     {
-        if (dialog.ShouldRememberInputChoice()) this->rememberInputPluginPreference();
         CoreRollbackSetVerboseStats(CoreSettingsGetBoolValue(SettingsID::Rollback_VerboseStats));
         const QString currentTheme = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::GUI_Theme));
         const QString currentIconTheme = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::GUI_IconTheme));
@@ -4691,13 +5058,12 @@ void MainWindow::on_Action_Settings_Plugins(void)
     }
 
     Dialog::SettingsDialog dialog(this);
-    dialog.SetControllerConfigAction(this->action_Toolbar_Input);
+    dialog.SetConfigActions(this->action_Toolbar_Input, this->action_Settings_Graphics);
     dialog.ShowPluginsTab();
     const int result = dialog.exec();
 
     if (result == QDialog::Accepted)
     {
-        if (dialog.ShouldRememberInputChoice()) this->rememberInputPluginPreference();
         CoreRollbackSetVerboseStats(CoreSettingsGetBoolValue(SettingsID::Rollback_VerboseStats));
         const QString currentTheme = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::GUI_Theme));
         const QString currentIconTheme = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::GUI_IconTheme));
@@ -4800,6 +5166,13 @@ void MainWindow::on_Action_View_Log(void)
 
 void MainWindow::on_Action_View_Search(void)
 {
+    // the header's search field when it shows, else the bar under the list
+    if (this->ui_MainHeader != nullptr && this->toolBar->isVisible() &&
+        this->ui_MainHeader->FocusSearch())
+    {
+        return;
+    }
+
     this->ui_Widget_RomBrowser->SetToggleSearch();
 }
 
@@ -5040,6 +5413,19 @@ void MainWindow::ensureRollbackLobbyDialog()
             this, &MainWindow::on_Lobby_LiveReplayViewerCountChanged);
     connect(this->rollbackLobbyDialog, &Dialog::RollbackLobbyDialog::liveReplayViewerCountCleared,
             this, []() { OnScreenDisplaySetLiveReplayStatus(""); });
+    // The Watching strip's entry for this window's live replay.
+    connect(this->rollbackLobbyDialog, &Dialog::RollbackLobbyDialog::mainStreamMuteToggleRequested,
+            this, [this]() {
+                if (this->ui_SpectateActive && CoreIsEmulationRunning())
+                    this->on_Action_Audio_ToggleVolumeMute();
+            });
+    connect(this->rollbackLobbyDialog, &Dialog::RollbackLobbyDialog::mainStreamWindowRequested,
+            this, [this]() {
+                if (this->isMinimized())
+                    this->setWindowState(this->windowState() & ~Qt::WindowMinimized);
+                this->raise();
+                this->activateWindow();
+            });
     // Late join notices for the running game. Someone joining and leaving the
     // room over and over sends one after another; the lobby's chat keeps them
     // all, so the overlay shows at most one every few seconds.
@@ -5094,8 +5480,12 @@ void MainWindow::on_Kaillera_GameStarted(QString gameName, int playerNum, int to
         : this->findRomByName(gameName);
     if (romFile.isEmpty())
     {
-        this->showErrorMessage("ROM Not Found",
-            "Could not find ROM: " + gameName + "\n\nPlease add it to your ROM directory and refresh the list.");
+        const QString notFound = "Could not find ROM: " + gameName +
+                                 "\n\nPlease add it to your ROM directory and refresh the list.";
+        if (this->ui_SpectateActive)
+            this->reportSpectateError("ROM Not Found", notFound);
+        else
+            this->showErrorMessage("ROM Not Found", notFound);
         // Just end the Kaillera game - full cleanup happens when dialog closes
         CoreEndKailleraGame();
         // A spectate session can't proceed without the ROM — tear it down so its
@@ -5119,6 +5509,11 @@ void MainWindow::on_Kaillera_GameStarted(QString gameName, int playerNum, int to
             timeout -= 10;
         }
     }
+
+    // A Kaillera game of this PC's own (not a replay or a live replay) closes
+    // the viewer windows, as a lobby match does.
+    if (!this->ui_SpectateActive && !CoreIsKailleraPlaybackMode() && this->rollbackLobbyDialog != nullptr)
+        this->rollbackLobbyDialog->ownGameStarting();
 
     this->emulationThread->SetNetplay("KAILLERA", 0, playerNum); // "KAILLERA" is the marker
     OnScreenDisplaySetKailleraPortLabels(totalPlayers, GetLiveKailleraPortLabelNames());
@@ -5154,6 +5549,11 @@ void MainWindow::on_Rollback_SessionRequested(QString gameName, QString remoteAd
             "Could not find ROM: " + gameName + "\n\nPlease add it to your ROM directory and refresh the list.");
         return;
     }
+
+    // A direct rollback session is a game of this PC's own: the viewer
+    // windows close, as for a lobby match.
+    if (this->rollbackLobbyDialog != nullptr)
+        this->rollbackLobbyDialog->ownGameStarting();
 
     if (this->emulationThread->isRunning())
     {
@@ -5332,6 +5732,10 @@ void MainWindow::on_Lobby_SessionRequested(QString gameName, QString romFile, QS
         if (!CoreGetNetplayGameOptions().IsEmpty())
             CoreSerializeNetplayGameOptions(CoreGetNetplayGameOptions(), gameOptions);
         n02::recordingSetGameOptions(gameOptions);
+        // And one that runs on its host's own per-game ROM settings.
+        CoreNetplayRomSettings romSettings;
+        n02::recordingSetRomSettings(CoreGetNetplayRomSettings(romSettings)
+            ? CoreSerializeNetplayRomSettings(romSettings) : std::string());
         const std::string recAppName = "RMG-K " + CoreGetVersion();
         n02::recordingOpen(recAppName.c_str(), gameName.toStdString().c_str(),
                            localPlayer, seatCount);
@@ -5526,8 +5930,13 @@ bool MainWindow::handleNetplayChatKeyPress(QKeyEvent *event)
                 {
                     // Live replay viewers chat only among themselves; the
                     // match's players never see it. The server echoes our own
-                    // line back, so no local echo here either.
-                    if (this->rollbackLobbyDialog != nullptr)
+                    // line back, so no local echo here either. A viewer
+                    // window's line goes out on the main window's connection.
+                    if (this->ui_StreamViewer != nullptr)
+                    {
+                        this->ui_StreamViewer->sendChat(normalizedMessage);
+                    }
+                    else if (this->rollbackLobbyDialog != nullptr)
                     {
                         this->rollbackLobbyDialog->sendSpectatorChat(normalizedMessage);
                     }
@@ -5959,6 +6368,13 @@ void MainWindow::on_Emulation_Finished(bool ret, QString error)
     // emulation start; no-op when nothing was recorded.
     Replay::OnEmulationStop();
 #endif
+    // a game that ran was last played when it ended (the next launch sets
+    // ui_PlayHistoryPending afresh, so a late signal can't undo it)
+    if (!this->ui_PlayHistoryMd5.isEmpty())
+    {
+        Widget::RomLibrary::Instance()->MarkPlayed(this->ui_PlayHistoryMd5);
+        this->ui_PlayHistoryMd5.clear();
+    }
 
 #ifdef _WIN32
     this->restoreDisplayMode();
@@ -6055,6 +6471,15 @@ void MainWindow::on_Emulation_Finished(bool ret, QString error)
     // after switching back to the ROM browser
     if (!ret)
     {
+#ifdef NETPLAY
+        if (this->ui_StreamViewer != nullptr)
+        {
+            // Told once in the lobby, like any other reason watching stopped.
+            this->ui_StreamViewer->sendFailed(error);
+            this->closeStreamViewer();
+            return;
+        }
+#endif // NETPLAY
         this->showErrorMessage("EmulationThread::run Failed", error);
     }
 }
@@ -6152,7 +6577,7 @@ void MainWindow::on_RomBrowser_EditGameSettings(QString file)
     }
 
     Dialog::SettingsDialog dialog(this, file);
-    dialog.SetControllerConfigAction(this->action_Toolbar_Input);
+    dialog.SetConfigActions(this->action_Toolbar_Input, this->action_Settings_Graphics);
     dialog.ShowGameTab();
     const int result = dialog.exec();
 
@@ -6284,7 +6709,7 @@ void MainWindow::on_VidExt_Init(VidExtRenderMode renderMode)
 
 void MainWindow::on_VidExt_SetupOGL(QSurfaceFormat format, QThread* thread)
 {
-    this->ui_Widget_OpenGL->MoveContextToThread(thread);
+    this->ui_Widget_OpenGL->MoveContextToThread(thread, &format);
     // on wayland setting the surface format
     // fails for some reason, and if we set it anyways
     // ->makeCurrent() will fail in VidExt.cpp,
@@ -6615,6 +7040,28 @@ void MainWindow::on_Core_StateCallback(CoreStateCallbackType type, int value)
             else if (value == (int)CoreEmulationState::Running)
             {
                 OnScreenDisplayResume();
+
+                // the game is running: it was played now (the ROM it
+                // opened, identified before any netplay game options patch it)
+                if (this->ui_PlayHistoryPending)
+                {
+                    this->ui_PlayHistoryPending = false;
+                    CoreRomSettings romSettings;
+                    if (CoreGetCurrentRomSettings(romSettings) && !romSettings.MD5.empty())
+                    {
+                        this->ui_PlayHistoryMd5 = QString::fromStdString(romSettings.MD5);
+                        Widget::RomLibrary::Instance()->MarkPlayed(this->ui_PlayHistoryMd5);
+                    }
+                }
+#ifdef NETPLAY
+                // The audio plugin is up now: a viewer window that opened
+                // muted mutes it, and the lobby hears how a stream sounds.
+                if (this->ui_SpectateActive)
+                {
+                    this->applyStreamViewerMute();
+                    this->reportSpectateMuted();
+                }
+#endif // NETPLAY
             }
 
             if (value == static_cast<int>(CoreEmulationState::Paused))
@@ -6649,6 +7096,10 @@ void MainWindow::on_Core_StateCallback(CoreStateCallbackType type, int value)
 
             // update UI
             this->ui_SlotActions[value]->setChecked(true);
+            if (this->ui_MainHeader != nullptr)
+            {
+                this->ui_MainHeader->SetSaveSlot(value);
+            }
         } break;
         case CoreStateCallbackType::SpeedFactor:
         {
@@ -6668,6 +7119,10 @@ void MainWindow::on_Core_StateCallback(CoreStateCallbackType type, int value)
             {
                 OnScreenDisplaySetMessage(tr("Volume muted").toStdString());
             }
+#ifdef NETPLAY
+            if (this->ui_SpectateActive)
+                this->reportSpectateMuted();
+#endif // NETPLAY
         } break;
         case CoreStateCallbackType::SaveStateLoaded:
         {
@@ -6678,7 +7133,7 @@ void MainWindow::on_Core_StateCallback(CoreStateCallbackType type, int value)
             if (this->ui_SpectateActive && value == 0)
             {
                 this->stopLobbySpectate();
-                this->showErrorMessage(tr("Live Replay Error"),
+                this->reportSpectateError(tr("Live Replay Error"),
                     tr("Couldn't load the live replay's saved state, so watching stopped. "
                        "Your ROM or RMG-K version is probably different from the players'."));
                 break;

@@ -1,5 +1,3 @@
-#ifdef NETPLAY
-
 #include "LobbyTheme.hpp"
 
 #include <QApplication>
@@ -7,6 +5,7 @@
 #include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QImage>
+#include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
@@ -14,7 +13,10 @@
 #include <QRegularExpression>
 #include <QSvgRenderer>
 
+#include <QTransform>
+
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace UserInterface
@@ -70,9 +72,10 @@ namespace
         t.warn = QColor("#f0a63a");
         t.warnTint = rgba(240, 166, 58, 0.13);
         t.bad = QColor("#ef5a4f");
-        t.stateRoom = QColor("#a9a294");
+        t.stateRoom = QColor("#3ec6c8");
         t.stateWatch = QColor("#c08bff");
         t.watchTint = rgba(192, 139, 255, 0.14);
+        t.portDim = QColor("#a9a294");
         t.secondaryA = QColor("#322f35");
         t.secondaryB = QColor("#28262b");
         t.secondaryLip = QColor("#0e0d0f");
@@ -122,9 +125,10 @@ namespace
         t.warn = QColor("#8f5a00");
         t.warnTint = rgba(178, 111, 0, 0.11);
         t.bad = QColor("#c5362c");
-        t.stateRoom = QColor("#7b7364");
+        t.stateRoom = QColor("#0b8f94");
         t.stateWatch = QColor("#7f4fc4");
         t.watchTint = rgba(127, 79, 196, 0.1);
+        t.portDim = QColor("#7b7364");
         t.secondaryA = QColor("#fffdf7");
         t.secondaryB = QColor("#efeadc");
         t.secondaryLip = QColor("#c7beaa");
@@ -198,14 +202,29 @@ bool isDark()
         case ThemeChoice::Light: return false;
         case ThemeChoice::App:   break;
     }
+    return appIsDark();
+}
+
+bool appIsDark()
+{
     return QApplication::palette().window().color().value() < 128;
+}
+
+const Tokens& tokensFor(bool dark)
+{
+    static const Tokens darkTokens = makeDark();
+    static const Tokens lightTokens = makeLight();
+    return dark ? darkTokens : lightTokens;
 }
 
 const Tokens& tokens()
 {
-    static const Tokens dark = makeDark();
-    static const Tokens light = makeLight();
-    return isDark() ? dark : light;
+    return tokensFor(isDark());
+}
+
+const Tokens& appTokens()
+{
+    return tokensFor(appIsDark());
 }
 
 QColor roleColor(Role role)
@@ -285,6 +304,22 @@ qreal pixelTextDrop(const QFont& font)
     return std::max<qreal>(0.0, fm.capHeight() / 2.0 - (fm.ascent() - fm.descent()) / 2.0);
 }
 
+QPointF snapToDevice(const QPainter& painter, const QPointF& point)
+{
+    const QTransform transform = painter.deviceTransform();
+    if (transform.type() > QTransform::TxScale)
+        return point;
+    // + 1e-6: a half rounds down the page whatever float noise the mapping adds
+    const QPointF device = transform.map(point);
+    return transform.inverted().map(QPointF(std::floor(device.x() + 0.5 + 1e-6), std::floor(device.y() + 0.5 + 1e-6)));
+}
+
+qreal capBaseline(const QFont& font, qreal centerY)
+{
+    const QRectF cap = QFontMetricsF(font).tightBoundingRect(QStringLiteral("H"));
+    return centerY - (cap.top() + cap.bottom()) / 2.0;
+}
+
 QFont brandFont(int px, qreal letterSpacing)
 {
     QFont font = QApplication::font();
@@ -324,7 +359,8 @@ QPixmap icon(const QString& name, const QColor& color, int px, qreal devicePixel
     if (QPixmapCache::find(key, &cached))
         return cached;
 
-    QImage image = renderSvg(QString(":/lobby/icons/%1.svg").arg(name), QSize(px, px), devicePixelRatio);
+    const QString path = name.startsWith(QLatin1String(":/")) ? name : QString(":/lobby/icons/%1.svg").arg(name);
+    QImage image = renderSvg(path, QSize(px, px), devicePixelRatio);
     QPainter painter(&image);
     painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
     painter.fillRect(QRect(0, 0, px, px), color);
@@ -333,6 +369,96 @@ QPixmap icon(const QString& name, const QColor& color, int px, qreal devicePixel
     cached = QPixmap::fromImage(image);
     QPixmapCache::insert(key, cached);
     return cached;
+}
+
+QRectF paintButton(QPainter& painter, const QRectF& outer, const Tokens& t, ButtonKind kind,
+                   bool enabled, bool hover, bool down, qreal radius, int lip, bool dashed,
+                   QColor* ink)
+{
+    QRectF face = outer;
+    face.setBottom(outer.bottom() - lip);
+    if (down && lip > 0)
+        face.translate(0, lip - 1);
+
+    QColor top, bottom, border, lipColor, text;
+    bool highlight = false;
+    // A disabled button's lip, for callers that keep it so the button
+    // doesn't change size (the main window's header); the lobby's buttons
+    // pass no lip when disabled.
+    if (!enabled && dashed)
+    {
+        top = bottom = QColor(Qt::transparent);
+        border = t.line2;
+        lipColor = t.secondaryLip;
+        text = t.muted;
+    }
+    else if (!enabled)
+    {
+        top = bottom = t.panel2;
+        border = t.line;
+        lipColor = t.secondaryLip;
+        text = t.faint;
+    }
+    else
+    {
+        switch (kind)
+        {
+            case ButtonKind::Primary:
+                top = hover ? t.accentHi.lighter(108) : t.accentHi;
+                bottom = hover ? t.accent.lighter(108) : t.accent;
+                border = t.accentLo;
+                lipColor = t.accentLip;
+                text = Qt::white;
+                highlight = true;
+                break;
+            case ButtonKind::Secondary:
+                top = hover ? t.secondaryA.lighter(t.dark ? 118 : 102) : t.secondaryA;
+                bottom = hover ? t.secondaryB.lighter(t.dark ? 118 : 102) : t.secondaryB;
+                border = t.line2;
+                lipColor = t.secondaryLip;
+                text = t.ink;
+                highlight = true;
+                break;
+            case ButtonKind::Ghost:
+                top = bottom = hover ? t.tint : QColor(Qt::transparent);
+                border = t.line2;
+                text = t.ink2;
+                break;
+            case ButtonKind::Danger:
+                top = bottom = hover ? mix(t.bad, QColor(Qt::transparent), 0.12) : QColor(Qt::transparent);
+                border = mix(t.bad, QColor(Qt::transparent), 0.55);
+                text = t.bad;
+                break;
+        }
+    }
+
+    painter.save();
+    if (lip > 0)
+    {
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(lipColor);
+        painter.drawRoundedRect(outer, radius, radius);
+    }
+
+    QLinearGradient fill(face.topLeft(), face.bottomLeft());
+    fill.setColorAt(0, top);
+    fill.setColorAt(1, bottom);
+    painter.setBrush(fill);
+    painter.setPen(QPen(border, 1.0, !enabled && dashed ? Qt::DashLine : Qt::SolidLine));
+    painter.drawRoundedRect(face, radius, radius);
+
+    if (highlight)
+    {
+        QColor shine(255, 255, 255, kind == ButtonKind::Primary ? 66 : 14);
+        painter.setPen(QPen(shine, 1.0));
+        painter.drawLine(QPointF(face.left() + radius, face.top() + 1.0),
+                         QPointF(face.right() - radius, face.top() + 1.0));
+    }
+    painter.restore();
+
+    if (ink != nullptr)
+        *ink = text;
+    return face;
 }
 
 QPixmap flag(const QString& country, qreal devicePixelRatio)
@@ -630,6 +756,8 @@ QString styleSheet()
         QPushButton[chip="true"]:hover { color: @ink; }
         QPushButton[chip="true"]:checked { background-color: @raise; color: @ink; }
         QPushButton[chip="true"]:disabled { color: @faint; }
+        /* A stage list's variant on the list: as marked as its card. */
+        QPushButton#StageVariantChip:checked { background-color: @accentTint; color: @ink; border-color: @accent; }
         QFrame#ChipSeg { background-color: @well; border: 1px solid @line2; border-radius: 8px; }
         QFrame#ChipSeg QPushButton[chip="true"] {
             min-height: 20px; max-height: 20px; padding: 0 9px; border: none; border-radius: 6px;
@@ -684,5 +812,3 @@ QString styleSheet()
 } // namespace LobbyTheme
 } // namespace Dialog
 } // namespace UserInterface
-
-#endif // NETPLAY

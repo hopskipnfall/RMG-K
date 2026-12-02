@@ -64,7 +64,11 @@ pkg_check_modules(LIBUSB1 REQUIRED libusb-1.0)
 set(RMG_SOURCES
     UserInterface/MainWindow.cpp
     UserInterface/MainWindow.ui
+    UserInterface/MainWindowChrome.cpp
+    UserInterface/Dialog/Lobby/LobbyTheme.cpp
     UserInterface/Widget/RomBrowser/RomBrowserWidget.cpp
+    UserInterface/Widget/RomBrowser/RomBrowserItems.cpp
+    UserInterface/Widget/RomBrowser/RomLibrary.cpp
     UserInterface/Widget/RomBrowser/RomBrowserListViewWidget.cpp
     UserInterface/Widget/RomBrowser/RomBrowserGridViewWidget.cpp
     UserInterface/Widget/RomBrowser/RomBrowserLoadingWidget.cpp
@@ -93,6 +97,7 @@ set(RMG_SOURCES
     UserInterface/Dialog/LogDialog.ui
     UserInterface/NoFocusDelegate.cpp
     UserInterface/EventFilter.cpp
+    UserInterface/WheelGuard.cpp
     UserInterface/UIResources.rc
     UserInterface/UIResources.qrc
     UserInterface/Flags.qrc
@@ -129,6 +134,10 @@ if (NETPLAY)
     list(APPEND RMG_SOURCES
         UserInterface/KailleraSessionManager.cpp
         UserInterface/KailleraUIBridge.cpp
+        UserInterface/MainWindowStreamViewer.cpp
+        UserInterface/StreamViewer/StreamViewerProtocol.cpp
+        UserInterface/StreamViewer/StreamViewerHost.cpp
+        UserInterface/StreamViewer/StreamViewerClient.cpp
         UserInterface/Dialog/Kaillera/KailleraNetplayDialog.cpp
         UserInterface/Dialog/Kaillera/KailleraPlaybackDialog.cpp
         UserInterface/Dialog/Kaillera/PlaybackTimeline.cpp
@@ -137,12 +146,13 @@ if (NETPLAY)
         UserInterface/Dialog/Kaillera/KailleraP2PDialog.cpp
         UserInterface/Dialog/Kaillera/KailleraWaitingGamesDialog.cpp
         UserInterface/Dialog/Lobby/LobbyClient.cpp
-        UserInterface/Dialog/Lobby/LobbyTheme.cpp
         UserInterface/Dialog/Lobby/LobbyWidgets.cpp
         UserInterface/Dialog/Lobby/LobbyBrowsePanels.cpp
         UserInterface/Dialog/Lobby/LobbyPanelLayout.cpp
         UserInterface/Dialog/Lobby/LobbyRoomWindow.cpp
+        UserInterface/Dialog/Lobby/LobbyWatchTracker.cpp
         UserInterface/Dialog/Lobby/LobbySocialWidgets.cpp
+        UserInterface/Dialog/Lobby/LobbyChallengeTray.cpp
         UserInterface/Dialog/Lobby/LobbyPrivateChats.cpp
         UserInterface/Dialog/Lobby/LobbySocialDialogs.cpp
         UserInterface/Dialog/Lobby/LobbyConnectDialog.cpp
@@ -153,6 +163,7 @@ if (NETPLAY)
         UserInterface/Dialog/Lobby/LagStatsDialog.cpp
         UserInterface/Dialog/Lobby/NetplaySaveDialogs.cpp
         UserInterface/Dialog/Lobby/GameSettingsDialog.cpp
+        UserInterface/Dialog/Lobby/StageListDialog.cpp
         UserInterface/Dialog/Netplay/NetplayCommon.cpp
         UserInterface/Dialog/Netplay/CreateNetplaySessionDialog.cpp
         UserInterface/Dialog/Netplay/CreateNetplaySessionDialog.ui

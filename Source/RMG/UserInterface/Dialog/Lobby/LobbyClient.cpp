@@ -28,6 +28,7 @@
 #include <RMG-Core/LobbyIce.hpp>
 #include <RMG-Core/NetplaySave.hpp>
 #include <RMG-Core/GameOptions.hpp>
+#include <RMG-Core/RomSettings.hpp>
 #include <RMG-Core/Settings.hpp>
 #include <RMG-Core/Version.hpp>
 
@@ -57,6 +58,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <optional>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -414,12 +416,17 @@ namespace
     constexpr uint32_t PREMATCH_SECTION_CHEATS       = 1u << 0;
     constexpr uint32_t PREMATCH_SECTION_SAVE_DATA    = 1u << 1;
     constexpr uint32_t PREMATCH_SECTION_GAME_OPTIONS = 1u << 2;
+    constexpr uint32_t PREMATCH_SECTION_ROM_SETTINGS = 1u << 3;
 
     // saveData is the host's starting save, or null to start blank. It rides
     // compressed in its own section, which clients before save data refuse;
     // the lobby keeps them out of matches that use it. gameOptions, when there
     // are any, ride the same way (uncompressed: they're small), and a match
     // without them gets no section, so its manifest stays as it always was.
+    // The host's per-game ROM settings (counter factor and the rest) ride the
+    // same way when they differ from the ROM database's; without the section
+    // every client runs on the database's, whatever its own are. Clients
+    // before the section refuse a manifest that has it.
     bool buildPrematchManifest(const QString& romFile, const CoreNetplaySaveData* saveData,
                                const CoreNetplayGameOptions& gameOptions,
                                std::string& manifest, uint64_t& manifestHash, size_t& cheatCount)
@@ -442,13 +449,19 @@ namespace
         const bool hasGameOptions = !gameOptions.IsEmpty();
         if (hasGameOptions && !CoreSerializeNetplayGameOptions(gameOptions, gameOptionsSection))
             return false;
+        std::optional<CoreNetplayRomSettings> romSettings;
+        if (!CoreGetHostNetplayRomSettings(romFile.toStdU32String(), romSettings))
+            return false;
+        const std::string romSettingsSection =
+            romSettings ? CoreSerializeNetplayRomSettings(*romSettings) : std::string();
 
         manifest.clear();
         manifest.append("RMGKPMAN", 8);
         appendPrematchU32(manifest, 1);
         appendPrematchU32(manifest, PREMATCH_SECTION_CHEATS |
             (saveData != nullptr ? PREMATCH_SECTION_SAVE_DATA : 0u) |
-            (hasGameOptions ? PREMATCH_SECTION_GAME_OPTIONS : 0u));
+            (hasGameOptions ? PREMATCH_SECTION_GAME_OPTIONS : 0u) |
+            (romSettings ? PREMATCH_SECTION_ROM_SETTINGS : 0u));
         appendPrematchU32(manifest, static_cast<uint32_t>(cheatManifest.size()));
         manifest.append(cheatManifest);
         if (saveData != nullptr)
@@ -460,6 +473,11 @@ namespace
         {
             appendPrematchU32(manifest, static_cast<uint32_t>(gameOptionsSection.size()));
             manifest.append(gameOptionsSection);
+        }
+        if (romSettings)
+        {
+            appendPrematchU32(manifest, static_cast<uint32_t>(romSettingsSection.size()));
+            manifest.append(romSettingsSection);
         }
         manifestHash = prematchHashBytes(manifest);
         cheatCount = cheats.size();
@@ -481,7 +499,8 @@ namespace
             !readPrematchU32(manifest, offset, version) ||
             !readPrematchU32(manifest, offset, sectionMask) ||
             version != 1 ||
-            (sectionMask & ~(PREMATCH_SECTION_CHEATS | PREMATCH_SECTION_SAVE_DATA | PREMATCH_SECTION_GAME_OPTIONS)) != 0 ||
+            (sectionMask & ~(PREMATCH_SECTION_CHEATS | PREMATCH_SECTION_SAVE_DATA | PREMATCH_SECTION_GAME_OPTIONS |
+                             PREMATCH_SECTION_ROM_SETTINGS)) != 0 ||
             !readPrematchU32(manifest, offset, cheatManifestLen) ||
             offset + cheatManifestLen > manifest.size())
         {
@@ -521,6 +540,20 @@ namespace
             if (!CoreDeserializeNetplayGameOptions(section, gameOptions) || gameOptions.IsEmpty())
                 return false;
         }
+        // And the host's ROM settings: the ROM database's without the section.
+        std::optional<CoreNetplayRomSettings> romSettings;
+        if ((sectionMask & PREMATCH_SECTION_ROM_SETTINGS) != 0)
+        {
+            uint32_t romSettingsLen = 0;
+            if (!readPrematchU32(manifest, offset, romSettingsLen) || romSettingsLen > manifest.size() - offset)
+                return false;
+            const std::string section(manifest.data() + offset, romSettingsLen);
+            offset += romSettingsLen;
+            CoreNetplayRomSettings parsed;
+            if (!CoreDeserializeNetplayRomSettings(section, parsed))
+                return false;
+            romSettings = parsed;
+        }
         if (offset != manifest.size())
             return false;
 
@@ -529,6 +562,7 @@ namespace
             return false;
         CoreSetNetplaySaveData(saveData);
         CoreSetNetplayGameOptions(gameOptions);
+        CoreSetNetplayRomSettings(romSettings);
         return true;
     }
 
@@ -730,6 +764,9 @@ void LobbyClient::connectToServer(const QString& wsUrl, const QString& username,
     m_spectatorChatSupported = false;
     m_challengeSettingsSupported = false;
     m_pmSettingsSupported = false;
+    // Subscriptions end with the old connection.
+    m_spectateMatchIds.clear();
+    m_kfRecv.clear();
     emit localPlayersChanged();
 
     qInfo() << "Rollback lobby local IPv4 detection"
@@ -980,6 +1017,8 @@ void LobbyClient::onWsConnected()
     data["lateJoin"] = true;
     data["localPlayers"] = true;
     data["social"] = true;
+    // The lobby says which challenges it turned away while this PC played (CHALLENGE_MISSED).
+    data["challengeLog"] = true;
     data["spectatorChat"] = true;
     data["saveData"] = true;
     data["gameOptions"] = true;
@@ -1094,6 +1133,7 @@ void LobbyClient::handleEnvelope(const QJsonObject& env)
     else if (type == "CHALLENGE_SENT")       handleChallengeSent(data);
     else if (type == "CHALLENGE_INCOMING")   handleChallengeIncoming(data);
     else if (type == "CHALLENGE_RESULT")     handleChallengeResult(data);
+    else if (type == "CHALLENGE_MISSED")     handleChallengeMissed(data);
     else if (type == "CHALLENGE_GAMES_REPLY") handleChallengeGamesReply(data);
     else if (type == "PING_PROBE_REPLY")     handlePingProbeReply(data);
     else if (type == "PING_PROBE_INCOMING")  handlePingProbeIncoming(data);
@@ -1253,28 +1293,41 @@ void LobbyClient::handlePresenceFull(const QJsonObject& data)
         m_users.insert(u.id, u);
     }
     emit presenceFull();
+    if (!m_rooms.isEmpty())
+        emit roomListChanged();
 }
 
 void LobbyClient::handlePresenceDelta(const QJsonObject& data)
 {
+    bool roomPlayersChanged = false;
     for (const auto& v : data.value("added").toArray())
     {
         const auto u = parsePresenceUser(v.toObject());
         m_users.insert(u.id, u);
         emit userAdded(u.id);
+        roomPlayersChanged = true;
     }
     for (const auto& v : data.value("updated").toArray())
     {
         const auto u = parsePresenceUser(v.toObject());
+        const auto previous = m_users.constFind(u.id);
+        if (previous == m_users.constEnd() || previous->connection != u.connection ||
+            previous->username != u.username || previous->currentRoomId != u.currentRoomId)
+            roomPlayersChanged = true;
         m_users.insert(u.id, u);
         emit userUpdated(u.id);
     }
     for (const auto& v : data.value("removed").toArray())
     {
         const quint64 id = static_cast<quint64>(v.toDouble());
-        m_users.remove(id);
+        if (m_users.remove(id))
+            roomPlayersChanged = true;
         emit userRemoved(id);
     }
+    // ROOM_LIST and presence arrive independently. Refresh once per delta,
+    // after all seats in a local multiplayer group have been updated.
+    if (roomPlayersChanged && !m_rooms.isEmpty())
+        emit roomListChanged();
 }
 
 void LobbyClient::handleRoomList(const QJsonObject& data)
@@ -2349,6 +2402,7 @@ void LobbyClient::handleChatMsg(const QJsonObject& data)
     m.serverTimeMs   = static_cast<qint64>(data.value("serverTime").toDouble());
     m.fromAdmin      = data.value("admin").toBool();
     m.fromPlayer     = data.value("fromPlayer").toBool();
+    m.matchId        = static_cast<quint64>(data.value("matchId").toDouble());
     m.toUserId       = static_cast<quint64>(data.value("toUserId").toDouble());
     m.toUsername     = data.value("toUsername").toString();
     emit chatMessageReceived(m);
@@ -3001,8 +3055,8 @@ void LobbyClient::handleSpectateKeyframe(const QJsonObject& data)
     const int frame      = data.value("frame").toInt();
     const int chunkIndex = data.value("chunkIndex").toInt();
     const int chunkCount = data.value("chunkCount").toInt();
-    if (matchId == 0 || matchId != m_spectateMatchId)
-        return; // not the match being watched
+    if (matchId == 0 || !m_spectateMatchIds.contains(matchId))
+        return; // not a match being watched
     const QByteArray raw = QByteArray::fromBase64(data.value("data").toString().toLatin1());
     if (chunkCount <= 0 || chunkCount > MAX_RECEIVED_CHUNK_COUNT ||
         chunkIndex < 0 || chunkIndex >= chunkCount || raw.size() > MAX_RECEIVED_CHUNK_BYTES)
@@ -3010,44 +3064,35 @@ void LobbyClient::handleSpectateKeyframe(const QJsonObject& data)
 
     // (Re)start reassembly when a new keyframe appears. Chunks arrive in order over
     // the WS, but track per-index seen flags so a stray/duplicate can't corrupt it.
-    if (m_kfRecvFrame != frame || m_kfRecvCount != chunkCount || m_kfRecvChunkSeen.size() != chunkCount)
+    KeyframeAssembly& kf = m_kfRecv[matchId];
+    if (kf.frame != frame || kf.count != chunkCount || kf.chunkSeen.size() != chunkCount)
     {
-        m_kfRecvFrame = frame;
-        m_kfRecvCount = chunkCount;
-        m_kfRecvGot = 0;
-        m_kfRecvBuf.clear();
-        m_kfRecvChunkSeen = QList<bool>();
+        kf = KeyframeAssembly{};
+        kf.frame = frame;
+        kf.count = chunkCount;
         for (int i = 0; i < chunkCount; i++)
-            m_kfRecvChunkSeen.append(false);
+            kf.chunkSeen.append(false);
     }
-    if (!m_kfRecvChunkSeen[chunkIndex])
+    if (!kf.chunkSeen[chunkIndex])
     {
-        if (m_kfRecvBuf.size() + raw.size() > MAX_KEYFRAME_ENCODED_BYTES)
+        if (kf.buf.size() + raw.size() > MAX_KEYFRAME_ENCODED_BYTES)
         {
             qWarning() << "lobby: rejected oversized live replay keyframe";
-            m_kfRecvFrame = -1;
-            m_kfRecvCount = 0;
-            m_kfRecvGot = 0;
-            m_kfRecvBuf.clear();
-            m_kfRecvChunkSeen = QList<bool>();
+            m_kfRecv.remove(matchId);
             stopSpectate(matchId);
             emit spectateFailed(matchId, QStringLiteral("invalid_keyframe"));
             return;
         }
-        m_kfRecvChunkSeen[chunkIndex] = true;
-        m_kfRecvBuf.append(raw); // in-order append (server sends chunks sequentially)
-        m_kfRecvGot++;
+        kf.chunkSeen[chunkIndex] = true;
+        kf.buf.append(raw); // in-order append (server sends chunks sequentially)
+        kf.got++;
     }
-    if (m_kfRecvGot < m_kfRecvCount)
+    if (kf.got < kf.count)
         return;
 
-    const QByteArray encoded = m_kfRecvBuf;
-    const int doneFrame = m_kfRecvFrame;
-    m_kfRecvFrame = -1;
-    m_kfRecvCount = 0;
-    m_kfRecvGot = 0;
-    m_kfRecvBuf.clear();
-    m_kfRecvChunkSeen = QList<bool>();
+    const QByteArray encoded = kf.buf;
+    const int doneFrame = kf.frame;
+    m_kfRecv.remove(matchId);
 
     QByteArray full;
     if (!decodeSpectateKeyframe(encoded, full))
@@ -3068,16 +3113,16 @@ void LobbyClient::handleSpectateKeyframe(const QJsonObject& data)
 void LobbyClient::handleSpectateEnd(const QJsonObject& data)
 {
     const quint64 matchId = static_cast<quint64>(data.value("matchId").toDouble());
-    if (matchId == m_spectateMatchId)
-        m_spectateMatchId = 0;
+    m_spectateMatchIds.remove(matchId);
+    m_kfRecv.remove(matchId);
     emit spectateEnded(matchId, data.value("reason").toString());
 }
 
 void LobbyClient::handleSpectateFail(const QJsonObject& data)
 {
     const quint64 matchId = static_cast<quint64>(data.value("matchId").toDouble());
-    if (matchId == m_spectateMatchId)
-        m_spectateMatchId = 0;
+    m_spectateMatchIds.remove(matchId);
+    m_kfRecv.remove(matchId);
     emit spectateFailed(matchId, data.value("reason").toString());
 }
 
@@ -4152,11 +4197,13 @@ bool LobbyClient::allIcePeersConnected(const QList<LobbyMatchPeer>& peers, QStri
 
 // -------- Chat API --------
 
-void LobbyClient::sendChat(const QString& channel, const QString& message)
+void LobbyClient::sendChat(const QString& channel, const QString& message, quint64 matchId)
 {
     QJsonObject d;
     d["channel"] = channel;
     d["message"] = message;
+    if (matchId != 0)
+        d["matchId"] = QJsonValue(qint64(matchId));
     sendEnvelope("CHAT_SEND", d);
 }
 
@@ -4320,6 +4367,22 @@ void LobbyClient::handleChallengeResult(const QJsonObject& data)
     emit challengeEnded(challengeId,
                         static_cast<quint64>(data.value("toUserId").toDouble()),
                         data.value("result").toString());
+}
+
+void LobbyClient::handleChallengeMissed(const QJsonObject& data)
+{
+    const QJsonObject rom = data.value("rom").toObject();
+    Challenge c;
+    c.fromUserId = static_cast<quint64>(data.value("fromUserId").toDouble());
+    c.fromUsername = data.value("fromUsername").toString();
+    c.toUserId = static_cast<quint64>(data.value("toUserId").toDouble());
+    c.toUsername = data.value("toUsername").toString();
+    c.romName = rom.value("name").toString();
+    c.romMd5 = rom.value("md5").toString();
+    c.note = data.value("note").toString();
+    c.invite = data.value("invite").toBool();
+    c.roomName = data.value("roomName").toString();
+    emit challengeMissed(c, data.value("reason").toString());
 }
 
 void LobbyClient::handleChallengeGamesReply(const QJsonObject& data)
@@ -4513,6 +4576,12 @@ void LobbyClient::updateRoomGameOptions(const QList<LobbyGameOption>& options, c
         QJsonObject o;
         o["id"] = option.id;
         o["label"] = option.label;
+        if (!option.param.isEmpty())
+            o["param"] = option.param;
+        // The list's name; servers from before names drop it, and the room
+        // then shows how many stages it has.
+        if (!option.param.isEmpty() && !option.paramPresetId.isEmpty())
+            o["paramPreset"] = QJsonObject{ { "id", option.paramPresetId }, { "label", option.paramPresetLabel } };
         list.append(o);
     }
     QJsonObject d;
@@ -4534,7 +4603,13 @@ QList<LobbyClient::LobbyGameOption> LobbyClient::parseGameOptions(const QJsonVal
     for (const auto& v : value.toArray())
     {
         const QJsonObject o = v.toObject();
-        LobbyGameOption option{ o.value("id").toString(), o.value("label").toString() };
+        LobbyGameOption option{ o.value("id").toString(), o.value("label").toString(), o.value("param").toString() };
+        const QJsonObject name = o.value("paramPreset").toObject();
+        if (!option.param.isEmpty() && !name.value("id").toString().isEmpty() && !name.value("label").toString().isEmpty())
+        {
+            option.paramPresetId = name.value("id").toString();
+            option.paramPresetLabel = name.value("label").toString();
+        }
         if (!option.id.isEmpty())
             options.append(option);
     }
@@ -4708,7 +4783,9 @@ void LobbyClient::startSpectate(quint64 matchId)
 {
     QJsonObject d;
     d["matchId"] = QJsonValue(qint64(matchId));
-    m_spectateMatchId = matchId;
+    m_spectateMatchIds.insert(matchId);
+    // A fresh subscribe starts its keyframe over.
+    m_kfRecv.remove(matchId);
     sendEnvelope("SPECTATE_START", d);
 }
 
@@ -4716,8 +4793,8 @@ void LobbyClient::stopSpectate(quint64 matchId)
 {
     QJsonObject d;
     d["matchId"] = QJsonValue(qint64(matchId));
-    if (matchId == m_spectateMatchId)
-        m_spectateMatchId = 0;
+    m_spectateMatchIds.remove(matchId);
+    m_kfRecv.remove(matchId);
     sendEnvelope("SPECTATE_STOP", d);
 }
 
