@@ -481,6 +481,20 @@ bool Gekko::GameSession::PeerStats(i32 handle, GekkoPeerStats* stats)
     return false;
 }
 
+i32 Gekko::GameSession::PendingRollback()
+{
+    // The same frames HandleRollback would re-simulate right now.
+    if (!_started || IsLockstepActive() || IsPlayingLocally()) {
+        return 0;
+    }
+    const Frame min = _sync.GetMinIncorrectFrame();
+    if (min == GameInput::NULL_FRAME || min <= 0) {
+        return 0;
+    }
+    const Frame sync_frame = _config.limited_saving ? _last_saved_frame : min - 1;
+    return std::max<i32>(0, _sync.GetCurrentFrame() - 1 - sync_frame);
+}
+
 void Gekko::GameSession::DisconnectPlayer(i32 handle)
 {
 	// Mirror MessageSystem::HandleTooFarBehindActors for a single actor, but
@@ -623,7 +637,13 @@ void Gekko::GameSession::HandleReceivedInputs()
             const Frame last_recv = _sync.GetLastReceivedFrom(handle) + 1;
             const Frame last_added = _msg.GetLastAddedInputFrom(handle);
 
-            assert(last_added - last_recv <= 128); // more then 128 frames behind sounds incorrect.
+            // A peer can send up to 65535 frames in one packet. Release builds
+            // compile asserts out, so disconnect it instead (as upstream does)
+            // rather than leaving its inputs stuck beyond the window.
+            if (last_added - last_recv > 128) {
+                DisconnectPlayer(handle);
+                continue;
+            }
 
             auto& input_q = _msg.GetNetPlayerQueue(handle);
             const Frame min_frame = last_added - (i32)input_q.size() + 1;

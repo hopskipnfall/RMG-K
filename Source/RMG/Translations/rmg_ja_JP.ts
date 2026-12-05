@@ -232,8 +232,8 @@
             <translation>最大メッセージ数</translation>
         </message>
         <message>
-            <source>Show Kaillera port labels</source>
-            <translation>Kailleraのポートラベルを表示する</translation>
+            <source>Show port labels</source>
+            <translation>ポートラベルを表示する</translation>
         </message>
         <message>
             <source>The On-Screen Display will only work with OpenGL video plugins.</source>
@@ -1176,6 +1176,38 @@
         <message>
             <source>Captured screenshot.</source>
             <translation>スクリーンショットを撮影しました。</translation>
+        </message>
+        <message>
+            <source>Saving state to slot: %1</source>
+            <translation>スロット %1 にステートを保存しています</translation>
+        </message>
+        <message>
+            <source>Saving state to: %1</source>
+            <translation>ステートを保存しています: %1</translation>
+        </message>
+        <message>
+            <source>Save State (*.state);;All Files (*)</source>
+            <translation>セーブステート (*.state);;すべてのファイル (*)</translation>
+        </message>
+        <message>
+            <source>Project64 save states can't be made during a match. Save as .state instead.</source>
+            <translation>対戦中は Project64 形式のセーブステートを作成できません。.state 形式で保存してください。</translation>
+        </message>
+        <message>
+            <source>Still saving the last save state.</source>
+            <translation>前回のステートをまだ保存しています。</translation>
+        </message>
+        <message>
+            <source>Save state available again in %1 s.</source>
+            <translation>ステートの保存は %1 秒後に再びできます。</translation>
+        </message>
+        <message>
+            <source>Still saving the last screenshot.</source>
+            <translation>前回のスクリーンショットをまだ保存しています。</translation>
+        </message>
+        <message>
+            <source>Screenshot available again in %1 s.</source>
+            <translation>スクリーンショットは %1 秒後に再び撮影できます。</translation>
         </message>
         <message>
             <source>Core Error</source>
@@ -3497,6 +3529,50 @@ ROMディレクトリへ追加して一覧を更新してから、もう一度�
             <translation>相手のRMG-Kのバージョンが異なります</translation>
         </message>
         <message>
+            <source>Different version</source>
+            <translation>バージョン違い</translation>
+        </message>
+        <message>
+            <source>%1 is on a different RMG-K version (%2; you have %3), so they can't join a game that's running. They can play in the next match.</source>
+            <translation>%1はRMG-Kのバージョンが異なる（%2、あなたは%3）ため、進行中のゲームには参加できません。次の対戦から参加できます。</translation>
+        </message>
+        <message>
+            <source>%1 is on a different RMG-K version, so they can't join a game that's running. They can play in the next match.</source>
+            <translation>%1はRMG-Kのバージョンが異なるため、進行中のゲームには参加できません。次の対戦から参加できます。</translation>
+        </message>
+        <message>
+            <source>%1 is waiting to join, but they're on a different RMG-K version, so they can't be added to this game. They can play in the next match.</source>
+            <translation>%1が参加待ちですが、RMG-Kのバージョンが異なるため、このゲームには追加できません。次の対戦から参加できます。</translation>
+        </message>
+        <message>
+            <source>%1 is waiting to join, but they're on a different RMG-K version from the host, so they'll play in the next match.</source>
+            <translation>%1が参加待ちですが、ホストとRMG-Kのバージョンが異なるため、次の対戦から参加します。</translation>
+        </message>
+        <message>
+            <source>%1 is waiting for the next match (different version)</source>
+            <translation>%1は次の対戦を待っています（バージョン違い）</translation>
+        </message>
+        <message>
+            <source>A match is in progress. You're on a different RMG-K version from the host (you have %1, they have %2), so you can't be added to it. You'll play in the next match.</source>
+            <translation>対戦が進行中です。ホストとRMG-Kのバージョンが異なる（あなたは%1、ホストは%2）ため、この対戦には追加されません。次の対戦から参加します。</translation>
+        </message>
+        <message>
+            <source>You'll play in the next match</source>
+            <translation>次の対戦から参加します</translation>
+        </message>
+        <message>
+            <source>You're on a different RMG-K version from the host, so you can't join the game that's running.</source>
+            <translation>ホストとRMG-Kのバージョンが異なるため、進行中のゲームには参加できません。</translation>
+        </message>
+        <message>
+            <source>%1 can't join this game</source>
+            <translation>%1はこのゲームに参加できません</translation>
+        </message>
+        <message>
+            <source>They're on a different RMG-K version. They can play in the next match.</source>
+            <translation>RMG-Kのバージョンが異なります。次の対戦から参加できます。</translation>
+        </message>
+        <message>
             <source>another player is joining right now</source>
             <translation>別のプレイヤーが参加中です</translation>
         </message>
@@ -5687,6 +5763,10 @@ A local replay is saved only if Save replay is on.</source>
             <translation>対戦中です。参加すると、ホストがゲームに追加できます。</translation>
         </message>
         <message>
+            <source>Match in progress on a different RMG-K version from yours, so the host can't add you to it. Join to play in the next match.</source>
+            <translation>あなたとは異なるRMG-Kのバージョンで対戦中のため、ホストはあなたをこの対戦に追加できません。参加すると次の対戦から遊べます。</translation>
+        </message>
+        <message>
             <source>Needs %1 seats</source>
             <translation>%1席必要</translation>
         </message>
@@ -6255,6 +6335,10 @@ A local replay is saved only if Save replay is on.</source>
         <message>
             <source>Rollbacks went up to %1 frames. That comes from ping, not lag: a higher frame delay means fewer and shorter rollbacks.</source>
             <translation>ロールバックは最大%1フレームでした。これはラグではなくPingによるものです。フレーム遅延を増やすと、ロールバックは少なく短くなります。</translation>
+        </message>
+        <message>
+            <source>Your graphics driver holds every picture until the screen is ready, which usually means vsync or a frame rate limit is forced in the NVIDIA, AMD or Intel control panel. That delays your pictures and your inputs; turn those settings off for RMG-K.</source>
+            <translation>グラフィックスドライバーが、画面の準備ができるまで毎フレームの表示を待たせています。多くの場合、NVIDIA・AMD・Intel のコントロールパネルで垂直同期またはフレームレート制限が強制されています。そのため映像と入力が遅れます。RMG-K ではこれらの設定をオフにしてください。</translation>
         </message>
         <message>
             <source>The game is frozen right now: it has waited %1 for %2.</source>
@@ -6988,6 +7072,14 @@ A local replay is saved only if Save replay is on.</source>
     <message>
         <source>Light</source>
         <translation>ライト</translation>
+    </message>
+    <message>
+        <source>Green</source>
+        <translation>グリーン</translation>
+    </message>
+    <message>
+        <source>Cream</source>
+        <translation>クリーム</translation>
     </message>
     <message>
         <source>Layout</source>
