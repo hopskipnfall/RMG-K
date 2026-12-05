@@ -21,11 +21,13 @@
 #include <QTextCursor>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWidgetAction>
 
 #include <algorithm>
 #include <memory>
+#include <utility>
 
 using namespace UserInterface::Dialog;
 using LobbyTheme::Role;
@@ -44,6 +46,7 @@ namespace
     const char* const kDangerProperty = "lobbyMenuDanger";
     const char* const kNoteProperty   = "lobbyMenuNote";
     const char* const kPingProperty   = "lobbyMenuPing";     // ping limit bars as the icon
+    const char* const kSwatchProperty = "lobbyMenuSwatch";   // a color swatch as the icon
     const char* const kStayProperty   = "lobbyMenuStayOpen"; // triggering it leaves the menu open
 
     // A heading between a menu's groups of items.
@@ -174,6 +177,13 @@ QAction* LobbyMenu::addPingItem(int maxPingMs, const QString& text, bool checked
     return action;
 }
 
+QAction* LobbyMenu::addSwatchItem(const QColor& color, const QString& text, bool checked, QActionGroup* group)
+{
+    QAction* action = addCheckItem(QString(), text, checked, group);
+    action->setProperty(kSwatchProperty, color);
+    return action;
+}
+
 void LobbyMenu::mouseReleaseEvent(QMouseEvent* event)
 {
     QAction* action = actionAt(event->position().toPoint());
@@ -251,7 +261,8 @@ void LobbyMenu::paintEvent(QPaintEvent*)
 
         const QString iconName = action->property(kIconProperty).toString();
         const QVariant ping = action->property(kPingProperty);
-        const int textLeft = iconName.isEmpty() && !ping.isValid() ? 13 : kMenuTextLeft;
+        const QVariant swatch = action->property(kSwatchProperty);
+        const int textLeft = iconName.isEmpty() && !ping.isValid() && !swatch.isValid() ? 13 : kMenuTextLeft;
         if (!iconName.isEmpty())
         {
             painter.drawPixmap(r.left() + kMenuIconLeft, r.center().y() - kMenuIconSize / 2,
@@ -261,6 +272,13 @@ void LobbyMenu::paintEvent(QPaintEvent*)
         {
             painter.drawPixmap(r.left() + kMenuIconLeft, r.center().y() - 7,
                                LobbyTheme::pingLimitIcon(ping.toInt(), iconColor, devicePixelRatioF()));
+        }
+        else if (swatch.isValid())
+        {
+            const QRectF chip(r.left() + kMenuIconLeft + 0.5, r.center().y() - 6.5, 14, 14);
+            painter.setPen(QPen(t.line2, 1.0));
+            painter.setBrush(swatch.value<QColor>());
+            painter.drawRoundedRect(chip, 4, 4);
         }
         if (action->isCheckable() && action->isChecked())
         {
@@ -595,20 +613,23 @@ void PlayerTile::paintEvent(QPaintEvent*)
     painter.setRenderHint(QPainter::Antialiasing);
     const Tokens& t = LobbyTheme::tokens();
 
-    uint hash = 0;
-    for (const QChar ch : m_name)
-        hash = hash * 31 + ch.toLower().unicode();
-    const int slot = 1 + int(hash % 4);
-    QColor color = LobbyTheme::portColor(slot);
+    // The color scheme's, as your own avatar in the header is.
+    QColor top = t.accentHi;
+    QColor bottom = t.accentLo;
+    QColor ink = t.onAccent;
     if (m_dimmed)
-        color = LobbyTheme::mix(color, t.line2, 0.25);
+    {
+        top = LobbyTheme::mix(top, t.line2, 0.25);
+        bottom = LobbyTheme::mix(bottom, t.line2, 0.25);
+        ink = LobbyTheme::mix(ink, t.line2, 0.5);
+    }
 
     const qreal radius = width() * 0.22;
     QPainterPath shape;
     shape.addRoundedRect(QRectF(rect()), radius, radius);
     QLinearGradient fill(0, 0, width(), height());
-    fill.setColorAt(0, LobbyTheme::mix(color, QColor(Qt::white), 0.85));
-    fill.setColorAt(1, LobbyTheme::mix(color, QColor(Qt::black), 0.55));
+    fill.setColorAt(0, top);
+    fill.setColorAt(1, bottom);
     painter.fillPath(shape, fill);
     painter.setClipPath(shape);
     painter.fillRect(QRect(0, height() - 2, width(), 2), QColor(0, 0, 0, 56));
@@ -616,8 +637,7 @@ void PlayerTile::paintEvent(QPaintEvent*)
     painter.setRenderHint(QPainter::Antialiasing, false);
     LobbyTheme::paintScanlines(painter, QRectF(rect()), QColor(0, 0, 0, 28));
 
-    const bool darkInk = !t.dark ? false : (slot == 3 || slot == 4);
-    painter.setPen(darkInk ? QColor(0, 0, 0, 200) : QColor(Qt::white));
+    painter.setPen(ink);
     painter.setFont(LobbyTheme::pixelFont(int(width() * 0.46)));
     painter.drawText(QRectF(rect()).translated(0, LobbyTheme::pixelTextDrop(painter.font())), Qt::AlignCenter, LobbyTheme::nameInitial(m_name));
 }
@@ -659,9 +679,18 @@ ChatView::ChatView(QWidget* parent)
     keepChatAtBottom(this);
 }
 
-QString ChatView::userHref(quint64 userId)
+QString ChatView::userHref(quint64 userId, const QString& name)
 {
-    return kUserScheme + QString::number(userId);
+    // lobby-user:<id>/<name, percent-encoded>
+    QString href = kUserScheme + QString::number(userId);
+    if (!name.isEmpty())
+        href += QLatin1Char('/') + QString::fromLatin1(QUrl::toPercentEncoding(name));
+    return href;
+}
+
+void ChatView::setUserResolver(std::function<quint64(quint64, const QString&)> resolver)
+{
+    m_resolver = std::move(resolver);
 }
 
 void ChatView::addLine(const QString& html)
@@ -678,7 +707,17 @@ void ChatView::addLine(const QString& html)
 quint64 ChatView::userAt(const QPoint& pos) const
 {
     const QString href = anchorAt(pos);
-    return href.startsWith(kUserScheme) ? href.mid(kUserScheme.size()).toULongLong() : 0;
+    if (!href.startsWith(kUserScheme))
+        return 0;
+    const QString rest = href.mid(kUserScheme.size());
+    const qsizetype slash = rest.indexOf(QLatin1Char('/'));
+    const quint64 userId = (slash < 0 ? rest : rest.left(slash)).toULongLong();
+    if (userId == 0)
+        return 0;
+    if (!m_resolver)
+        return userId;
+    const QString name = slash < 0 ? QString() : QUrl::fromPercentEncoding(rest.mid(slash + 1).toLatin1());
+    return m_resolver(userId, name);
 }
 
 void ChatView::mousePressEvent(QMouseEvent* event)
@@ -689,6 +728,8 @@ void ChatView::mousePressEvent(QMouseEvent* event)
 
 void ChatView::mouseMoveEvent(QMouseEvent* event)
 {
+    // The pointer only over a name that opens a menu; text everywhere else,
+    // and on a name whose player has gone.
     viewport()->setCursor(userAt(event->position().toPoint()) != 0 ? Qt::PointingHandCursor : Qt::IBeamCursor);
     QTextEdit::mouseMoveEvent(event);
 }

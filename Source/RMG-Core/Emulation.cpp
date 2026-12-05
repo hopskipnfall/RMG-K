@@ -37,11 +37,14 @@
 
 #include "m64p/Api.hpp"
 
+#include "ScriptingHooks.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
+#include <iostream>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
@@ -295,6 +298,50 @@ static bool parse_lobby_address(const std::string& address, int& frameDelay, int
 // Frame counter for Kaillera sync (updated via frame callback)
 static int s_CurrentFrame = 0;
 
+static bool pif_channel_has_command(const pif_channel& channel)
+{
+    return channel.tx != nullptr &&
+           channel.rx != nullptr &&
+           channel.tx_buf != nullptr &&
+           channel.rx_buf != nullptr;
+}
+
+// Snapshot of controller channel data captured on each PIF read.
+// Populated by SnapshotPifChannels; consumed by CoreGetControllerState.
+struct PifControllerSnapshot {
+    bool valid = false;
+    bool connected = false;
+    uint8_t data[4] = {};  // [buttons_hi][buttons_lo][x][y]
+};
+static PifControllerSnapshot s_ControllerSnapshot[PIF_CONTROLLER_CHANNELS_COUNT] = {};
+
+static void SnapshotPifChannels(struct pif* pif)
+{
+    for (int i = 0; i < PIF_CONTROLLER_CHANNELS_COUNT; i++) {
+        const pif_channel& ch = pif->channels[i];
+        const bool has = pif_channel_has_command(ch);
+        // Bit 0x80 of the rx length byte is the JoyBus "device not present" error flag.
+        // It is set by the core when no controller is connected on this channel.
+        const bool connected = has && (*ch.rx & 0x80) == 0;
+        s_ControllerSnapshot[i].connected = connected;
+        if (connected && ch.tx_buf[0] == JCMD_CONTROLLER_READ) {
+            s_ControllerSnapshot[i].valid = true;
+            s_ControllerSnapshot[i].data[0] = ch.rx_buf[0];
+            s_ControllerSnapshot[i].data[1] = ch.rx_buf[1];
+            s_ControllerSnapshot[i].data[2] = ch.rx_buf[2];
+            s_ControllerSnapshot[i].data[3] = ch.rx_buf[3];
+        } else {
+            s_ControllerSnapshot[i].valid = false;
+        }
+    }
+}
+
+#ifdef SCRIPTING_ENABLED
+static void ScriptingPifCallback(struct pif* pif)
+{
+    SnapshotPifChannels(pif);
+}
+#endif
 // Set by the video extension while M64CMD_EXECUTE runs (on the emulation
 // thread, or a plugin thread it waits for) and read once it returns.
 static std::string s_EmulationStartError;
@@ -312,12 +359,13 @@ static int s_CachedNumReceived = 0;
 // This is more reliable than comparing frame numbers due to callback timing
 static bool s_SyncedThisFrame = false;
 
-static bool pif_channel_has_command(const pif_channel& channel)
+// The game sets each command's tx/rx lengths in PIF RAM, and a netplay host can
+// patch the game's code, so check them before writing a fixed-size response
+// into rx_buf (mirrors upstream mupen64plus-core 305d57a for netplay.c).
+static bool pif_channel_has_lengths(const pif_channel& channel, uint8_t tx, uint8_t rx)
 {
-    return channel.tx != nullptr &&
-           channel.rx != nullptr &&
-           channel.tx_buf != nullptr &&
-           channel.rx_buf != nullptr;
+    return (*channel.tx & 0x3f) == tx &&
+           (*channel.rx & 0x3f) == rx;
 }
 #endif
 // Frame callback function
@@ -335,8 +383,48 @@ static void FrameCallback(unsigned int frameIndex)
     // is exactly one call per real emulated frame - never inflated by resim.
     Replay::OnFrame();
 #endif
+
+    if (CoreGetScriptingHooks().onFrameUpdate) {
+        // If the core exports debugger functions, sample the current PC once per frame.
+        uint32_t pc = 0;
+        {
+            using ptr_DebugGetCPUDataPtr = void* (*)(m64p_dbg_cpu_data);
+            static ptr_DebugGetCPUDataPtr getPtr = nullptr;
+            static bool resolved = false;
+            if (!resolved) {
+                void* coreHandle = m64p::Core.GetHandle();
+                if (coreHandle) {
+#ifdef _WIN32
+                    getPtr = (ptr_DebugGetCPUDataPtr)GetProcAddress((HMODULE)coreHandle, "DebugGetCPUDataPtr");
+#else
+                    getPtr = (ptr_DebugGetCPUDataPtr)dlsym(coreHandle, "DebugGetCPUDataPtr");
+#endif
+                }
+                resolved = true;
+            }
+            if (getPtr) {
+                // Read EPC (COP0 register 14): the address where the game was executing
+                // when the VI interrupt fired. M64P_CPU_PC gives the interrupt handler's
+                // PC (always OS kernel code), while EPC gives the interrupted game code.
+                uint32_t* cp0 = static_cast<uint32_t*>(getPtr(M64P_CPU_REG_COP0));
+                if (cp0) {
+                    pc = cp0[14]; // CP0_EPC_REG
+                }
+            }
+        }
+        CoreGetScriptingHooks().onFrameUpdate(pc);
+    }
 }
 
+// Per-instruction PC callback (called from mupen64plus-core interpreter loop)
+#ifdef SCRIPTING_ENABLED
+static void ScriptingPCCallback(void* Context, uint32_t pc)
+{
+    (void)Context;
+    if (CoreGetScriptingHooks().onPCUpdate)
+        CoreGetScriptingHooks().onPCUpdate(pc);
+}
+#endif
 // Spectate keyframe restore: a savestate the spectator must load before consuming any
 // recorded input, so its replay starts from the broadcaster's snapshot (frame F) rather
 // than boot. Staged from the UI thread (CoreStageSpectateKeyframe); loaded exactly once
@@ -344,6 +432,8 @@ static void FrameCallback(unsigned int frameIndex)
 // must run on the emulation thread, not cross-thread from the UI.
 static std::mutex          s_SpectateKeyframeMutex;
 static std::vector<unsigned char> s_SpectateKeyframeBuf;
+// emulation-thread-owned copy handed to the deferred load (see the staging code)
+static std::vector<unsigned char> s_SpectateKeyframeLoadBuf;
 static int                 s_SpectateKeyframeFrame = -1;
 static bool                s_SpectateKeyframeStaged = false;
 static bool                s_SpectateKeyframeLoaded = false;
@@ -460,6 +550,9 @@ static std::atomic<int> s_PlaybackSpeedRestore{-1};
 // Kaillera PIF sync callback (called from mupen64plus-core after netplay sync)
 static void KailleraPifSyncCallback(struct pif* pif)
 {
+#ifdef SCRIPTING_ENABLED
+    SnapshotPifChannels(pif);
+#endif
 #ifdef NETPLAY
     if (rmgk_gekko::is_netplay_session_active()) {
         return;
@@ -514,9 +607,14 @@ static void KailleraPifSyncCallback(struct pif* pif)
 #ifdef RMGK_HAVE_P2P_TRANSPORT
             if (s_SpectateKeyframeStaged && !s_SpectateKeyframeLoaded && !s_SpectateKeyframeBuf.empty() &&
                 n02::playbackGetTotalFrames() > 0) {
+                // The deferred load keeps a raw pointer until gen_interrupt drains it,
+                // outside this lock. Hand it a copy only this thread touches, so a new
+                // keyframe arriving or CoreClearSpectateKeyframe() on the UI thread
+                // can't free the buffer underneath it.
+                s_SpectateKeyframeLoadBuf = s_SpectateKeyframeBuf;
                 CoreRollbackState kfState{};
-                kfState.buffer = s_SpectateKeyframeBuf.data();
-                kfState.len    = static_cast<int>(s_SpectateKeyframeBuf.size());
+                kfState.buffer = s_SpectateKeyframeLoadBuf.data();
+                kfState.len    = static_cast<int>(s_SpectateKeyframeLoadBuf.size());
                 kfState.frame  = s_SpectateKeyframeFrame;
                 const bool deferOk = CoreRollbackLoadGameStateDeferred(kfState);
 
@@ -627,7 +725,8 @@ static void KailleraPifSyncCallback(struct pif* pif)
         // krec fully populates the buffer — reading the local controller here is what
         // drove the spectator's P1 with the viewer's joystick.
         uint32_t sync_buffer[MAX_PLAYERS] = {0};
-        if (!inPlayback) {
+        if (!inPlayback && pif_channel_has_command(pif->channels[0]) &&
+            pif_channel_has_lengths(pif->channels[0], 1, 4)) {
             uint8_t* rx = pif->channels[0].rx_buf;
             sync_buffer[0] = (rx[0] << 24) | (rx[1] << 16) | (rx[2] << 8) | rx[3];
         }
@@ -716,14 +815,14 @@ static void KailleraPifSyncCallback(struct pif* pif)
 
             if (cmd == JCMD_STATUS || cmd == JCMD_RESET) {
                 // Controller detection - force standard controller type response
-                if (pif->channels[i].rx_buf != NULL) {
+                if (pif_channel_has_lengths(pif->channels[i], 1, 3)) {
                     uint16_t type = 0x0500; // JDT_JOY_ABS_COUNTERS | JDT_JOY_PORT
                     pif->channels[i].rx_buf[0] = (uint8_t)(type >> 0);
                     pif->channels[i].rx_buf[1] = (uint8_t)(type >> 8);
                     pif->channels[i].rx_buf[2] = 0; // No pak status
                 }
             }
-            else if (cmd == JCMD_CONTROLLER_READ) {
+            else if (cmd == JCMD_CONTROLLER_READ && pif_channel_has_lengths(pif->channels[i], 1, 4)) {
                 // Write synced controller input from cache (only when populated)
                 if (s_CachedNumReceived > 0 && i < s_CachedNumReceived && pif->channels[i].rx_buf != NULL) {
                     uint8_t* rx = pif->channels[i].rx_buf;
@@ -740,11 +839,11 @@ static void KailleraPifSyncCallback(struct pif* pif)
                     rx[0] = rx[1] = rx[2] = rx[3] = 0;
                 }
             }
-            else if (cmd == JCMD_PAK_READ && pif->channels[i].rx_buf != NULL) {
+            else if (cmd == JCMD_PAK_READ && pif_channel_has_lengths(pif->channels[i], 3, 33)) {
                 // No controller pak present
                 pif->channels[i].rx_buf[32] = 255;
             }
-            else if (cmd == JCMD_PAK_WRITE && pif->channels[i].rx_buf != NULL) {
+            else if (cmd == JCMD_PAK_WRITE && pif_channel_has_lengths(pif->channels[i], 35, 1)) {
                 // No controller pak present
                 pif->channels[i].rx_buf[0] = 255;
             }
@@ -1374,9 +1473,9 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
         }
 #endif
 
-#ifdef NETPLAY
-        // Register Kaillera PIF sync callback (works with any input plugin)
-        // Get function pointer dynamically since mupen64plus is loaded at runtime
+#if defined(SCRIPTING_ENABLED) || defined(NETPLAY)
+        // Register PIF sync callback for scripting input capture and/or Kaillera netplay.
+        // Get function pointer dynamically since mupen64plus is loaded at runtime.
         typedef void (*set_pif_sync_callback_t)(pif_sync_callback_t);
         void* coreHandle = m64p::Core.GetHandle();
         if (coreHandle)
@@ -1390,7 +1489,16 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
 #endif
             if (set_callback)
             {
-                set_callback(address == "KAILLERA" ? KailleraPifSyncCallback : nullptr);
+#ifdef NETPLAY
+                if (address == "KAILLERA")
+                    set_callback(KailleraPifSyncCallback);
+                else
+#endif
+#ifdef SCRIPTING_ENABLED
+                    set_callback(ScriptingPifCallback);
+#else
+                    set_callback(nullptr);
+#endif
             }
 
             // A recording being played back drives its players' controllers
@@ -1410,6 +1518,24 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
                     CoreGetKailleraNumPlayers() : 0);
             }
         }
+
+#ifdef SCRIPTING_ENABLED
+        // Register per-instruction PC callback for scripting
+        typedef m64p_error (*set_pc_callback_t)(void (*)(void *, uint32_t), void *);
+        set_pc_callback_t SetPCCallback = nullptr;
+        if (coreHandle)
+        {
+#ifdef _WIN32
+            SetPCCallback = (set_pc_callback_t)GetProcAddress((HMODULE)coreHandle, "SetPCCallback");
+#else
+            SetPCCallback = (set_pc_callback_t)dlsym(coreHandle, "SetPCCallback");
+#endif
+            if (SetPCCallback)
+            {
+                SetPCCallback(ScriptingPCCallback, nullptr);
+            }
+        }
+#endif
 #endif
 
         CoreRollbackSetVerboseStats(CoreSettingsGetBoolValue(SettingsID::Rollback_VerboseStats));
@@ -1555,6 +1681,9 @@ CORE_EXPORT bool CoreStopEmulation(void)
     CoreSetKailleraPlayerNumber(0);
 #endif
 
+    if (CoreGetScriptingHooks().onEmulationStop)
+        CoreGetScriptingHooks().onEmulationStop();
+
     return ret == M64ERR_SUCCESS;
 }
 
@@ -1589,6 +1718,9 @@ CORE_EXPORT bool CorePauseEmulation(void)
         CoreSetError(error);
     }
 
+    if (ret == M64ERR_SUCCESS && CoreGetScriptingHooks().onEmulationPause)
+        CoreGetScriptingHooks().onEmulationPause();
+
     return ret == M64ERR_SUCCESS;
 }
 
@@ -1622,6 +1754,9 @@ CORE_EXPORT bool CoreResumeEmulation(void)
         error += m64p::Core.ErrorMessage(ret);
         CoreSetError(error);
     }
+
+    if (ret == M64ERR_SUCCESS && CoreGetScriptingHooks().onEmulationResume)
+        CoreGetScriptingHooks().onEmulationResume();
 
     return ret == M64ERR_SUCCESS;
 }
@@ -1703,6 +1838,14 @@ CORE_EXPORT bool CoreResetEmulation(bool hard)
         return false;
     }
 
+    // every path ends here, controller hotkeys included: a reset on one
+    // player's machine desyncs the match
+    if (CoreIsSynchronizedNetplayActive())
+    {
+        CoreSetError("CoreResetEmulation Failed: cannot reset emulation during netplay!");
+        return false;
+    }
+
     if (CoreIsEmulationPaused())
     {
         error = "CoreResetEmulation Failed: ";
@@ -1768,4 +1911,28 @@ CORE_EXPORT int CoreGetCurrentFrameCount(void)
 {
     // Return frame counter updated via frame callback
     return s_CurrentFrame;
+}
+
+CORE_EXPORT bool CoreGetControllerState(int port, bool& connected, bool& valid, uint8_t (&rx)[4])
+{
+    if (port < 0 || port >= PIF_CONTROLLER_CHANNELS_COUNT)
+        return false;
+    const PifControllerSnapshot& snap = s_ControllerSnapshot[port];
+    connected = snap.connected;
+    valid     = snap.valid;
+    if (snap.valid) {
+        rx[0] = snap.data[0];
+        rx[1] = snap.data[1];
+        rx[2] = snap.data[2];
+        rx[3] = snap.data[3];
+    }
+    return true;
+}
+
+CORE_EXPORT bool CoreAreOnPCHooksSupported(void)
+{
+    // on_pc hooks only work with interpreter modes (0=pure, 1=cached)
+    // JIT/dynarec (2+) doesn't support per-instruction callbacks
+    int cpuEmulator = CoreSettingsGetIntValue(SettingsID::Core_CPU_Emulator);
+    return cpuEmulator < 2;
 }

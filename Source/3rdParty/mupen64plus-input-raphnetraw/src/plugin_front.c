@@ -198,6 +198,26 @@ EXPORT void CALL RaphnetArmPadSamples(uint64_t ticket, pb_pad_sample_callback sa
     pb_armButtonHint(EMU_2_ADAP_PORT(0), ticket, 0, NULL, sample);
 }
 
+/* Rollback netplay asks this once per real frame, just before its controller
+ * read: when the cached worker's next result lands. Direct reads have nothing
+ * to wait for and return 0. Same contract as RMG-Input's InputGetPadSchedule. */
+EXPORT int CALL InputGetPadSchedule(int Control, int *intervalUs, int *dueInUs, int *marginUs)
+{
+    if (!intervalUs || !dueInUs || !marginUs) return 0;
+    *intervalUs = *dueInUs = *marginUs = 0;
+    if (Control < 0 || Control >= MAX_CONTROLLERS) return 0;
+    return pb_getSchedule(EMU_2_ADAP_PORT(Control), intervalUs, dueInUs, marginUs);
+}
+
+/* For rollback netplay's pad_wait log: how long ago, in microseconds, the
+ * controller's newest state arrived, or -1. Same contract as RMG-Input's
+ * InputGetPadStateAgeUs; atomic reads only. */
+EXPORT int CALL InputGetPadStateAgeUs(int Control)
+{
+    if (Control < 0 || Control >= MAX_CONTROLLERS) return -1;
+    return pb_getStateAge(EMU_2_ADAP_PORT(Control));
+}
+
 EXPORT void CALL RaphnetEndSession(void)
 {
     pb_romClosed();

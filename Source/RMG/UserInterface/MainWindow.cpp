@@ -42,6 +42,10 @@
 #include "Callbacks.hpp"
 #include "VidExt.hpp"
 
+#ifdef SCRIPTING_ENABLED
+#include <RMG-Scripting/ScriptManager.hpp>
+#endif
+
 #ifdef UPDATER
 #include <QNetworkAccessManager>
 #include <QJsonDocument>
@@ -2140,7 +2144,8 @@ void MainWindow::configureUI(QApplication* app, bool showUI)
     this->ui_Widgets->addWidget(this->ui_Widget_Dummy);
     this->ui_Widgets->setCurrentWidget(this->ui_Widget_RomBrowser);
 
-    // a viewer window keeps its own plain toolbar (MainWindowStreamViewer)
+    // a viewer window builds its band once its own actions exist
+    // (configureStreamViewerUI)
     if (!this->isStreamViewer())
     {
         this->configureChrome();
@@ -2154,11 +2159,12 @@ void MainWindow::configureUI(QApplication* app, bool showUI)
     this->setWindowTitle(this->ui_WindowTitle);
 }
 
-void MainWindow::configureChrome(void)
+void MainWindow::configureChromeToolBar(void)
 {
     // The header band takes the toolbar's place. It stays a QToolBar, so
     // View > Toolbar and the game window's size sums keep working; it can
-    // sit at the top or the bottom, not down a side.
+    // sit at the top or the bottom, not down a side. A viewer window's band
+    // sits in it the same way (MainWindowStreamViewer).
     this->toolBar->clear();
     this->toolBar->setMovable(false);
     this->toolBar->setFloatable(false);
@@ -2173,6 +2179,11 @@ void MainWindow::configureChrome(void)
         this->addToolBar(Qt::TopToolBarArea, this->toolBar);
         this->toolBar->setVisible(this->ui_ShowToolbar);
     }
+}
+
+void MainWindow::configureChrome(void)
+{
+    this->configureChromeToolBar();
 
     // System > Reset's title, without its mnemonic
     QString resetLabel = this->menuReset->title();
@@ -2207,14 +2218,6 @@ void MainWindow::configureChrome(void)
             this->ui_Widget_RomBrowser, &Widget::RomBrowserWidget::SetSearchText);
     connect(this->ui_Widget_RomBrowser, &Widget::RomBrowserWidget::SearchTextChanged,
             this->ui_MainHeader, &MainHeader::SetSearchText);
-    // collapsed to its icon, the search opens the bar under the list
-    connect(this->ui_MainHeader, &MainHeader::SearchRequested, this, [this]()
-    {
-        if (!this->ui_Widget_RomBrowser->IsSearchBarVisible())
-        {
-            this->ui_Widget_RomBrowser->SetToggleSearch();
-        }
-    });
 
     // the status bar: how many games, the messages, then the plugins
     this->ui_StatusBar_GameCount = new QLabel(this);
@@ -2270,7 +2273,11 @@ void MainWindow::applyChromeStyle(void)
         this->statusBar()->setStyleSheet(MainStatusBarStyleSheet());
     }
     this->ui_MainHeader->RefreshTheme();
-    this->ui_PluginLinks->update();
+    // a viewer window has no plugin links
+    if (this->ui_PluginLinks != nullptr)
+    {
+        this->ui_PluginLinks->update();
+    }
     this->ui_Widget_RomBrowser->RefreshTheme();
 }
 
@@ -3359,6 +3366,9 @@ void MainWindow::configureActions(void)
         // View actions
         this->action_View_Fullscreen, this->action_View_RefreshRoms,
         this->action_View_Log,
+#ifdef SCRIPTING_ENABLED
+        this->action_View_ScriptingConsole,
+#endif
         // Help actions
         this->action_Help_Github, this->action_Help_About,
     });
@@ -3507,6 +3517,9 @@ void MainWindow::connectActionSignals(void)
     connect(this->action_View_RefreshRoms, &QAction::triggered, this, &MainWindow::on_Action_View_RefreshRoms);
     connect(this->action_View_ClearRomCache, &QAction::triggered, this, &MainWindow::on_Action_View_ClearRomCache);
     connect(this->action_View_Log, &QAction::triggered, this, &MainWindow::on_Action_View_Log);
+#ifdef SCRIPTING_ENABLED
+    connect(this->action_View_ScriptingConsole, &QAction::triggered, this, &MainWindow::on_Action_View_ScriptingConsole);
+#endif
     connect(this->action_View_Search, &QAction::triggered, this, &MainWindow::on_Action_View_Search);
 
     connect(this->action_Netplay_Replays, &QAction::triggered, this, &MainWindow::on_Action_Playback);
@@ -4375,7 +4388,8 @@ void MainWindow::on_Action_System_Pause(void)
 
 void MainWindow::on_Action_System_Screenshot(void)
 {
-    if (!CoreTakeScreenshot())
+    // a rollback match turns some down; the core says so on screen
+    if (!CoreTakeScreenshot() && !CoreNetplayRefusedLastRequest())
     {
         this->showErrorMessage("CoreTakeScreenshot() Failed", QString::fromStdString(CoreGetError()));
     }
@@ -4401,12 +4415,22 @@ void MainWindow::on_Action_System_SpeedFactor(int factor)
 
 void MainWindow::on_Action_System_SaveState(void)
 {
-    this->ui_ManuallySavedState = true;
+    // In a rollback match the state is written in the background, from a
+    // frame every player's input has reached; the core says when it's saved.
+    const bool inMatch = rmgk_gekko::is_netplay_session_active();
+    this->ui_ManuallySavedState = !inMatch;
 
     if (!CoreSaveState())
     {
         this->ui_ManuallySavedState = false;
-        this->showErrorMessage("CoreSaveState() Failed", QString::fromStdString(CoreGetError()));
+        if (!CoreNetplayRefusedLastRequest())
+        {
+            this->showErrorMessage("CoreSaveState() Failed", QString::fromStdString(CoreGetError()));
+        }
+    }
+    else if (inMatch)
+    {
+        OnScreenDisplaySetMessage(tr("Saving state to slot: %1").arg(CoreGetSaveStateSlot()).toStdString());
     }
     else
     {
@@ -4424,19 +4448,37 @@ void MainWindow::on_Action_System_SaveAs(void)
         this->on_Action_System_Pause();
     }
 
-    QString fileName = QFileDialog::getSaveFileName(this, tr("Save State"), "", tr("Save State (*.state);;Project64 Save State (*.pj);;All Files (*)"));
+    // In a rollback match the state is written in the background (see
+    // on_Action_System_SaveState); Project64 states aren't, so they're not offered.
+    const bool inMatch = rmgk_gekko::is_netplay_session_active();
+    const QString filter = inMatch ?
+        tr("Save State (*.state);;All Files (*)") :
+        tr("Save State (*.state);;Project64 Save State (*.pj);;All Files (*)");
+    QString fileName = QFileDialog::getSaveFileName(this, tr("Save State"), "", filter);
     if (!fileName.isEmpty())
     {
-        this->ui_ManuallySavedState = true;
+        this->ui_ManuallySavedState = !inMatch;
 
         CoreSaveStateType type = fileName.endsWith(".pj") ?
                                     CoreSaveStateType::Project64 :
                                     CoreSaveStateType::Mupen64Plus;
 
-        if (!CoreSaveState(fileName.toStdU32String(), type))
+        if (inMatch && type == CoreSaveStateType::Project64)
         {
             this->ui_ManuallySavedState = false;
-            this->showErrorMessage("CoreSaveState() Failed", QString::fromStdString(CoreGetError()));
+            OnScreenDisplaySetMessage(tr("Project64 save states can't be made during a match. Save as .state instead.").toStdString());
+        }
+        else if (!CoreSaveState(fileName.toStdU32String(), type))
+        {
+            this->ui_ManuallySavedState = false;
+            if (!CoreNetplayRefusedLastRequest())
+            {
+                this->showErrorMessage("CoreSaveState() Failed", QString::fromStdString(CoreGetError()));
+            }
+        }
+        else if (inMatch)
+        {
+            OnScreenDisplaySetMessage(tr("Saving state to: %1").arg(QDir::toNativeSeparators(fileName)).toStdString());
         }
         else
         {
@@ -5163,6 +5205,20 @@ void MainWindow::on_Action_View_Log(void)
 {
     this->logDialog.show();
 }
+
+#ifdef SCRIPTING_ENABLED
+void MainWindow::on_Action_View_ScriptingConsole(void)
+{
+    if (this->scriptingConsoleDialog == nullptr)
+    {
+        this->scriptingConsoleDialog = new Dialog::ScriptingConsoleDialog(this);
+    }
+
+    this->scriptingConsoleDialog->show();
+    this->scriptingConsoleDialog->activateWindow();
+    this->scriptingConsoleDialog->raise();
+}
+#endif
 
 void MainWindow::on_Action_View_Search(void)
 {
@@ -6848,7 +6904,9 @@ void MainWindow::on_VidExt_ResizeWindow(int width, int height)
         if (area == Qt::ToolBarArea::TopToolBarArea ||
             area == Qt::ToolBarArea::BottomToolBarArea)
         {
-            height += this->toolBar->height();
+            // (the header's own height: it drops its search row for a game
+            // at once, before the toolbar's layout catches up)
+            height += this->ui_MainHeader != nullptr ? this->ui_MainHeader->height() : this->toolBar->height();
         }
         else if (area == Qt::ToolBarArea::LeftToolBarArea ||
                  area == Qt::ToolBarArea::RightToolBarArea)
@@ -7204,6 +7262,30 @@ void MainWindow::on_Core_StateCallback(CoreStateCallbackType type, int value)
             else
             {
                 OnScreenDisplaySetMessage(tr("Captured screenshot.").toStdString());
+            }
+        } break;
+        // during a rollback match: value is the seconds left, 0 while the
+        // last one is still being saved
+        case CoreStateCallbackType::SaveStateRefused:
+        {
+            if (value <= 0)
+            {
+                OnScreenDisplaySetMessage(tr("Still saving the last save state.").toStdString());
+            }
+            else
+            {
+                OnScreenDisplaySetMessage(tr("Save state available again in %1 s.").arg(value).toStdString());
+            }
+        } break;
+        case CoreStateCallbackType::ScreenshotRefused:
+        {
+            if (value <= 0)
+            {
+                OnScreenDisplaySetMessage(tr("Still saving the last screenshot.").toStdString());
+            }
+            else
+            {
+                OnScreenDisplaySetMessage(tr("Screenshot available again in %1 s.").arg(value).toStdString());
             }
         } break;
     }

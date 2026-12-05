@@ -56,6 +56,8 @@ public:
                           QActionGroup* group = nullptr);
     // The same, with the signal bars of a ping limit for its icon (0: none).
     QAction* addPingItem(int maxPingMs, const QString& text, bool checked, QActionGroup* group);
+    // The same, with a swatch of a color for its icon.
+    QAction* addSwatchItem(const QColor& color, const QString& text, bool checked, QActionGroup* group);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -120,8 +122,7 @@ private:
     QList<QToolButton*> m_scrollButtons;
 };
 
-// A player's initial on a tile in one of the port colours, picked from the name so
-// a person keeps their colour.
+// A player's initial on a tile in the color scheme's color.
 class PlayerTile : public QWidget
 {
     Q_OBJECT
@@ -141,7 +142,8 @@ private:
 };
 
 // One chat log. Player names and @mentions in it are links: left or right clicking
-// one reports the player, and the dialog opens their menu.
+// one reports the player, and the dialog opens their menu. Only a name whose
+// player can still be found (setUserResolver) shows the pointer and reacts.
 class ChatView : public QTextEdit
 {
     Q_OBJECT
@@ -151,8 +153,13 @@ public:
 
     // Adds one finished line of chat.
     void addLine(const QString& html);
-    // The href a player's name links to.
-    static QString userHref(quint64 userId);
+    // The href a player's name links to. The name lets a line still find a
+    // player who came back under a new id.
+    static QString userHref(quint64 userId, const QString& name = QString());
+    // Who a name in the log is now, from the id and name it was written with:
+    // their id, or 0 when no menu can open (they left, or they're on this PC).
+    // Unset, every linked name is taken as it was written.
+    void setUserResolver(std::function<quint64(quint64 userId, const QString& name)> resolver);
 
 signals:
     void userActivated(quint64 userId, const QPoint& globalPos);
@@ -164,9 +171,11 @@ protected:
     void contextMenuEvent(QContextMenuEvent* event) override;
 
 private:
+    // The player whose name is under pos, as resolved now; 0 for none.
     quint64 userAt(const QPoint& pos) const;
 
     QPoint m_pressPos;
+    std::function<quint64(quint64, const QString&)> m_resolver;
 };
 
 // A short confirmation over the stage's corner, for what can still be undone.
