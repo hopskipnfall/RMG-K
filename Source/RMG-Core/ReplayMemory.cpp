@@ -159,7 +159,7 @@ constexpr uint32_t PS_KNOCKBACK_RESIST     = 0x7E8;
 // contain Items; Weapons (fireballs, boomerang, charge shot, PK Fire/
 // Thunder, ...) live on the separate list at gGCCommonLinks[5] and were
 // never actually reachable that way. See ram-map.md section 10.4 (updated).
-// gGCCommonLinks[0] is RegionAddrs::gcCommonLinks; gGCCommonLinks[0]; list head for link_id N is this + N*4
+// RegionAddrs::gcCommonLinks is gGCCommonLinks[0]; list head for link_id N is this + N*4
 constexpr uint32_t GOBJ_NEXT            = 0x04;
 constexpr uint32_t GOBJ_LINK_ID         = 0x0C; // u8: 3 = Fighter, 4 = Item, 5 = Weapon
 constexpr uint32_t GOBJ_OBJ_PTR         = 0x74; // -> DObj (position/scale)
@@ -363,18 +363,9 @@ constexpr uint32_t ADDR_REMIX_YOSHI_ISLAND_CLOUD_ANIMS = 0x80467060;
 
 namespace ReplayMemory
 {
-namespace
-{
-}
-
 void SetRomVariant(RomVariant variant)
 {
     s_RomVariantInternal = variant;
-}
-
-RomVariant GetRomVariant(void)
-{
-    return s_RomVariantInternal;
 }
 
 bool IsInVsMatchScreen(void)

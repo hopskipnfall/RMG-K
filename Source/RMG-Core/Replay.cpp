@@ -14,7 +14,6 @@
 #include "File.hpp"
 #include "Library.hpp"
 #include "RomSettings.hpp"
-#include "RomHeader.hpp"
 #include "Version.hpp"
 #ifdef RMGK_HAVE_P2P_TRANSPORT
 #include "kailleraclient.h"
@@ -383,15 +382,20 @@ bool                          s_HasRecordedAtBaseOverride = false;
 uint64_t                      s_RecordedAtBaseEpochSeconds = 0;
 Replay::FrameIndexProvider    s_RecordedAtFrameIndexProvider = nullptr;
 
-// This feature's memory offsets were only ever derived/verified against
-// Smash Remix 2.0.1 (see docs/RMGR_SPEC.md); recording its extension events
-// against any other ROM would pointer-chase addresses that mean nothing
-// there. GoodName comes from mupen64plus-core's own ROM database
-// (CoreRomSettings::GoodName, via CoreGetCurrentRomSettings()) - for a
-// ROM/hack absent from that database it degrades to a filename-derived
-// value, so this exact-match check can only ever be as reliable as that
-// database entry.
+// Supported smash64 builds, keyed by mupen64plus-core's ROM database GoodName
+// (Source/3rdParty/mupen64plus-core/data/mupen64plus.ini, resolved by MD5
+// first and CRC fallback in rom.c). Never invent custom goodName strings:
+// FileHeader::goodName always stores CoreRomSettings::GoodName verbatim (see
+// docs/RMGR_SPEC.md section 3.1).
+//
+// Recording extension events against an unrecognized ROM would pointer-chase
+// addresses that mean nothing there, so this list is intentionally restricted
+// to the exact builds whose memory layouts are mapped in ReplayMemory.cpp.
 constexpr const char* kSmashRemixGoodName = "SmashRemix2.0.1";
+constexpr const char* kVanillaUSGoodName  = "Super Smash Bros. (U) [!]";
+constexpr const char* kVanillaJPGoodName  = "Nintendo All-Star! Dairantou Smash Brothers (J) [!]";
+constexpr const char* kTE16USGoodName     = "19XX TE 1.6";
+constexpr const char* kTE16JPGoodName     = "19XXTEJ 1.1";
 constexpr const char* kSmash64Family      = "smash64";
 
 // FileHeader::familyVersion for smash64 files: the version of the smash64
@@ -404,38 +408,11 @@ constexpr uint16_t kSmash64FamilyVersion = 1;
 // FileHeader::clientName prefix; CoreGetVersion() is appended.
 constexpr const char* kClientNamePrefix = "RMG-K ";
 
-// Canonical goodNames written to the header for the non-Remix builds. Unlike
-// Remix these are NOT taken from the mupen64plus ROM database: a hack like
-// 19XXTE is absent from it (its GoodName would be filename-derived), and
-// vanilla's database name is a No-Intro-style string that varies by ini
-// version. Recognition for these two is by internal header name + CRC instead.
-constexpr const char* kVanillaUSGoodName = "Smash64US";
-constexpr const char* kTE16GoodName      = "19XXTE1.6";
-constexpr const char* kVanillaJPGoodName = "Smash64JP";
-constexpr const char* kTE16JPGoodName    = "19XXTEJP1.6";
+// The ROM variant for the current session, resolved once in OnEmulationStart().
+ReplayMemory::RomVariant s_RomVariant = ReplayMemory::RomVariant::Unknown;
 
-struct RomIdentity
-{
-    ReplayMemory::RomVariant variant = ReplayMemory::RomVariant::Unknown;
-    std::string              goodName;
-};
-
-// The ROM identity for the current session, resolved once in OnEmulationStart().
-RomIdentity s_Identity;
-
-// CoreGetCurrentRomHeader() already normalizes CRC1/CRC2 (ntohl in
-// RomHeader.cpp), so these compare against the familiar header values.
-bool CrcMatches(const CoreRomHeader& header, uint32_t crc1, uint32_t crc2)
-{
-    return header.CRC1 == crc1 && header.CRC2 == crc2;
-}
-
-// Whether the currently-loaded ROM is a recognized smash64-family build, and
-// which. Remix is matched by GoodName (see kSmashRemixGoodName); vanilla US
-// and 19XXTE 1.6 by internal header name + CRC1/CRC2 (docs: smashremix
-// ram-map-vanilla-us.md / ram-map-19xxte-1.6.md section 1). CRC alone can't
-// separate 19XXTE from its sibling builds (e.g. G6), hence the name check.
-// An unrecognized ROM gets variant Unknown (core-only recording).
+// Whether `goodName` is one of the recognized smash64-family builds, and
+// which. Returns Unknown for any unrecognized ROM (core-only recording).
 //
 // NOTE: this only decides whether the smash64 EXTENSION layer gets written.
 // The recording *trigger* itself (OnFrame()'s state machine below) still
@@ -448,49 +425,29 @@ bool CrcMatches(const CoreRomHeader& header, uint32_t crc1, uint32_t crc2)
 // yet even though the wire format (docs/RMGR_SPEC.md section 2.1) already
 // supports it - a real gap to close in a follow-up, not something this pass
 // claims to have finished.
-RomIdentity DetermineRomIdentity(const CoreRomSettings& romSettings)
+ReplayMemory::RomVariant DetermineRomVariant(const std::string& goodName)
 {
-    RomIdentity id;
-    if (romSettings.GoodName == kSmashRemixGoodName)
+    if (goodName == kSmashRemixGoodName)
     {
-        id.variant  = ReplayMemory::RomVariant::Remix;
-        id.goodName = romSettings.GoodName;
-        return id;
+        return ReplayMemory::RomVariant::Remix;
     }
-
-    CoreRomHeader header;
-    if (!CoreGetCurrentRomHeader(header))
+    if (goodName == kVanillaUSGoodName)
     {
-        return id;
+        return ReplayMemory::RomVariant::VanillaUS;
     }
-
-    std::string name = header.Name;
-    while (!name.empty() && name.back() == ' ')
+    if (goodName == kVanillaJPGoodName)
     {
-        name.pop_back();
+        return ReplayMemory::RomVariant::VanillaJP;
     }
-
-    if (name == "SMASH BROTHERS" && CrcMatches(header, 0x916B8B5B, 0x780B85A4))
+    if (goodName == kTE16USGoodName)
     {
-        id.variant  = ReplayMemory::RomVariant::VanillaUS;
-        id.goodName = kVanillaUSGoodName;
+        return ReplayMemory::RomVariant::TE16;
     }
-    else if (name == "SMASH BROTHERS" && CrcMatches(header, 0x67D20729, 0xF696774C))
+    if (goodName == kTE16JPGoodName)
     {
-        id.variant  = ReplayMemory::RomVariant::VanillaJP;
-        id.goodName = kVanillaJPGoodName;
+        return ReplayMemory::RomVariant::TE16JP;
     }
-    else if (name == "19XXTEJ 1.6" && CrcMatches(header, 0x05C898D6, 0x00E56C73))
-    {
-        id.variant  = ReplayMemory::RomVariant::TE16JP;
-        id.goodName = kTE16JPGoodName;
-    }
-    else if (name == "19XXTE 1.6" && CrcMatches(header, 0x50BB7AAB, 0x79719420))
-    {
-        id.variant  = ReplayMemory::RomVariant::TE16;
-        id.goodName = kTE16GoodName;
-    }
-    return id;
+    return ReplayMemory::RomVariant::Unknown;
 }
 
 // Copies as much of `s` as fits into `dest` (size `destSize`), NUL-padding
@@ -784,22 +741,19 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
     s_PendingOutputPath = path;
 
     // Reaching here already implies replay recording is enabled (see
-    // OnEmulationStart(), which resolved s_Identity once for the session -
-    // the loaded ROM can't change mid-session). GoodName is only needed for
-    // the unrecognized-ROM fallback below.
+    // OnEmulationStart(), which resolved s_RomVariant once for the session -
+    // the loaded ROM can't change mid-session).
     CoreRomSettings romSettings;
     CoreGetCurrentRomSettings(romSettings);
-    const RomIdentity& identity = s_Identity;
-    s_FamilyRecognized = identity.variant != ReplayMemory::RomVariant::Unknown;
+    s_FamilyRecognized = s_RomVariant != ReplayMemory::RomVariant::Unknown;
     const std::string gameFamily = s_FamilyRecognized ? kSmash64Family : "";
-    const std::string goodName   = s_FamilyRecognized ? identity.goodName : romSettings.GoodName;
 
     s_PendingHeader = FileHeader{};
     std::memcpy(s_PendingHeader.magic, "RMGR", 4);
     s_PendingHeader.version = 6;
     s_PendingHeader.familyVersion = s_FamilyRecognized ? kSmash64FamilyVersion : 0;
     WriteFixedString(s_PendingHeader.gameFamily, sizeof(s_PendingHeader.gameFamily), gameFamily);
-    WriteFixedString(s_PendingHeader.goodName, sizeof(s_PendingHeader.goodName), goodName);
+    WriteFixedString(s_PendingHeader.goodName, sizeof(s_PendingHeader.goodName), romSettings.GoodName);
     WriteFixedString(s_PendingHeader.clientName, sizeof(s_PendingHeader.clientName),
         std::string(kClientNamePrefix) + CoreGetVersion());
     s_PendingHeader.recordedAtEpochMillis = nowEpochMillis;
@@ -1089,6 +1043,11 @@ void RecordFrame(const ReplayMemory::MatchInfo& matchInfo)
 
 namespace Replay
 {
+CORE_EXPORT bool IsSupportedGoodName(const std::string& goodName)
+{
+    return DetermineRomVariant(goodName) != ReplayMemory::RomVariant::Unknown;
+}
+
 CORE_EXPORT void OnEmulationStart(void)
 {
     std::lock_guard<std::mutex> lock(s_Mutex);
@@ -1113,11 +1072,12 @@ CORE_EXPORT void OnEmulationStart(void)
     }
 
     // NOTE: this is a coarser gate than the format itself supports - see
-    // DetermineRomIdentity()'s doc comment for why core-only recording of an
+    // DetermineRomVariant()'s doc comment for why core-only recording of an
     // unrecognized game isn't actually reachable yet (the recording
     // trigger below is itself a Smash-specific memory read). Once that gap
     // is closed, this early-out should only skip the extension layer, not
     // recording entirely.
+    s_RomVariant = ReplayMemory::RomVariant::Unknown;
     if (enabled)
     {
         // Resolved here, once per session, and the variant pushed to
@@ -1125,18 +1085,21 @@ CORE_EXPORT void OnEmulationStart(void)
         // waiting-for-match poll reads region-dependent addresses (current
         // screen, match info pointer) long before any file is opened.
         CoreRomSettings romSettings;
-        s_Identity = RomIdentity{};
         if (CoreGetCurrentRomSettings(romSettings))
         {
-            s_Identity = DetermineRomIdentity(romSettings);
+            s_RomVariant = DetermineRomVariant(romSettings.GoodName);
         }
-        ReplayMemory::SetRomVariant(s_Identity.variant);
-        if (s_Identity.variant == ReplayMemory::RomVariant::Unknown)
+        ReplayMemory::SetRomVariant(s_RomVariant);
+        if (s_RomVariant == ReplayMemory::RomVariant::Unknown)
         {
             CoreAddCallbackMessage(CoreDebugMessageType::Info,
                 "Replay: enabled, but the loaded ROM isn't a recognized game - not recording");
             enabled = false;
         }
+    }
+    else
+    {
+        ReplayMemory::SetRomVariant(ReplayMemory::RomVariant::Unknown);
     }
 
     s_State = enabled ? State::WaitingForMatch : State::Idle;
@@ -1190,7 +1153,7 @@ CORE_EXPORT void OnEmulationStop(void)
     s_State = State::Idle;
     // After FinalizeFile(), which still reads region-dependent addresses.
     ReplayMemory::SetRomVariant(ReplayMemory::RomVariant::Unknown);
-    s_Identity = RomIdentity{};
+    s_RomVariant = ReplayMemory::RomVariant::Unknown;
 
     // Both overrides apply for the whole session that just ended - every
     // OpenNewFile() call in between reused them (see SetOutputPathOverride/

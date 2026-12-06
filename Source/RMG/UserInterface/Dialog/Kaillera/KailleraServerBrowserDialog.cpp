@@ -1539,11 +1539,11 @@ QWidget* KailleraServerBrowserDialog::createGameRoomWidget()
 
 #ifdef RMGK_GAME_STATS
     // Independent .rmgr toggle - separate file, separate checkbox. Hidden
-    // until m_currentGameName is known to be Smash Remix 2.0.1.
+    // until m_currentGameName is known to be a supported Smash 64 build.
     m_replayRecordCheck = new QCheckBox("Record replay (.rmgr)", rightWidget);
     m_replayRecordCheck->setToolTip(
         "Record this match's inputs and game state to a .rmgr file, "
-        "separate from the .krec above.\nSmash Remix 2.0.1 only.");
+        "separate from the .krec above.\nSupported Smash 64 builds only.");
     m_replayRecordCheck->setVisible(false);
     rightVBox->addWidget(m_replayRecordCheck);
 #endif
@@ -1844,7 +1844,7 @@ void KailleraServerBrowserDialog::requestCreateGame(const QString& gameName)
     m_currentGameId = 0;
 #ifdef RMGK_GAME_STATS
     if (m_replayRecordCheck)
-        m_replayRecordCheck->setVisible(m_currentGameName == "SmashRemix2.0.1");
+        m_replayRecordCheck->setVisible(Replay::IsSupportedGoodName(m_currentGameName.toStdString()));
 #endif
     QByteArray nameBytes = gameName.toUtf8();
     kaillera_create_game(nameBytes.data());
@@ -2331,7 +2331,7 @@ bool KailleraServerBrowserDialog::tryJoinGameFromTable(QTableWidget* table, int 
     m_currentGameId = gameId;
 #ifdef RMGK_GAME_STATS
     if (m_replayRecordCheck)
-        m_replayRecordCheck->setVisible(m_currentGameName == "SmashRemix2.0.1");
+        m_replayRecordCheck->setVisible(Replay::IsSupportedGoodName(m_currentGameName.toStdString()));
 #endif
     QByteArray gameBytes = gameName.toUtf8();
     kaillera_join_game(gameId, gameBytes.constData());
@@ -2801,7 +2801,7 @@ void KailleraServerBrowserDialog::onPlayerLeft(QString name, unsigned short id)
             m_currentGameId = pendingGameId;
 #ifdef RMGK_GAME_STATS
             if (m_replayRecordCheck)
-                m_replayRecordCheck->setVisible(m_currentGameName == "SmashRemix2.0.1");
+                m_replayRecordCheck->setVisible(Replay::IsSupportedGoodName(m_currentGameName.toStdString()));
 #endif
             QByteArray gameBytes = pendingGameName.toUtf8();
             kaillera_join_game(pendingGameId, gameBytes.constData());

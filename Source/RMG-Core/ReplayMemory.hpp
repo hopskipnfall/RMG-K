@@ -216,12 +216,11 @@ enum class RomVariant
     Remix,      // Smash Remix 2.0.1
     VanillaUS,  // Super Smash Bros. (U) v1.0
     TE16,       // 19XXTE 1.6 (vanilla layout + tournament patches)
-    VanillaJP,  // Nintendo All-Star! Dairantou Smash Brothers (J)
-    TE16JP      // 19XXTE-JP 1.6 (19XX master JP port)
+    VanillaJP,  // Nintendo All-Star! Dairantou Smash Brothers (J) [!]
+    TE16JP      // 19XXTE-JP (mupen64plus.ini GoodName "19XXTEJ 1.1")
 };
 
-void       SetRomVariant(RomVariant variant);
-RomVariant GetRomVariant(void);
+void SetRomVariant(RomVariant variant);
 
 // current_screen == 0x16 ("in a VS match")
 bool IsInVsMatchScreen(void);

@@ -218,7 +218,7 @@ private:
 #ifdef RMGK_GAME_STATS
     // Independent .rmgr toggle, mirrors m_recordCheck's pattern - see
     // RollbackLobbyDialog.hpp for the full rationale. Only shown when
-    // m_gameName is Smash Remix 2.0.1.
+    // Replay::IsSupportedGoodName(m_gameName) is true.
     QCheckBox* m_replayRecordCheck = nullptr;
 #endif
     QCheckBox* m_enlistCheck = nullptr;
