@@ -172,7 +172,7 @@ Final per-port results (e.g. Smash's stocks-remaining placements) are not a univ
 
 ## 5. `smash64` game-family extension events
 
-Present only when `FileHeader.gameFamily == "smash64"`. Covers Smash Remix today; the events below are `smash64` family version `1`.
+Present only when `FileHeader.gameFamily == "smash64"`. Covers Smash Remix today; the events below are `smash64` family version `2`.
 
 ### 5.0 Event Payloads — code `0x01`
 

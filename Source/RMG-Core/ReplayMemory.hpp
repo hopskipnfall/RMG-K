@@ -67,7 +67,6 @@ struct PortPlayerState
     uint8_t  hurtboxState;
     uint16_t hitstunCounter;
     uint32_t damagePercent;
-    uint8_t  team;      // team number this port is assigned to
     uint8_t  handicap;  // this port's handicap value (meaningful when MatchInfo::handicapMode != 0)
     uint8_t  cpuLevel;  // CPU difficulty; meaningless for human ports
     // Render scale of the fighter's root joint (DObj scale x/y) - 1.0 x
