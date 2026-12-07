@@ -1,5 +1,6 @@
 #include "UnifiedInputDialog.hpp"
 
+#include <UserInterface/AppTheme.hpp>
 #include <UserInterface/Widget/ControllerImageWidget.hpp>
 #include <RMG-Input/UserInterface/UICommon.hpp>
 #include <Utilities/QtKeyToSdl3Key.hpp>
@@ -11,6 +12,7 @@
 #include <RMG-Input-GCA/GCInput.hpp>
 #include <RMG-Input-GCA/PlayerSettings.hpp>
 #include <RMG-Input/DeviceIdentity.hpp>
+#include <RMG-Input/UsbStickRange.hpp>
 #include <3rdParty/mupen64plus-input-raphnetraw/src/polling_mode.h>
 
 #include <SDL3/SDL.h>
@@ -40,6 +42,7 @@
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QStyle>
+#include <QStyleOptionSlider>
 #include <QTabWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -71,16 +74,18 @@ class ControllerMessageArea : public QWidget
         this->setSizePolicy(policy);
         this->box = new QFrame(this);
         this->box->setObjectName(QStringLiteral("controllerMessageBox%1").arg(playerIndex));
-        this->box->setProperty("controllerWarningBox", true);
+        // the app's warning note
+        this->box->setProperty("card", "warn");
         auto* layout = new QHBoxLayout(this->box);
         layout->setContentsMargins(10, 4, 10, 4);
         layout->setSpacing(8);
-        auto* icon = new QLabel(this->box);
-        icon->setObjectName(QStringLiteral("controllerWarningIcon%1").arg(playerIndex));
-        icon->setAccessibleName(tr("Warning"));
-        icon->setPixmap(this->style()->standardIcon(QStyle::SP_MessageBoxWarning).pixmap(20, 20));
-        icon->setFixedSize(20, 20);
-        layout->addWidget(icon, 0, Qt::AlignVCenter);
+        this->icon = new QLabel(this->box);
+        this->icon->setObjectName(QStringLiteral("controllerWarningIcon%1").arg(playerIndex));
+        this->icon->setAccessibleName(tr("Warning"));
+        this->icon->setFixedSize(20, 20);
+        this->icon->setAlignment(Qt::AlignCenter);
+        this->RefreshIcon();
+        layout->addWidget(this->icon, 0, Qt::AlignVCenter);
         this->messages = new QLabel(this->box);
         this->messages->setObjectName(QStringLiteral("controllerMessages%1").arg(playerIndex));
         this->messages->setAccessibleName(tr("Controller messages"));
@@ -94,6 +99,15 @@ class ControllerMessageArea : public QWidget
     }
 
     QLabel* Messages() const { return this->messages; }
+
+    // The icon theme's pixmap is drawn for the theme it was taken in.
+    void RefreshIcon()
+    {
+        if (this->icon == nullptr) return;
+        QIcon warning = QIcon::fromTheme(QStringLiteral("error-warning-line"));
+        if (warning.isNull()) warning = this->style()->standardIcon(QStyle::SP_MessageBoxWarning);
+        this->icon->setPixmap(warning.pixmap(18, 18));
+    }
 
     bool hasHeightForWidth() const override { return true; }
     int heightForWidth(int width) const override
@@ -129,6 +143,10 @@ class ControllerMessageArea : public QWidget
             this->updateGeometry();
             this->positionBox();
         }
+        else if (event->type() == QEvent::PaletteChange)
+        {
+            this->RefreshIcon();
+        }
     }
 
   private:
@@ -150,6 +168,7 @@ class ControllerMessageArea : public QWidget
     }
 
     QFrame* box = nullptr;
+    QLabel* icon = nullptr;
     QLabel* messages = nullptr;
 };
 
@@ -801,8 +820,25 @@ QPushButton* add_mapping_row(QGridLayout* layout, ControllerPage* page, int row,
     button->setMinimumWidth(96);
     button->setObjectName(QStringLiteral("binding%1").arg(bindingIndex));
     button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    clearButton->setText(QStringLiteral("×"));
-    clearButton->setFixedWidth(24);
+    // a binding is a value in a well, as Settings shows shortcuts; Enter
+    // shouldn't press whichever one has focus
+    button->setProperty("kind", "field");
+    button->setAutoDefault(false);
+    // the RMG-Input plugin's clear glyph, quiet until hovered
+    const QIcon clearIcon = QIcon::fromTheme(QStringLiteral("delete-back-line"));
+    if (clearIcon.isNull())
+    {
+        clearButton->setText(QStringLiteral("×"));
+    }
+    else
+    {
+        clearButton->setIcon(clearIcon);
+        clearButton->setIconSize(QSize(16, 16));
+    }
+    clearButton->setProperty("kind", "ghost");
+    clearButton->setAutoDefault(false);
+    clearButton->setStyleSheet(QStringLiteral("padding: 0px;"));
+    clearButton->setFixedSize(28, 28);
     clearButton->setToolTip(QCoreApplication::translate("UnifiedInputDialog", "Clear binding"));
     clearButton->setAccessibleName(QCoreApplication::translate("UnifiedInputDialog", "Clear %1 binding")
         .arg(displayLabel));
@@ -816,6 +852,28 @@ QPushButton* add_mapping_row(QGridLayout* layout, ControllerPage* page, int row,
     page->clearButtons[bindingIndex] = clearButton;
     return button;
 }
+
+class UsbRangeSlider : public QSlider
+{
+  public:
+    using QSlider::QSlider;
+
+  protected:
+    void initStyleOption(QStyleOptionSlider* option) const override
+    {
+        QSlider::initStyleOption(option);
+        // Give the style ten equal tick intervals even though 127 isn't divisible by ten.
+        // Scaling the handle position with the endpoints preserves each selectable axis unit.
+        constexpr int divisions = 10;
+        option->tickInterval = option->maximum - option->minimum;
+        option->minimum *= divisions;
+        option->maximum *= divisions;
+        option->sliderPosition *= divisions;
+        option->sliderValue *= divisions;
+        option->singleStep *= divisions;
+        option->pageStep *= divisions;
+    }
+};
 
 QWidget* create_slider_value_row(QWidget* parent, QSlider* slider, QLabel* valueLabel)
 {
@@ -889,7 +947,9 @@ void UnifiedInputDialog::setupUi(void)
 
     auto* mainLayout = new QVBoxLayout(this);
     mainLayout->setSizeConstraint(QLayout::SetMinimumSize);
-    mainLayout->setContentsMargins(12, 12, 12, 12);
+    // Settings' margins and rhythm
+    mainLayout->setContentsMargins(16, 16, 16, 12);
+    mainLayout->setSpacing(10);
 
     this->tabWidget = new QTabWidget(this);
     this->tabWidget->setObjectName("players");
@@ -906,6 +966,7 @@ void UnifiedInputDialog::setupUi(void)
     this->raphnetSummaryLabel = new QLabel(this);
     this->raphnetSummaryLabel->setObjectName("raphnetSummary");
     this->raphnetSummaryLabel->setWordWrap(true);
+    this->raphnetSummaryLabel->setProperty("role", "muted");
     mainLayout->addWidget(this->raphnetSummaryLabel);
 
     this->debugDevicesCheckBox = new QCheckBox(tr("Device details and troubleshooting"), this);
@@ -922,6 +983,7 @@ void UnifiedInputDialog::setupUi(void)
     this->raphnetTimingLabel = new QLabel(this->detectedDevicesGroupBox);
     this->raphnetTimingLabel->setObjectName("raphnetTiming");
     this->raphnetTimingLabel->setWordWrap(true);
+    this->raphnetTimingLabel->setProperty("role", "muted");
     detectedLayout->addWidget(this->raphnetTimingLabel);
     this->raphnetPollingControls = new QWidget(this->detectedDevicesGroupBox);
     this->raphnetPollingControls->setObjectName("raphnetPollingControls");
@@ -944,7 +1006,10 @@ void UnifiedInputDialog::setupUi(void)
     if (QPushButton* okButton = this->buttonBox->button(QDialogButtonBox::Ok))
     {
         okButton->setText(tr("Save and Close"));
+        okButton->setDefault(true);
     }
+    // a plain button beside the primary one, as Settings' Reset page
+    this->buttonBox->button(QDialogButtonBox::RestoreDefaults)->setAutoDefault(false);
     mainLayout->addWidget(this->buttonBox);
 
     this->pollTimer = new QTimer(this);
@@ -1012,21 +1077,13 @@ void UnifiedInputDialog::setupUi(void)
     connect(this->buttonBox->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked, this,
         &UnifiedInputDialog::restoreCurrentPageDefaults);
 
+    // Colors come from the app theme (the warning notes are card="warn");
+    // this only lays the two outer group boxes flat, without their titles.
     this->setStyleSheet(
-        "QFrame[controllerWarningBox=\"true\"] {"
-        "  background: #fff3cd;"
-        "  border: 0;"
-        "  border-radius: 4px;"
-        "}"
-        "QFrame[controllerWarningBox=\"true\"] QLabel {"
-        "  background: transparent;"
-        "  color: #664d03;"
-        "  border: 0;"
-        "  padding: 0;"
-        "}"
         "QGroupBox[plainSurface=\"true\"] {"
         "  border: 0;"
         "  margin-top: 0;"
+        "  padding: 0;"
         "}"
         "QGroupBox[plainSurface=\"true\"]::title {"
         "  height: 0;"
@@ -1049,8 +1106,8 @@ QWidget* UnifiedInputDialog::createControllerPage(int playerIndex)
     // Hidden tabs must not retain minimum sizes measured before backend-specific
     // controls were hidden. The dialog uses their current minimumSizeHint instead.
     rootLayout->setSizeConstraint(QLayout::SetNoConstraint);
-    rootLayout->setContentsMargins(8, 8, 8, 8);
-    rootLayout->setSpacing(6);
+    rootLayout->setContentsMargins(14, 14, 14, 12);
+    rootLayout->setSpacing(10);
 
     auto* topLayout = new QHBoxLayout();
     page->portGroupBox = new QGroupBox(playerIndex == 0 ? tr("Controller") : tr("Player Port"), root);
@@ -1111,10 +1168,13 @@ QWidget* UnifiedInputDialog::createControllerPage(int playerIndex)
     page->removeProfileButton->setObjectName(QStringLiteral("removeProfile%1").arg(playerIndex));
     page->removeProfileButton->setToolTip(tr("Delete the selected profile."));
     page->removeProfileButton->setAccessibleName(tr("Delete profile"));
+    // deleting a profile is destructive: the app's danger look
+    page->removeProfileButton->setProperty("kind", "danger");
     for (auto* button : {addProfile, page->removeProfileButton})
     {
         button->setIconSize(QSize(20, 16));
-        button->setFixedSize(28, 28);
+        button->setFixedSize(30, 30);
+        button->setAutoDefault(false);
         button->setStyleSheet(QStringLiteral("padding: 0px;"));
     }
     profileLayout->addWidget(addProfile);
@@ -1125,6 +1185,8 @@ QWidget* UnifiedInputDialog::createControllerPage(int playerIndex)
     page->usbOptionsButton->setObjectName(QStringLiteral("usbOptions%1").arg(playerIndex));
     page->usbHotkeysButton->setIconSize(QSize(20, 16));
     page->usbOptionsButton->setIconSize(QSize(20, 16));
+    page->usbHotkeysButton->setAutoDefault(false);
+    page->usbOptionsButton->setAutoDefault(false);
     connect(page->profileComboBox, &QComboBox::activated, this, [this, playerIndex] { this->selectProfile(playerIndex); });
     connect(addProfile, &QPushButton::clicked, this, [this, playerIndex] { this->addProfile(playerIndex); });
     connect(page->removeProfileButton, &QPushButton::clicked, this, [this, playerIndex] { this->removeProfile(playerIndex); });
@@ -1276,28 +1338,41 @@ QWidget* UnifiedInputDialog::createControllerPage(int playerIndex)
 
     page->usbStickGroupBox = new QGroupBox(tr("Stick Settings"), page->mappingsGroupBox);
     page->usbStickGroupBox->setMaximumWidth(560);
-    auto* usbStickLayout = new QFormLayout(page->usbStickGroupBox);
+    auto* usbStickLayout = new QGridLayout(page->usbStickGroupBox);
     usbStickLayout->setContentsMargins(6, 6, 6, 6);
+    usbStickLayout->setHorizontalSpacing(8);
     usbStickLayout->setVerticalSpacing(4);
+    usbStickLayout->setColumnStretch(1, 1);
     page->usbDeadzoneSlider = new QSlider(Qt::Horizontal, page->usbStickGroupBox);
     page->usbDeadzoneSlider->setObjectName(QStringLiteral("deadzone%1").arg(playerIndex));
     page->usbDeadzoneSlider->setRange(0, 100);
     page->usbDeadzoneSlider->setTickInterval(10);
     page->usbDeadzoneSlider->setTickPosition(QSlider::TicksBelow);
-    page->usbRangeSlider = new QSlider(Qt::Horizontal, page->usbStickGroupBox);
+    page->usbRangeSlider = new UsbRangeSlider(Qt::Horizontal, page->usbStickGroupBox);
     page->usbRangeSlider->setObjectName(QStringLiteral("range%1").arg(playerIndex));
     page->usbRangeSlider->setRange(0, USB_STICK_RANGE_MAX);
-    page->usbRangeSlider->setTickInterval(10);
     page->usbRangeSlider->setTickPosition(QSlider::TicksBelow);
     page->realN64RangeCheckBox = new QCheckBox(tr("Use real N64 stick range"), page->usbStickGroupBox);
     page->realN64RangeCheckBox->setObjectName(QStringLiteral("n64Range%1").arg(playerIndex));
     page->usbDeadzoneValueLabel = new QLabel(page->usbStickGroupBox);
     page->usbRangeValueLabel = new QLabel(page->usbStickGroupBox);
-    usbStickLayout->addRow(tr("Deadzone:"), create_slider_value_row(page->usbStickGroupBox,
-        page->usbDeadzoneSlider, page->usbDeadzoneValueLabel));
-    usbStickLayout->addRow(tr("Range:"), create_slider_value_row(page->usbStickGroupBox,
-        page->usbRangeSlider, page->usbRangeValueLabel));
-    usbStickLayout->addRow(QString(), page->realN64RangeCheckBox);
+    // Leave enough travel for every axis unit and reserve the full readout width on both rows.
+    const int handleWidth = page->usbRangeSlider->style()->pixelMetric(QStyle::PM_SliderLength, nullptr, page->usbRangeSlider);
+    usbStickLayout->setColumnMinimumWidth(1, USB_STICK_RANGE_MAX + handleWidth);
+    const auto maxReadout = tr("%1 %2").arg(QString::number(USB_STICK_RANGE_MAX), tr("(%1%)").arg(100));
+    usbStickLayout->setColumnMinimumWidth(2, page->usbRangeValueLabel->fontMetrics().horizontalAdvance(maxReadout) + 4);
+    for (auto* label : {page->usbDeadzoneValueLabel, page->usbRangeValueLabel})
+    {
+        label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    }
+    usbStickLayout->addWidget(new QLabel(tr("Deadzone:"), page->usbStickGroupBox), 0, 0);
+    usbStickLayout->addWidget(page->usbDeadzoneSlider, 0, 1);
+    usbStickLayout->addWidget(page->usbDeadzoneValueLabel, 0, 2);
+    usbStickLayout->addWidget(new QLabel(tr("Range:"), page->usbStickGroupBox), 1, 0);
+    usbStickLayout->addWidget(page->usbRangeSlider, 1, 1);
+    usbStickLayout->addWidget(page->usbRangeValueLabel, 1, 2);
+    usbStickLayout->addWidget(page->realN64RangeCheckBox, 2, 1, 1, 2);
     leftColumn->insertWidget(2, page->usbStickGroupBox, 0, Qt::AlignLeft);
 
     page->gamecubeStickGroupBox = new QGroupBox(tr("Stick Settings"), page->mappingsGroupBox);
@@ -1354,17 +1429,23 @@ QWidget* UnifiedInputDialog::createControllerPage(int playerIndex)
         page->gamecubeTriggerThresholdSlider, page->gamecubeTriggerThresholdValueLabel));
     leftColumn->insertWidget(4, page->gamecubeTriggerGroupBox, 0, Qt::AlignLeft);
 
-    page->statusLabel = new QLabel(root);
+    // Connection problems show as the app's warning note.
+    auto* statusArea = new QWidget(root);
+    auto* statusLayout = new QVBoxLayout(statusArea);
+    statusLayout->setContentsMargins(0, 0, 0, 0);
+    page->statusLabel = new QLabel(statusArea);
     page->statusLabel->setObjectName(QStringLiteral("controllerStatus%1").arg(playerIndex));
     page->statusLabel->setWordWrap(true);
+    page->statusLabel->setProperty("card", "warn");
+    page->statusLabel->setMargin(8);
+    page->statusLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    page->statusLabel->setVisible(false);
+    statusLayout->addWidget(page->statusLabel);
+    statusLayout->addStretch(1);
     // Reserve room for connection messages before the asynchronous preview responds.
     // Keep the same space when the message clears or another player tab opens.
-    page->statusLabel->setMinimumHeight(page->statusLabel->fontMetrics().lineSpacing() * 3);
-    auto statusPolicy = page->statusLabel->sizePolicy();
-    statusPolicy.setRetainSizeWhenHidden(true);
-    page->statusLabel->setSizePolicy(statusPolicy);
-    page->statusLabel->setVisible(false);
-    leftColumn->insertWidget(5, page->statusLabel);
+    statusArea->setMinimumHeight(page->statusLabel->fontMetrics().lineSpacing() * 3);
+    leftColumn->insertWidget(5, statusArea);
 
     for (int i = 0; i < static_cast<int>(page->bindingButtons.size()); i++)
     {
@@ -1391,7 +1472,7 @@ QWidget* UnifiedInputDialog::createControllerPage(int playerIndex)
         ControllerPage* page = this->controllerPages[playerIndex];
         page->usbRangeSlider->setEnabled(!checked);
         if (this->settingsLoaded) page->usbDirty = true;
-        if (checked) page->usbRangeSlider->setValue(66);
+        if (checked) page->usbRangeSlider->setValue(USB_STICK_REAL_N64_RANGE);
         this->updateSliderLabels(playerIndex);
     });
     connect(page->gamecubeDeadzoneSlider, &QSlider::valueChanged, this, updateSliders);
@@ -1836,29 +1917,21 @@ void UnifiedInputDialog::updateSliderLabels(int pageIndex)
     if (page->usbDeadzoneValueLabel != nullptr && page->usbRangeValueLabel != nullptr)
     {
         page->usbDeadzoneValueLabel->setText(tr("%1%").arg(page->usbDeadzoneSlider->value()));
-        const int rangePercent = page->usbRangeSlider->value();
-        const QString range = QString::number(static_cast<int>(GetUsbStickAxisMax(rangePercent)));
-        QString percentage = tr("(%1%)").arg(rangePercent);
+        const int range = page->usbRangeSlider->value();
+        QString percentage = tr("(%1%)").arg(GetUsbStickRangePercent(range));
         QString format = tr("%1 %2");
         auto* rangeLabel = page->usbRangeValueLabel;
         const bool enabled = rangeLabel->isEnabled();
         rangeLabel->setTextFormat(enabled ? Qt::RichText : Qt::PlainText);
         if (enabled)
         {
-            const QPalette palette = rangeLabel->palette();
-            const QColor ink = palette.windowText().color();
-            const QColor background = palette.window().color();
-            const auto mute = [](int inkChannel, int backgroundChannel)
-            {
-                return (55 * inkChannel + 45 * backgroundChannel) / 100;
-            };
-            const QColor muted(mute(ink.red(), background.red()), mute(ink.green(), background.green()),
-                mute(ink.blue(), background.blue()));
+            // the app's muted text (changeEvent redoes it for a new theme)
+            const QColor muted = UserInterface::AppTheme::tokens().muted;
             percentage = QStringLiteral("<span style=\"color:%1\">%2</span>")
                 .arg(muted.name(), percentage.toHtmlEscaped());
             format = format.toHtmlEscaped();
         }
-        rangeLabel->setText(format.arg(range, percentage));
+        rangeLabel->setText(format.arg(QString::number(range), percentage));
     }
 
     if (page->gamecubeDeadzoneValueLabel != nullptr &&
@@ -1900,7 +1973,7 @@ UnifiedInputDialog::ProfileState UnifiedInputDialog::readProfile(bool usb, const
         state.enabled = player == 0 || (exists && CoreSettingsGetBoolValue(SettingsID::Input_PluggedIn, section));
         state.deadzone = exists ? CoreSettingsGetIntValue(SettingsID::Input_Deadzone, section) :
             CoreSettingsGetDefaultIntValue(SettingsID::Input_Deadzone);
-        state.range = exists ? CoreSettingsGetIntValue(SettingsID::Input_Range, section) : 66;
+        state.range = exists ? LoadUsbStickRange(section) : USB_STICK_REAL_N64_RANGE;
         state.n64Range = !exists || CoreSettingsGetBoolValue(SettingsID::Input_RealN64Range, section);
         state.options.ControllerPak = exists ? CoreSettingsGetIntValue(SettingsID::Input_Pak, section) : int(N64ControllerPak::MemoryPak);
         state.options.GameboyRom = exists ? CoreSettingsGetStringValue(SettingsID::Input_GameboyRom, section) : "";
@@ -1997,7 +2070,7 @@ void UnifiedInputDialog::applyProfile(int player, bool usb, const ProfileState& 
         page->usbDevice = state.device;
         page->usbEnabled = player == 0 || state.enabled;
         page->usbDeadzoneSlider->setValue(state.deadzone);
-        page->usbRangeSlider->setValue(state.n64Range ? 66 : state.range);
+        page->usbRangeSlider->setValue(state.n64Range ? USB_STICK_REAL_N64_RANGE : state.range);
         page->realN64RangeCheckBox->setChecked(state.n64Range);
         page->usbRangeSlider->setEnabled(!state.n64Range);
         page->usbOptions = state.options;
@@ -2032,7 +2105,7 @@ void UnifiedInputDialog::writeProfile(bool usb, const std::string& section, cons
         CoreSettingsSetValue(SettingsID::Input_DeviceSerial, section, state.device.serial.toStdString());
         CoreSettingsSetValue(SettingsID::Input_DeviceGUID, section, state.device.guid.toStdString());
         CoreSettingsSetValue(SettingsID::Input_Deadzone, section, state.deadzone);
-        CoreSettingsSetValue(SettingsID::Input_Range, section, state.n64Range ? 66 : state.range);
+        CoreSettingsSetValue(SettingsID::Input_AxisRange, section, state.n64Range ? USB_STICK_REAL_N64_RANGE : state.range);
         CoreSettingsSetValue(SettingsID::Input_RealN64Range, section, state.n64Range);
         CoreSettingsSetValue(SettingsID::Input_Pak, section, state.options.ControllerPak);
         CoreSettingsSetValue(SettingsID::Input_GameboyRom, section, state.options.GameboyRom);
@@ -2416,7 +2489,7 @@ void UnifiedInputDialog::restoreCurrentPageDefaults(void)
         page->usbDirty = true;
         page->pluggedInCheckBox->setChecked(pageIndex == 0);
         page->usbDeadzoneSlider->setValue(CoreSettingsGetDefaultIntValue(SettingsID::Input_Deadzone));
-        page->usbRangeSlider->setValue(66);
+        page->usbRangeSlider->setValue(USB_STICK_REAL_N64_RANGE);
         page->realN64RangeCheckBox->setChecked(true);
         for (BindingValue& binding : page->usbBindings)
         {
@@ -2570,6 +2643,21 @@ void UnifiedInputDialog::keyReleaseEvent(QKeyEvent* event)
     const int key = Utilities::QtKeyToSdl3Key(event->key());
     this->keyboardState[key] = false;
     QDialog::keyReleaseEvent(event);
+}
+
+void UnifiedInputDialog::changeEvent(QEvent* event)
+{
+    QDialog::changeEvent(event);
+    // The theme changed while open: redo what was drawn in the old colors.
+    if (event->type() == QEvent::PaletteChange && this->settingsLoaded)
+    {
+        for (int i = 0; i < this->controllerPages.size(); ++i)
+        {
+            this->updateSliderLabels(i);
+            if (auto* area = static_cast<ControllerMessageArea*>(this->controllerPages[i]->messageArea))
+                area->RefreshIcon();
+        }
+    }
 }
 
 void UnifiedInputDialog::done(int result)
@@ -3552,9 +3640,9 @@ bool UnifiedInputDialog::pollUsbPreview(void)
     }
 
     const double deadzone = static_cast<double>(page->usbDeadzoneSlider->value()) / 100.0;
-    const double n64Max = GetUsbStickAxisMax(page->usbRangeSlider->value());
-    const int xValue = scale_axis(inputX, deadzone, n64Max);
-    const int yValue = scale_axis(inputY, deadzone, n64Max);
+    const int n64Max = page->usbRangeSlider->value();
+    const int xValue = ScaleUsbStickAxis(inputX, deadzone, n64Max);
+    const int yValue = ScaleUsbStickAxis(inputY, deadzone, n64Max);
 
     page->controllerImageWidget->SetXAxisState(n64Max > 0 ? static_cast<int>(-xValue * 100.0 / 127.0) : 0);
     page->controllerImageWidget->SetYAxisState(n64Max > 0 ? static_cast<int>(yValue * 100.0 / 127.0) : 0);
