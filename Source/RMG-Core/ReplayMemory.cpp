@@ -38,6 +38,9 @@ constexpr uint32_t MI_GAME_TYPE          = 0x03;
 constexpr uint32_t MI_TIME_LIMIT         = 0x06;
 constexpr uint32_t MI_STOCK_COUNT        = 0x07;
 constexpr uint32_t MI_HANDICAP_MODE      = 0x08;
+// SCBattleState.is_team_attack (US 0x800A4D11). Only takes effect when
+// MI_TEAMS_ENABLED is also set. Remix 2.0.1 keeps it here (Global.asm).
+constexpr uint32_t MI_TEAM_ATTACK        = 0x09;
 constexpr uint32_t MI_DAMAGE_RATIO       = 0x0B;
 constexpr uint32_t MI_GAME_STATUS        = 0x11;
 constexpr uint32_t MI_ITEM_FREQUENCY     = 0x1C;
@@ -46,8 +49,19 @@ constexpr uint32_t MI_PORT_STRUCT_STRIDE = 0x74;
 
 constexpr uint32_t PORT_SLOT_TYPE        = 0x02;
 constexpr uint32_t PORT_CHARACTER_ID     = 0x03;
+// Per-port slot struct is the decomp's SCPlayerData (src/sc/sctypes.h),
+// filled by the character-select screen before the match starts, so these
+// are valid during the pre-match countdown too.
+// SCPlayerData.player: the team ID (0 red, 1 blue, 2 green, 3 yellow in
+// Remix) in a team battle, the port index in free-for-all. The fighter's
+// own team (FTStruct+0x0C) is copied from this field. SCPlayerData.team
+// (0x04) is only written in team battles, so it's not used.
+constexpr uint32_t PORT_TEAM             = 0x05;
 constexpr uint32_t PORT_COSTUME_ID       = 0x06;
-constexpr uint32_t PORT_TEAM_COLOR       = 0x07;
+// SCPlayerData.color (SCBattlePlayerColor: 0 red, 1 blue, 2 yellow,
+// 3 green, 4 CPU grey). 0x07 is SCPlayerData.shade, the alternate palette
+// for duplicate characters on one team - not a team color.
+constexpr uint32_t PORT_TEAM_COLOR       = 0x08;
 constexpr uint32_t PORT_STOCKS_REMAINING = 0x0B;
 constexpr uint32_t PORT_COMBO_DAMAGE     = 0x50;
 constexpr uint32_t PORT_COMBO_HIT_COUNT  = 0x54;
@@ -381,6 +395,7 @@ MatchInfo ReadMatchInfo(void)
     info.matchWasReset       = m64p::Core.DebugMemRead8(ADDR_MATCH_RESET_FLAG) != 0;
     info.teamsEnabled        = m64p::Core.DebugMemRead8(matchInfoPtr + MI_TEAMS_ENABLED) != 0;
     info.handicapMode        = m64p::Core.DebugMemRead8(matchInfoPtr + MI_HANDICAP_MODE);
+    info.teamAttack          = m64p::Core.DebugMemRead8(matchInfoPtr + MI_TEAM_ATTACK) != 0;
     info.rngSeed             = static_cast<int32_t>(m64p::Core.DebugMemRead32(ADDR_RNG_SEED));
     return info;
 }
@@ -397,6 +412,7 @@ PortMatchInfo ReadPortMatchInfo(uint32_t matchInfoPtr, int port)
     info.isCpu               = slotType == 1;
     info.characterId          = m64p::Core.DebugMemRead8(base + PORT_CHARACTER_ID);
     info.costumeId             = m64p::Core.DebugMemRead8(base + PORT_COSTUME_ID);
+    info.team                   = m64p::Core.DebugMemRead8(base + PORT_TEAM);
     info.teamColor              = m64p::Core.DebugMemRead8(base + PORT_TEAM_COLOR);
     info.stocksRemaining         = static_cast<int8_t>(m64p::Core.DebugMemRead8(base + PORT_STOCKS_REMAINING));
     info.comboDamage              = m64p::Core.DebugMemRead32(base + PORT_COMBO_DAMAGE);

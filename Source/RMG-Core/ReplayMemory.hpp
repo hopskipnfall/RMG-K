@@ -25,7 +25,8 @@ struct PortMatchInfo
     bool     isCpu;      // slotType == 1
     uint8_t  characterId;
     uint8_t  costumeId;
-    uint8_t  teamColor;
+    uint8_t  team;       // team ID in a team battle, port index in free-for-all
+    uint8_t  teamColor;  // 0 red, 1 blue, 2 yellow, 3 green, 4 CPU grey
     int8_t   stocksRemaining;
     // Native engine combo tracking, not mod-added - tracked with the combo
     // meter display toggle off too. Belongs to the victim (this port), not
@@ -145,6 +146,7 @@ struct MatchInfo
     uint8_t  gameStatus;       // 0 pre-match countdown, 1 ongoing, 2 paused, 5 ended
     bool     matchWasReset;
     bool     teamsEnabled;
+    bool     teamAttack;       // friendly fire; only applies when teamsEnabled
     uint8_t  handicapMode;     // 0 off, 1 on, 2 auto
     // sSYUtilsRandomSeed, captured once at match start - see ADDR_RNG_SEED
     // in the .cpp for the full determinism story. Sufficient for
