@@ -52,6 +52,7 @@ signals:
 protected:
     void reject() override;
     void resizeEvent(QResizeEvent* event) override;
+    void changeEvent(QEvent* event) override;
 
 private slots:
     void onChatReceived(QString nick, QString message);
@@ -84,6 +85,7 @@ private:
     };
 
     void setupUI();
+    void applyP2PTheme();
     void connectSignals();
     void cleanupSessionForClose();
     void loadLocalRollbackSettings();
@@ -240,6 +242,8 @@ private:
     QComboBox* m_pacingModeCombo = nullptr;
 
     int m_lastPing = -1;
+    // LobbyTheme::styleKey of the theme the window was last styled in
+    int m_appliedStyleKey = -1;
     int m_rollbackDelayMode = 0;
     int m_customRollbackFrameDelay = 2;
     int m_rollbackFrameDelay = 2;
