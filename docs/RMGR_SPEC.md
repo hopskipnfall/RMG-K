@@ -86,7 +86,7 @@ There is no footer, no trailing metadata block, and no UBJSON/JSON wrapper of an
 | --: | --: | --- | --- | --- |
 | 0x00 | 4 | `char[4]` | `magic` | Always the ASCII bytes `R`, `M`, `G`, `R` (no NUL). |
 | 0x04 | 1 | `u8` | `version` | Container format version. `6` for everything described here. |
-| 0x05 | 2 | `u16` | `familyVersion` | Version of the `gameFamily` extension spec this file follows, e.g. `1` for the `smash64` events in §5. `0` when `gameFamily` is empty. See §3.2. |
+| 0x05 | 2 | `u16` | `familyVersion` | Version of the `gameFamily` extension spec this file follows, e.g. `2` for the `smash64` events in §5. `0` when `gameFamily` is empty. See §3.2. |
 | 0x07 | 1 | `u8` | `reserved` | Always zero. Reserved for future header fields. |
 | 0x08 | 16 | `char[16]` | `gameFamily` | NUL-padded ASCII identifier for which game-family extension event set (§5) applies, e.g. `"smash64"`. **All-zero** (empty) if the loaded ROM's game family isn't recognized by this recorder — the file is still a fully valid core-only recording in that case, just with no extension events. Truncated if longer than 16 bytes (no defined family name is expected to need that much room). |
 | 0x18 | 64 | `char[64]` | `goodName` | The recorded ROM's `GoodName` (mupen64plus-core's ROM database identity string), UTF-8, NUL-padded — not necessarily NUL-terminated if it fills the field. Truncated if longer than 64 bytes. All-zero if the ROM database has no identity for the loaded ROM. |
@@ -172,7 +172,7 @@ Final per-port results (e.g. Smash's stocks-remaining placements) are not a univ
 
 ## 5. `smash64` game-family extension events
 
-Present only when `FileHeader.gameFamily == "smash64"`. Covers Smash Remix today; the events below are `smash64` family version `1`.
+Present only when `FileHeader.gameFamily == "smash64"`. Covers Smash Remix today; the events below are `smash64` family version `2`.
 
 ### 5.0 Event Payloads — code `0x01`
 
@@ -194,9 +194,9 @@ A file with `gameFamily` empty declares only the three core codes (`MatchStart`,
 
 ### 5.1 Match Settings — code `0x08`
 
-Written exactly once, immediately after `MatchStart`. Everything Smash-specific and static for the whole match. If a port's characters aren't yet spawned when this is captured (e.g. written during the pre-match countdown), that port's `characterId`/`costumeId`/`teamColor`/ `portTeam`/`portHandicap`/`portCpuLevel` entries are left at `0` rather than the real value — a reader can't distinguish "genuinely 0" from "not available yet" for those alone.
+Written exactly once, immediately after `MatchStart`. Everything Smash-specific and static for the whole match. `characterId`, `costumeId`, `teamColor` and `portTeam` come from the per-port slot data the character-select screen fills in before the match, so they're valid even when this event is written during the pre-match countdown. `portHandicap` and `portCpuLevel` come from the spawned fighter instead: if a port's character hasn't spawned yet when this is captured, those two are left at `0` rather than the real value, and a reader can't distinguish "genuinely 0" from "not available yet" for them alone.
 
-Payload size: **75 bytes**.
+Payload size: **76 bytes** (75 in `familyVersion` 1, which lacks `teamAttack`).
 
 | Offset | Size | Type | Field | Notes |
 | --: | --: | --- | --- | --- |
@@ -210,8 +210,8 @@ Payload size: **75 bytes**.
 | 0x07 | 1 | `u8` | `handicapMode` | `0` off, `1` on, `2` auto. |
 | 0x08 | 4 | `u8[4]` | `characterId` | Per port 0-3. See §8.1. Meaningless for a port whose `MatchStart.slotType == 2` (empty). |
 | 0x0C | 4 | `u8[4]` | `costumeId` | Per port 0-3. |
-| 0x10 | 4 | `u8[4]` | `teamColor` | Per port 0-3. |
-| 0x14 | 4 | `u8[4]` | `portTeam` | Team number per port 0-3. |
+| 0x10 | 4 | `u8[4]` | `teamColor` | Per port 0-3. The color the game shows for the port (emblem, name tag); see §5.1.3. Wrong in `familyVersion` 1 files, see §5.1.3. |
+| 0x14 | 4 | `u8[4]` | `portTeam` | Per port 0-3. The team ID when `teamsEnabled` is `1`, the port index (`0`-`3`) when it's `0`; see §5.1.3. Meaningless for an empty port. |
 | 0x18 | 4 | `u8[4]` | `portHandicap` | Per-port handicap value, meaningful only when `handicapMode != 0`. |
 | 0x1C | 4 | `u8[4]` | `portCpuLevel` | CPU difficulty per port; meaningless for a `human` port. |
 | 0x20 | 4 | `i32` | `rngSeed` | `sSYUtilsRandomSeed` at match start — vanilla SSB64 code, unmodified by Remix, region/version-independent. See the note below the table for the determinism story. |
@@ -254,6 +254,7 @@ Payload size: **75 bytes**.
 | 0x48 | 1 | `u8` | `dragonKingHUD` | Stage setting. |
 | 0x49 | 1 | `u8` | `cameraMode` | Stage setting. |
 | 0x4A | 1 | `u8` | `yoshiIslandCloudAnims` | Stage setting. |
+| 0x4B | 1 | `u8` | `teamAttack` | `0` off, `1` on. Whether teammates can hurt each other; only applies when `teamsEnabled` is `1`. Added in `familyVersion` 2. |
 
 **RNG seed and determinism.** `rngSeed` is `sSYUtilsRandomSeed` (`0x8003B940`, live value, big-endian `s32`) captured once, at the same moment as the rest of `MatchSettings`. It's a classic LCG: every "random" draw anywhere in the game — item spawns, CPU decisions, hit-effect variance, damage rolls, Whispy Woods' wind timing, and more — advances this one shared 32-bit value via `seed = (seed * 214013 + 2531011) mod 2^32`. There's no dedicated per-mechanic seed and no min/max — any 32-bit value is valid state. Loading this seed at match start and then replaying this match's recorded `InputFrame` events reproduces the same sequence of draws, and therefore the same RNG-dependent outcomes, as the original match. This is sufficient for deterministic replay-from-inputs; it is not a substitute for re-deriving an already-recorded outcome without actually re-simulating.
 
@@ -307,6 +308,31 @@ Payload size: **75 bytes**.
 | `dragonKingHUD` | `0`=Dragon King; `1`=All Stages; `2`=Off |
 | `cameraMode` | `0`=Normal; `1`=Bonus; `2`=Fixed; `3`=Scene |
 | `yoshiIslandCloudAnims` | `0`=Off; `1`=On |
+
+#### 5.1.3 Teams
+
+In a team battle (`teamsEnabled` = `1`), teammates share a `portTeam` value. In free-for-all, each port's `portTeam` is its own port index, so every player is on a team of one.
+
+| `portTeam` | Team |
+| --: | --- |
+| `0` | Red |
+| `1` | Blue |
+| `2` | Green |
+| `3` | Yellow (Smash Remix only; vanilla SSB64 has three teams) |
+
+`teamColor` is the color the game draws for the port. In a team battle it follows the team (red team → `0`, blue → `1`, green → `3`, yellow → `2`), CPUs included. In free-for-all it's the port's own color for a human (port 1 red, port 2 blue, port 3 yellow, port 4 green) and `4` for a CPU.
+
+| `teamColor` | Color |
+| --: | --- |
+| `0` | Red |
+| `1` | Blue |
+| `2` | Yellow |
+| `3` | Green |
+| `4` | Grey (CPU) |
+
+These values come from the SSB64 decompilation (`SCPlayerData`, `SCBattlePlayerColor` and `SCBattleTeamID`) and Smash Remix's `Teams.asm`.
+
+**`familyVersion` 1 files.** Writers of `familyVersion` 1 read `teamColor` from the wrong byte (the alternate palette the game uses when teammates pick the same character), so its value there doesn't follow the teams and should be ignored; derive the color from `portTeam` instead. They also read `portTeam` from the spawned fighter, so it can be `0` if the event was written before characters spawned.
 
 ### 5.2 State Frame — code `0x04`
 
