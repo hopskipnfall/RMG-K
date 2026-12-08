@@ -42,6 +42,8 @@ enum class SettingsID
     GUI_OnScreenDisplayChatEnabled,
     GUI_OnScreenDisplayKailleraPortLabels,
     GUI_OnScreenDisplayLiveReplayStatus,
+    GUI_OnScreenDisplayAlignToPicture,
+    GUI_OnScreenDisplayFont,
     GUI_AutoStartNetplayOnStartup,
     GUI_Toolbar,
     GUI_ToolbarArea,
@@ -60,6 +62,9 @@ enum class SettingsID
     Netplay_ServerJsonUrl,
     Netplay_DispatcherUrl,
     Netplay_SelectedServer,
+    // This PC only, never sent or synced (Settings dialog, Netplay, Enhancements)
+    Netplay_SmashCameraSmoothing,
+    Netplay_UseInputSuggestions,
 
     // Kaillera Netplay Settings
     Kaillera_ActiveMode,
@@ -261,7 +266,9 @@ enum class SettingsID
     RomBrowser_GridViewIconWidth,
     RomBrowser_GridViewIconHeight,
     RomBrowser_GridViewUniformItemSizes,
-    
+    RomBrowser_ColumnDefaultsVersion,
+    RomBrowser_ListRowHeight,
+
     // Settings Settings
     Settings_HasForceUsedSetOnce,
 
