@@ -1,9 +1,11 @@
 #include "LobbyTheme.hpp"
+#include "UserInterface/AppTheme.hpp"
 
 #include <QApplication>
 #include <QFile>
 #include <QFontDatabase>
 #include <QFontMetricsF>
+#include <QHash>
 #include <QImage>
 #include <QLinearGradient>
 #include <QPainter>
@@ -261,9 +263,7 @@ namespace
 
 namespace
 {
-    ThemeChoice s_themeChoice = ThemeChoice::App;
-
-    // Stored where the lobby keeps its theme choice.
+    // Stored where the lobby kept it when the scheme was the lobby's.
     const char* const kColorSchemeSetting = "RollbackLobby/ColorScheme";
 
     ColorScheme& currentScheme()
@@ -276,36 +276,19 @@ namespace
     }
 } // namespace
 
-void setThemeChoice(ThemeChoice choice)
-{
-    s_themeChoice = choice;
-}
-
-ThemeChoice themeChoice()
-{
-    return s_themeChoice;
-}
-
 void setColorScheme(ColorScheme scheme, bool store)
 {
-    if (currentScheme() == scheme)
-        return;
-    currentScheme() = scheme;
     if (store)
         QSettings("RMG-K", "n02").setValue(kColorSchemeSetting,
             scheme == ColorScheme::Cream ? QStringLiteral("cream") : QStringLiteral("green"));
+    if (currentScheme() == scheme)
+        return;
+    currentScheme() = scheme;
 
-    // Every window restyles as it does when the palette changes (the ones that
-    // remember what they styled compare styleKey), then repaints. A sent
-    // PaletteChange reaches changeEvent(); a sent ApplicationPaletteChange
-    // never does (QWidget::event only resolves the palette for it), which left
-    // every stylesheet in the old scheme.
-    for (QWidget* window : QApplication::topLevelWidgets())
-    {
-        QEvent changed(QEvent::PaletteChange);
-        QCoreApplication::sendEvent(window, &changed);
-        window->update();
-    }
+    // The application's palette and style sheet follow, and every window is
+    // told (a PaletteChange, which the ones that remember what they styled
+    // compare against styleKey).
+    AppTheme::refresh();
 }
 
 ColorScheme colorScheme()
@@ -320,18 +303,12 @@ int styleKey(bool dark)
 
 bool isDark()
 {
-    switch (s_themeChoice)
-    {
-        case ThemeChoice::Dark:  return true;
-        case ThemeChoice::Light: return false;
-        case ThemeChoice::App:   break;
-    }
-    return appIsDark();
+    return AppTheme::isDark();
 }
 
 bool appIsDark()
 {
-    return QApplication::palette().window().color().value() < 128;
+    return AppTheme::isDark();
 }
 
 const Tokens& tokensFor(bool dark, ColorScheme scheme)
@@ -710,6 +687,59 @@ void paintScanlines(QPainter& painter, const QRectF& rect, const QColor& color)
     painter.restore();
 }
 
+QBrush verticalGradientBrush(const QColor& top, const QColor& bottom, qreal y, qreal height,
+                             qreal devicePixelRatio)
+{
+    // An 8 pixel wide strip, one row per device pixel, that the brush repeats
+    // across; each pixel rounds its row's color up or down by its place in an
+    // 8x8 ordered (Bayer) dither, so the rows between two color steps mix
+    // the two instead of switching at a hard edge.
+    constexpr int kSide = 8;
+    static const int kBayer[kSide][kSide] = {
+        { 0, 32, 8, 40, 2, 34, 10, 42 },    { 48, 16, 56, 24, 50, 18, 58, 26 },
+        { 12, 44, 4, 36, 14, 46, 6, 38 },   { 60, 28, 52, 20, 62, 30, 54, 22 },
+        { 3, 35, 11, 43, 1, 33, 9, 41 },    { 51, 19, 59, 27, 49, 17, 57, 25 },
+        { 15, 47, 7, 39, 13, 45, 5, 37 },   { 63, 31, 55, 23, 61, 29, 53, 21 },
+    };
+    const qreal ratio = devicePixelRatio > 0 ? devicePixelRatio : 1.0;
+    const int rows = std::max(1, static_cast<int>(std::ceil(height * ratio)));
+
+    // Panels repaint on every hover; the strips for the sizes on screen are kept.
+    static QHash<QString, QImage> strips;
+    const QString key = QStringLiteral("%1/%2/%3").arg(top.rgba()).arg(bottom.rgba()).arg(rows);
+    auto found = strips.constFind(key);
+    if (found == strips.constEnd())
+    {
+        QImage strip(kSide, rows, QImage::Format_ARGB32);
+        const float from[4] = { float(top.red()), float(top.green()), float(top.blue()), float(top.alpha()) };
+        const float to[4] = { float(bottom.red()), float(bottom.green()), float(bottom.blue()), float(bottom.alpha()) };
+        for (int row = 0; row < rows; ++row)
+        {
+            const float t = rows > 1 ? float(row) / float(rows - 1) : 0.0f;
+            auto* line = reinterpret_cast<QRgb*>(strip.scanLine(row));
+            for (int x = 0; x < kSide; ++x)
+            {
+                const float threshold = (kBayer[row % kSide][x] + 0.5f) / 64.0f;
+                int channel[4];
+                for (int c = 0; c < 4; ++c)
+                {
+                    const float value = from[c] + (to[c] - from[c]) * t;
+                    channel[c] = std::clamp(static_cast<int>(std::floor(value + threshold)), 0, 255);
+                }
+                line[x] = qRgba(channel[0], channel[1], channel[2], channel[3]);
+            }
+        }
+        if (strips.size() >= 48)
+            strips.clear();
+        found = strips.insert(key, strip);
+    }
+
+    // one texel per device pixel, its first row at y
+    QBrush brush(*found);
+    brush.setTransform(QTransform(1.0 / ratio, 0, 0, 1.0 / ratio, 0, y));
+    return brush;
+}
+
 QString gameInitials(const QString& gameName)
 {
     // Tags and version numbers aren't part of the name: "Mario Kart 64 (U) [!]"
@@ -849,9 +879,8 @@ QString styleSheet()
         QFrame#SanctionNote { background-color: @warnTint; border: 1px solid @warnEdge; border-radius: 8px; }
         QFrame#ModerationRow { background: transparent; border: none; border-bottom: 1px solid @line; }
 
-        /* Every other combo box in the lobby: drawn from the tokens rather than
-           left to the platform style, which follows the app's theme and not a
-           theme picked for the lobby. */
+        /* Every other combo box in the lobby: the lobby's own metrics (the
+           application's sheet has a generic combo box too). */
         QComboBox {
             background-color: @well; color: @ink; border: 1px solid @line2; border-radius: 6px;
             padding: 2px 6px 2px 8px;

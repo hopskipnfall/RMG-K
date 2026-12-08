@@ -66,6 +66,9 @@ constexpr uint32_t MI_GAME_TYPE          = 0x03;
 constexpr uint32_t MI_TIME_LIMIT         = 0x06;
 constexpr uint32_t MI_STOCK_COUNT        = 0x07;
 constexpr uint32_t MI_HANDICAP_MODE      = 0x08;
+// SCBattleState.is_team_attack (US 0x800A4D11). Only takes effect when
+// MI_TEAMS_ENABLED is also set. Remix 2.0.1 keeps it here (Global.asm).
+constexpr uint32_t MI_TEAM_ATTACK        = 0x09;
 constexpr uint32_t MI_DAMAGE_RATIO       = 0x0B;
 constexpr uint32_t MI_GAME_STATUS        = 0x11;
 constexpr uint32_t MI_ITEM_FREQUENCY     = 0x1C;
@@ -74,8 +77,19 @@ constexpr uint32_t MI_PORT_STRUCT_STRIDE = 0x74;
 
 constexpr uint32_t PORT_SLOT_TYPE        = 0x02;
 constexpr uint32_t PORT_CHARACTER_ID     = 0x03;
+// Per-port slot struct is the decomp's SCPlayerData (src/sc/sctypes.h),
+// filled by the character-select screen before the match starts, so these
+// are valid during the pre-match countdown too.
+// SCPlayerData.player: the team ID (0 red, 1 blue, 2 green, 3 yellow in
+// Remix) in a team battle, the port index in free-for-all. The fighter's
+// own team (FTStruct+0x0C) is copied from this field. SCPlayerData.team
+// (0x04) is only written in team battles, so it's not used.
+constexpr uint32_t PORT_TEAM             = 0x05;
 constexpr uint32_t PORT_COSTUME_ID       = 0x06;
-constexpr uint32_t PORT_TEAM_COLOR       = 0x07;
+// SCPlayerData.color (SCBattlePlayerColor: 0 red, 1 blue, 2 yellow,
+// 3 green, 4 CPU grey). 0x07 is SCPlayerData.shade, the alternate palette
+// for duplicate characters on one team - not a team color.
+constexpr uint32_t PORT_TEAM_COLOR       = 0x08;
 constexpr uint32_t PORT_STOCKS_REMAINING = 0x0B;
 constexpr uint32_t PORT_COMBO_DAMAGE     = 0x50;
 constexpr uint32_t PORT_COMBO_HIT_COUNT  = 0x54;
@@ -117,7 +131,6 @@ constexpr uint32_t PS_STICK_X              = 0x1C2;
 constexpr uint32_t PS_STICK_Y              = 0x1C3;
 constexpr uint32_t PS_HURTBOX_STATE        = 0x5BB;
 constexpr uint32_t PS_HITSTUN_COUNTER      = 0xB1A;
-constexpr uint32_t PS_TEAM                 = 0x0C;
 constexpr uint32_t PS_HANDICAP             = 0x12;
 constexpr uint32_t PS_CPU_LEVEL            = 0x13;
 // FTStruct+0x8E8: joints[0] (TopN, the fighter's root joint) - already a DObj*,
@@ -419,6 +432,7 @@ MatchInfo ReadMatchInfo(void)
     info.matchWasReset       = m64p::Core.DebugMemRead8(Addrs().matchResetFlag) != 0;
     info.teamsEnabled        = m64p::Core.DebugMemRead8(matchInfoPtr + MI_TEAMS_ENABLED) != 0;
     info.handicapMode        = m64p::Core.DebugMemRead8(matchInfoPtr + MI_HANDICAP_MODE);
+    info.teamAttack          = m64p::Core.DebugMemRead8(matchInfoPtr + MI_TEAM_ATTACK) != 0;
     info.rngSeed             = static_cast<int32_t>(m64p::Core.DebugMemRead32(Addrs().rngSeed));
     return info;
 }
@@ -435,6 +449,7 @@ PortMatchInfo ReadPortMatchInfo(uint32_t matchInfoPtr, int port)
     info.isCpu               = slotType == 1;
     info.characterId          = m64p::Core.DebugMemRead8(base + PORT_CHARACTER_ID);
     info.costumeId             = m64p::Core.DebugMemRead8(base + PORT_COSTUME_ID);
+    info.team                   = m64p::Core.DebugMemRead8(base + PORT_TEAM);
     info.teamColor              = m64p::Core.DebugMemRead8(base + PORT_TEAM_COLOR);
     info.stocksRemaining         = static_cast<int8_t>(m64p::Core.DebugMemRead8(base + PORT_STOCKS_REMAINING));
     info.comboDamage              = m64p::Core.DebugMemRead32(base + PORT_COMBO_DAMAGE);
@@ -466,7 +481,6 @@ PortPlayerState ReadPortPlayerState(uint32_t matchInfoPtr, int port)
     state.hurtboxState                   = m64p::Core.DebugMemRead8(playerStruct + PS_HURTBOX_STATE);
     state.hitstunCounter                  = m64p::Core.DebugMemRead16(playerStruct + PS_HITSTUN_COUNTER);
     state.damagePercent                    = m64p::Core.DebugMemRead32(playerStruct + PS_DAMAGE_PERCENT);
-    state.team                              = m64p::Core.DebugMemRead8(playerStruct + PS_TEAM);
     state.handicap                           = m64p::Core.DebugMemRead8(playerStruct + PS_HANDICAP);
     state.cpuLevel                            = m64p::Core.DebugMemRead8(playerStruct + PS_CPU_LEVEL);
     state.characterSpecific                    = static_cast<int32_t>(m64p::Core.DebugMemRead32(playerStruct + PS_PASSIVE_VAR));

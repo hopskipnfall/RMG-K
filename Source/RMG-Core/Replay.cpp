@@ -157,8 +157,8 @@ struct MatchSettingsEvent
     uint8_t handicapMode;      // 0 off, 1 on, 2 auto
     uint8_t characterId[4];    // per port 0-3
     uint8_t costumeId[4];
-    uint8_t teamColor[4];
-    uint8_t portTeam[4];       // team number per port
+    uint8_t teamColor[4];      // 0 red, 1 blue, 2 yellow, 3 green, 4 CPU grey
+    uint8_t portTeam[4];       // team ID in a team battle, port index in free-for-all
     uint8_t portHandicap[4];   // meaningful only when handicapMode != 0
     uint8_t portCpuLevel[4];   // meaningless for a human port
     // See docs/RMGR_SPEC.md section 5.1 for what every value below means
@@ -206,8 +206,10 @@ struct MatchSettingsEvent
     uint8_t dragonKingHUD;
     uint8_t cameraMode;
     uint8_t yoshiIslandCloudAnims;
+    // Added in smash64 familyVersion 2.
+    uint8_t teamAttack;        // 0 off, 1 on; only applies when teamsEnabled
 };
-static_assert(sizeof(MatchSettingsEvent) == 75, "MatchSettingsEvent must be 75 bytes");
+static_assert(sizeof(MatchSettingsEvent) == 76, "MatchSettingsEvent must be 76 bytes");
 
 // smash64 extension event, code 0x04. State-side data, captured after that
 // frame's physics/collision resolution - the resulting state. One event per
@@ -403,7 +405,7 @@ constexpr const char* kSmash64Family      = "smash64";
 // change to those definitions, including a new trailing field - see
 // docs/RMGR_SPEC.md sections 3.2 and 6. A writer bugfix that changes no
 // event definition doesn't bump it; clientName identifies those files.
-constexpr uint16_t kSmash64FamilyVersion = 1;
+constexpr uint16_t kSmash64FamilyVersion = 2;
 
 // FileHeader::clientName prefix; CoreGetVersion() is appended.
 constexpr const char* kClientNamePrefix = "RMG-K ";
@@ -787,6 +789,7 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
         settingsEvent.itemFrequency     = matchInfo.itemFrequency;
         settingsEvent.teamsEnabled      = matchInfo.teamsEnabled ? 1 : 0;
         settingsEvent.handicapMode      = matchInfo.handicapMode;
+        settingsEvent.teamAttack        = matchInfo.teamAttack ? 1 : 0;
         settingsEvent.rngSeed           = matchInfo.rngSeed;
 
         ReplayMemory::RemixSettings remixSettings = ReplayMemory::ReadRemixSettings();
@@ -836,15 +839,15 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
             settingsEvent.characterId[port] = portInfo.characterId;
             settingsEvent.costumeId[port]   = portInfo.costumeId;
             settingsEvent.teamColor[port]   = portInfo.teamColor;
+            settingsEvent.portTeam[port]    = portInfo.team;
 
-            // team/handicap/cpuLevel need the player-object/player-struct
+            // handicap/cpuLevel need the player-object/player-struct
             // chase, which can be unpopulated if the file opened during the
             // pre-match countdown (game_status == 0) before characters have
             // spawned. Left at their zero-initialized default in that case.
             ReplayMemory::PortPlayerState playerState = ReplayMemory::ReadPortPlayerState(matchInfo.matchInfoPtr, port);
             if (playerState.valid)
             {
-                settingsEvent.portTeam[port]     = playerState.team;
                 settingsEvent.portHandicap[port] = playerState.handicap;
                 settingsEvent.portCpuLevel[port] = playerState.cpuLevel;
             }
