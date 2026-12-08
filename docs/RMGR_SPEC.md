@@ -39,7 +39,7 @@ The design is modeled on [Slippi's `.slp` format](https://github.com/project-sli
 
 Every `.rmgr` file always contains the **core** event set: `MatchStart` (player names, port slot types), `InputFrame` (controller state, one per seated port per frame), and `MatchEnd` (final frame count, end reason). This is deliberately close to a `.krec`-equivalent recording — enough to know who played, on which ports, and what they pressed, for *any* N64 title, whether or not this recorder has ever heard of it.
 
-A file *additionally* contains a **game-family extension** event set when `FileHeader.gameFamily` is non-empty — i.e. when this recorder specifically knows how to read that title's memory layout. Right now exactly one family is defined, `smash64` (§5), covering Smash Remix today; support for vanilla SSB64 and 19XXTE is forthcoming. A future family (e.g. Mario Kart 64) would define its own, entirely separate extension event set under its own `gameFamily` string — it would never carry Smash-only fields like `damagePercent` or `stocksRemaining`, the same way `smash64` files never carry fields a future racing-game family would need.
+A file *additionally* contains a **game-family extension** event set when `FileHeader.gameFamily` is non-empty — i.e. when this recorder specifically knows how to read that title's memory layout. Right now exactly one family is defined, `smash64` (§5), covering Smash Remix, vanilla SSB64 (US and JP), and 19XXTE 1.6 (US and JP). A future family (e.g. Mario Kart 64) would define its own, entirely separate extension event set under its own `gameFamily` string — it would never carry Smash-only fields like `damagePercent` or `stocksRemaining`, the same way `smash64` files never carry fields a future racing-game family would need.
 
 `gameFamily` is a coarser identity than `goodName` (§3.2): `goodName` pins down the exact ROM build a file came from; `gameFamily` tells a reader which extension event *definitions* apply, without that reader needing to maintain its own list of every `goodName` string that has ever meant "this is Smash." A new Smash Remix build is automatically readable by any tool that already understands `gameFamily == "smash64"`, with zero changes to that tool, the moment its recorder starts stamping that family string.
 
@@ -172,7 +172,26 @@ Final per-port results (e.g. Smash's stocks-remaining placements) are not a univ
 
 ## 5. `smash64` game-family extension events
 
-Present only when `FileHeader.gameFamily == "smash64"`. Covers Smash Remix today; the events below are `smash64` family version `2`.
+Present only when `FileHeader.gameFamily == "smash64"`. The events below are `smash64` family version `2` (`FileHeader.familyVersion == 2`).
+
+**Recognized builds.** All recognized builds are matched by mupen64plus-core's ROM database `GoodName` (`mupen64plus.ini`, written verbatim to `FileHeader.goodName` per §3.1):
+
+- `SmashRemix2.0.1` — Smash Remix 2.0.1
+- `Super Smash Bros. (U) [!]` — vanilla NTSC-U v1.0
+- `Nintendo All-Star! Dairantou Smash Brothers (J) [!]` — vanilla NTSC-J
+- `19XX TE 1.6` — 19XXTE 1.6 (US)
+- `19XXTEJ 1.1` — 19XXTE (JP) (in `mupen64plus.ini`, `19XXTEJ 1.6` from 19XX `master` shares CRC `05C898D6 00E56C73` and resolves to this same `GoodName` via CRC fallback)
+
+All five builds share the same `familyVersion` and the exact same event layouts (§3.2), with these differences for vanilla and 19XXTE:
+
+- `MatchSettings` is the same size (76 bytes), but the 39 Remix `Toggles.asm` fields are always `0` (not applicable; see §3.2).
+- Salty Runback does not exist, so a match only ends via `game_status == 5` (or abort/reset).
+- `gameType` is the raw byte (vanilla stock-only is `2`, not Remix's forced `3`); don't infer stock mode from it.
+- Combo fields keep the same addresses but use vanilla combo rules (no Remix `Combo.asm` chain extension). Playable character IDs are `0x00`-`0x0B` (vanilla range `0x00`-`0x1C` in §8.1), stage IDs `0x00`-`0x10`. On 19XXTE, stage `0x0E` is labeled "Battlefield" (Duel Zone in vanilla).
+- 19XXTE's handicap hook (starting stocks = handicap − 1) and its `Stages.frozen_mode` flag (`0x8038D7A8`) are not recorded yet.
+- On the JP releases (`Nintendo All-Star! Dairantou Smash Brothers (J) [!]`, `19XXTEJ 1.1`), seven absolute addresses (screen, reset flag, match info pointer, RNG seed, GObj link table, Whispy) differ from US while all struct offsets are identical. JP gameplay constants differ from US by design (e.g. reflect multiplier 1.5 vs 1.8), so `goodName` tells a reader which ruleset the match was played under.
+
+None of the vanilla/19XXTE addresses have been validated against a live emulator run yet — they are derived from the decomp and the 19XX source (`ram-map-vanilla-us.md`, `ram-map-19xxte-1.6.md`, `ram-map-vanilla-jp.md`, `ram-map-19xxte-jp.md`).
 
 ### 5.0 Event Payloads — code `0x01`
 
@@ -214,7 +233,7 @@ Payload size: **76 bytes** (75 in `familyVersion` 1, which lacks `teamAttack`).
 | 0x14 | 4 | `u8[4]` | `portTeam` | Per port 0-3. The team ID when `teamsEnabled` is `1`, the port index (`0`-`3`) when it's `0`; see §5.1.3. Meaningless for an empty port. |
 | 0x18 | 4 | `u8[4]` | `portHandicap` | Per-port handicap value, meaningful only when `handicapMode != 0`. |
 | 0x1C | 4 | `u8[4]` | `portCpuLevel` | CPU difficulty per port; meaningless for a `human` port. |
-| 0x20 | 4 | `i32` | `rngSeed` | `sSYUtilsRandomSeed` at match start — vanilla SSB64 code, unmodified by Remix, region/version-independent. See the note below the table for the determinism story. |
+| 0x20 | 4 | `i32` | `rngSeed` | `sSYUtilsRandomSeed` at match start — vanilla SSB64 LCG, unmodified by Remix (read from `0x8003B940` on US/Remix, `0x8003BD50` on JP). See the note below the table for the determinism story. |
 | 0x24 | 1 | `u8` | `hitstun` | Gameplay setting. |
 | 0x25 | 1 | `u8` | `hitlag` | Gameplay setting. |
 | 0x26 | 1 | `u8` | `di` | Gameplay setting. |
@@ -256,7 +275,7 @@ Payload size: **76 bytes** (75 in `familyVersion` 1, which lacks `teamAttack`).
 | 0x4A | 1 | `u8` | `yoshiIslandCloudAnims` | Stage setting. |
 | 0x4B | 1 | `u8` | `teamAttack` | `0` off, `1` on. Whether teammates can hurt each other; only applies when `teamsEnabled` is `1`. Added in `familyVersion` 2. |
 
-**RNG seed and determinism.** `rngSeed` is `sSYUtilsRandomSeed` (`0x8003B940`, live value, big-endian `s32`) captured once, at the same moment as the rest of `MatchSettings`. It's a classic LCG: every "random" draw anywhere in the game — item spawns, CPU decisions, hit-effect variance, damage rolls, Whispy Woods' wind timing, and more — advances this one shared 32-bit value via `seed = (seed * 214013 + 2531011) mod 2^32`. There's no dedicated per-mechanic seed and no min/max — any 32-bit value is valid state. Loading this seed at match start and then replaying this match's recorded `InputFrame` events reproduces the same sequence of draws, and therefore the same RNG-dependent outcomes, as the original match. This is sufficient for deterministic replay-from-inputs; it is not a substitute for re-deriving an already-recorded outcome without actually re-simulating.
+**RNG seed and determinism.** `rngSeed` is `sSYUtilsRandomSeed` (`0x8003B940` on US/Remix, `0x8003BD50` on JP; live value, big-endian `s32`) captured once, at the same moment as the rest of `MatchSettings`. It's a classic LCG: every "random" draw anywhere in the game — item spawns, CPU decisions, hit-effect variance, damage rolls, Whispy Woods' wind timing, and more — advances this one shared 32-bit value via `seed = (seed * 214013 + 2531011) mod 2^32`. There's no dedicated per-mechanic seed and no min/max — any 32-bit value is valid state. Loading this seed at match start and then replaying this match's recorded `InputFrame` events reproduces the same sequence of draws, and therefore the same RNG-dependent outcomes, as the original match. This is sufficient for deterministic replay-from-inputs; it is not a substitute for re-deriving an already-recorded outcome without actually re-simulating.
 
 **Gameplay/stage settings.** The 39 fields from `hitstun` through `yoshiIslandCloudAnims` are Smash Remix's own `Toggles.asm` menu-configured mutators — **match properties, captured once alongside the rest of `MatchSettings`, not per-frame data**: they reflect the setting in effect for the whole match, not anything that can change frame to frame. Every value is a raw `u8` read from a 4-byte, big-endian memory word (the *live value* at a `Toggles.asm` entry's `+0x4` offset, not the entry's own base address) — see §5.1.1/§5.1.2 for what each value means. Out of Remix's full settings surface, this intentionally covers only the "Gameplay Settings" and core "Stage Settings" categories — the ~18 named plus ~170 auto-generated per-stage/per-track random-pool toggles (stage selection weighting, music selection weighting, and similar), and the Player Tags/other cosmetic-only settings, are not captured. Any of those can be added later the same way, via an ordinary field-append, if a concrete need comes up.
 

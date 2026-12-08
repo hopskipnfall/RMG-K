@@ -1752,13 +1752,13 @@ QWidget* RollbackLobbyDialog::buildInRoomView()
 #ifdef RMGK_GAME_STATS
     // Independent .rmgr toggle - separate file, separate switch, doesn't
     // interact with m_recordCheck/m_broadcastCheck at all. Hidden until
-    // onRoomStateChanged() confirms the room's game is Smash Remix 2.0.1,
-    // since m_currentRoomGame isn't known yet at this point (no room joined).
+    // onRoomStateChanged() confirms the room's game is a supported Smash 64
+    // build, since m_currentRoomGame isn't known yet at this point (no room joined).
     m_replayRecordCheck = new ToggleSwitch(tr("Record replay (.rmgr)"), net);
     m_replayRecordCheck->setObjectName("ReplayRecordSwitch");
     m_replayRecordCheck->setToolTip(
         tr("Record this match's inputs and game state to a .rmgr file, "
-           "separate from the .krec replay.\nSmash Remix 2.0.1 only."));
+           "separate from the .krec replay.\nSupported Smash 64 builds only."));
     m_replayRecordCheck->setVisible(false);
     const bool replayDefault = CoreSettingsGetBoolValue(SettingsID::GameStats_ReplayEnabled);
     m_replayRecordCheck->setChecked(replayDefault);
@@ -5136,7 +5136,7 @@ void RollbackLobbyDialog::onRoomStateChanged(const QJsonObject& roomState)
     // checkbox's visibility has to track it here rather than being decided
     // once at construction time.
     if (m_replayRecordCheck)
-        m_replayRecordCheck->setVisible(m_currentRoomGame == "SmashRemix2.0.1");
+        m_replayRecordCheck->setVisible(Replay::IsSupportedGoodName(m_currentRoomGame.toStdString()));
 #endif
     m_currentRoomMd5        = romMd5;
     m_currentRoomRegion     = romRegion;
@@ -9512,7 +9512,7 @@ void RollbackLobbyDialog::onMatchBegin(quint64 matchId, const QList<LobbyClient:
 
 #ifdef RMGK_GAME_STATS
     // Same reassertion, for the independent .rmgr toggle - only present (and
-    // only ever checked) when the room's game is Smash Remix 2.0.1.
+    // only ever checked) when the room's game is a supported Smash 64 build.
     if (m_replayRecordCheck)
     {
         Replay::SetEnabledOverride(m_replayRecordCheck->isChecked());

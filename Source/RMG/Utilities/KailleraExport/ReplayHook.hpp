@@ -29,10 +29,12 @@ namespace KailleraExport
 bool HookReplayCoreApi(void* coreLibraryHandle);
 bool IsReplayCoreApiHooked();
 
-// Thin pass-throughs to Replay::{SetEnabledOverride,SetOutputPathOverride,
-// SetPlayerNamesOverride,SetRecordedAtBaseOverride,OnEmulationStart,OnFrame,
-// OnEmulationStop} (see RMG-Core/Replay.hpp for what each does). No-ops if
-// this build wasn't compiled with GAME_STATS.
+// Thin pass-throughs to Replay::{IsSupportedGoodName,SetEnabledOverride,
+// SetOutputPathOverride,SetPlayerNamesOverride,SetRecordedAtBaseOverride,
+// OnEmulationStart,OnFrame,OnEmulationStop} (see RMG-Core/Replay.hpp for
+// what each does). No-ops (or false) if this build wasn't compiled with
+// GAME_STATS.
+bool ReplayIsSupportedGoodName(const std::string& goodName);
 void ReplaySetEnabledOverride(bool enabled);
 void ReplaySetOutputPathOverride(const std::string& path);
 void ReplaySetPlayerNamesOverride(const std::array<std::string, 4>& names);

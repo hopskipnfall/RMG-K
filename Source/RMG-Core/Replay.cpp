@@ -384,15 +384,20 @@ bool                          s_HasRecordedAtBaseOverride = false;
 uint64_t                      s_RecordedAtBaseEpochSeconds = 0;
 Replay::FrameIndexProvider    s_RecordedAtFrameIndexProvider = nullptr;
 
-// This feature's memory offsets were only ever derived/verified against
-// Smash Remix 2.0.1 (see docs/RMGR_SPEC.md); recording its extension events
-// against any other ROM would pointer-chase addresses that mean nothing
-// there. GoodName comes from mupen64plus-core's own ROM database
-// (CoreRomSettings::GoodName, via CoreGetCurrentRomSettings()) - for a
-// ROM/hack absent from that database it degrades to a filename-derived
-// value, so this exact-match check can only ever be as reliable as that
-// database entry.
+// Supported smash64 builds, keyed by mupen64plus-core's ROM database GoodName
+// (Source/3rdParty/mupen64plus-core/data/mupen64plus.ini, resolved by MD5
+// first and CRC fallback in rom.c). Never invent custom goodName strings:
+// FileHeader::goodName always stores CoreRomSettings::GoodName verbatim (see
+// docs/RMGR_SPEC.md section 3.1).
+//
+// Recording extension events against an unrecognized ROM would pointer-chase
+// addresses that mean nothing there, so this list is intentionally restricted
+// to the exact builds whose memory layouts are mapped in ReplayMemory.cpp.
 constexpr const char* kSmashRemixGoodName = "SmashRemix2.0.1";
+constexpr const char* kVanillaUSGoodName  = "Super Smash Bros. (U) [!]";
+constexpr const char* kVanillaJPGoodName  = "Nintendo All-Star! Dairantou Smash Brothers (J) [!]";
+constexpr const char* kTE16USGoodName     = "19XX TE 1.6";
+constexpr const char* kTE16JPGoodName     = "19XXTEJ 1.1";
 constexpr const char* kSmash64Family      = "smash64";
 
 // FileHeader::familyVersion for smash64 files: the version of the smash64
@@ -405,10 +410,11 @@ constexpr uint16_t kSmash64FamilyVersion = 2;
 // FileHeader::clientName prefix; CoreGetVersion() is appended.
 constexpr const char* kClientNamePrefix = "RMG-K ";
 
-// Whether the currently-loaded ROM is a recognized smash64-family build.
-// Only Smash Remix 2.0.1 is recognized today - see kSmashRemixGoodName's
-// doc comment. Returns "" (not recognized - the recording, if any, stays
-// core-only) or kSmash64Family.
+// The ROM variant for the current session, resolved once in OnEmulationStart().
+ReplayMemory::RomVariant s_RomVariant = ReplayMemory::RomVariant::Unknown;
+
+// Whether `goodName` is one of the recognized smash64-family builds, and
+// which. Returns Unknown for any unrecognized ROM (core-only recording).
 //
 // NOTE: this only decides whether the smash64 EXTENSION layer gets written.
 // The recording *trigger* itself (OnFrame()'s state machine below) still
@@ -421,13 +427,29 @@ constexpr const char* kClientNamePrefix = "RMG-K ";
 // yet even though the wire format (docs/RMGR_SPEC.md section 2.1) already
 // supports it - a real gap to close in a follow-up, not something this pass
 // claims to have finished.
-std::string DetermineGameFamily(const CoreRomSettings& romSettings)
+ReplayMemory::RomVariant DetermineRomVariant(const std::string& goodName)
 {
-    if (romSettings.GoodName == kSmashRemixGoodName)
+    if (goodName == kSmashRemixGoodName)
     {
-        return kSmash64Family;
+        return ReplayMemory::RomVariant::Remix;
     }
-    return "";
+    if (goodName == kVanillaUSGoodName)
+    {
+        return ReplayMemory::RomVariant::VanillaUS;
+    }
+    if (goodName == kVanillaJPGoodName)
+    {
+        return ReplayMemory::RomVariant::VanillaJP;
+    }
+    if (goodName == kTE16USGoodName)
+    {
+        return ReplayMemory::RomVariant::TE16;
+    }
+    if (goodName == kTE16JPGoodName)
+    {
+        return ReplayMemory::RomVariant::TE16JP;
+    }
+    return ReplayMemory::RomVariant::Unknown;
 }
 
 // Copies as much of `s` as fits into `dest` (size `destSize`), NUL-padding
@@ -721,13 +743,12 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
     s_PendingOutputPath = path;
 
     // Reaching here already implies replay recording is enabled (see
-    // OnEmulationStart()) - this is just re-fetching the loaded ROM's
-    // identity to decide whether the smash64 extension layer applies. The
-    // loaded ROM can't change mid-session.
+    // OnEmulationStart(), which resolved s_RomVariant once for the session -
+    // the loaded ROM can't change mid-session).
     CoreRomSettings romSettings;
     CoreGetCurrentRomSettings(romSettings);
-    const std::string gameFamily = DetermineGameFamily(romSettings);
-    s_FamilyRecognized = !gameFamily.empty();
+    s_FamilyRecognized = s_RomVariant != ReplayMemory::RomVariant::Unknown;
+    const std::string gameFamily = s_FamilyRecognized ? kSmash64Family : "";
 
     s_PendingHeader = FileHeader{};
     std::memcpy(s_PendingHeader.magic, "RMGR", 4);
@@ -1025,6 +1046,11 @@ void RecordFrame(const ReplayMemory::MatchInfo& matchInfo)
 
 namespace Replay
 {
+CORE_EXPORT bool IsSupportedGoodName(const std::string& goodName)
+{
+    return DetermineRomVariant(goodName) != ReplayMemory::RomVariant::Unknown;
+}
+
 CORE_EXPORT void OnEmulationStart(void)
 {
     std::lock_guard<std::mutex> lock(s_Mutex);
@@ -1049,20 +1075,34 @@ CORE_EXPORT void OnEmulationStart(void)
     }
 
     // NOTE: this is a coarser gate than the format itself supports - see
-    // DetermineGameFamily()'s doc comment for why core-only recording of an
+    // DetermineRomVariant()'s doc comment for why core-only recording of an
     // unrecognized game isn't actually reachable yet (the recording
     // trigger below is itself a Smash-specific memory read). Once that gap
     // is closed, this early-out should only skip the extension layer, not
     // recording entirely.
+    s_RomVariant = ReplayMemory::RomVariant::Unknown;
     if (enabled)
     {
+        // Resolved here, once per session, and the variant pushed to
+        // ReplayMemory now rather than at the first OpenNewFile(): the
+        // waiting-for-match poll reads region-dependent addresses (current
+        // screen, match info pointer) long before any file is opened.
         CoreRomSettings romSettings;
-        if (!CoreGetCurrentRomSettings(romSettings) || DetermineGameFamily(romSettings).empty())
+        if (CoreGetCurrentRomSettings(romSettings))
+        {
+            s_RomVariant = DetermineRomVariant(romSettings.GoodName);
+        }
+        ReplayMemory::SetRomVariant(s_RomVariant);
+        if (s_RomVariant == ReplayMemory::RomVariant::Unknown)
         {
             CoreAddCallbackMessage(CoreDebugMessageType::Info,
                 "Replay: enabled, but the loaded ROM isn't a recognized game - not recording");
             enabled = false;
         }
+    }
+    else
+    {
+        ReplayMemory::SetRomVariant(ReplayMemory::RomVariant::Unknown);
     }
 
     s_State = enabled ? State::WaitingForMatch : State::Idle;
@@ -1114,6 +1154,9 @@ CORE_EXPORT void OnEmulationStop(void)
         FinalizeFile(0 /* aborted: emulation stopped mid-match */, matchInfo);
     }
     s_State = State::Idle;
+    // After FinalizeFile(), which still reads region-dependent addresses.
+    ReplayMemory::SetRomVariant(ReplayMemory::RomVariant::Unknown);
+    s_RomVariant = ReplayMemory::RomVariant::Unknown;
 
     // Both overrides apply for the whole session that just ended - every
     // OpenNewFile() call in between reused them (see SetOutputPathOverride/

@@ -996,7 +996,7 @@ private:
     // from .krec) - mirrors m_recordCheck's pattern exactly, driving
     // Replay::SetEnabledOverride() instead of n02_kaillera_recording_enabled.
     // Only constructed under RMGK_GAME_STATS, and only shown when this room's
-    // game is Smash Remix 2.0.1 (the only game this feature currently supports).
+    // game is a supported Smash 64 build (Replay::IsSupportedGoodName).
     ToggleSwitch* m_replayRecordCheck = nullptr;
 
     // When checked, the room host streams replay bytes so others can spectate,

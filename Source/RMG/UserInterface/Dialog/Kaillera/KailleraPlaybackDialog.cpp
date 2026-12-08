@@ -24,6 +24,9 @@
 #include <RMG-Core/Error.hpp>
 #include <RMG-Core/GameOptions.hpp>
 #include <RMG-Core/SpeedFactor.hpp>
+#ifdef RMGK_GAME_STATS
+#include <RMG-Core/Replay.hpp>
+#endif
 
 #include "n02_client.h"
 
@@ -775,7 +778,7 @@ void KailleraPlaybackDialog::setupUI()
                                            QStringLiteral(":/icons/white/svg/download-line.svg"), this);
     m_btnExportReplay->setToolTip(
         tr("Headlessly replay this recording at high speed to produce a .rmgr "
-           "file, without opening a visible emulator window.\nSmash Remix 2.0.1 only."));
+           "file, without opening a visible emulator window.\nSupported Smash 64 builds only."));
     m_btnExportReplay->setVisible(false);
 #ifndef _WIN32
     m_btnExportReplay->hide();
@@ -1175,7 +1178,7 @@ void KailleraPlaybackDialog::updateExportReplayVisibility()
         std::string errorMessage;
         if (KailleraExport::ParseKrecFile(std::filesystem::path(selectedPath.toStdString()), krecData, &errorMessage))
         {
-            show = (QString::fromStdString(krecData.header.gameName) == "SmashRemix2.0.1");
+            show = Replay::IsSupportedGoodName(krecData.header.gameName);
         }
     }
     m_btnExportReplay->setVisible(show);

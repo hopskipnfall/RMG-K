@@ -27,6 +27,12 @@
 // call), so callers don't need any of their own locking.
 namespace Replay
 {
+// Whether `goodName` (mupen64plus-core's ROM database GoodName) is one of the
+// smash64 builds this recorder supports. Used both by OnEmulationStart() and
+// by the netplay/playback/export UI so the recording options only appear for
+// recognized builds.
+bool IsSupportedGoodName(const std::string& goodName);
+
 // Call once, right after CoreStartEmulation registers the frame callback.
 // Determines whether to arm the per-match state machine driven by
 // OnFrame(): uses SetEnabledOverride()'s value if one was set since the

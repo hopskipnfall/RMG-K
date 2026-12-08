@@ -1228,13 +1228,13 @@ void KailleraP2PDialog::setupUI()
 
 #ifdef RMGK_GAME_STATS
     // Independent .rmgr toggle - separate file, separate checkbox. Hidden
-    // until m_gameName is known to be Smash Remix 2.0.1 (this dialog can be
-    // opened before a game is picked, same as RollbackLobbyDialog).
+    // until m_gameName is known to be a supported Smash 64 build (this dialog
+    // can be opened before a game is picked, same as RollbackLobbyDialog).
     m_replayRecordCheck = new QCheckBox("Record replay (.rmgr)", m_hostGroup);
     m_replayRecordCheck->setToolTip(
         "Record this match's inputs and game state to a .rmgr file, "
-        "separate from the .krec above.\nSmash Remix 2.0.1 only.");
-    m_replayRecordCheck->setVisible(m_gameName == "SmashRemix2.0.1");
+        "separate from the .krec above.\nSupported Smash 64 builds only.");
+    m_replayRecordCheck->setVisible(Replay::IsSupportedGoodName(m_gameName.toStdString()));
     const bool replayDefault = CoreSettingsGetBoolValue(SettingsID::GameStats_ReplayEnabled);
     m_replayRecordCheck->setChecked(replayDefault);
     connect(m_replayRecordCheck, &QCheckBox::toggled, this, [](bool checked) {
@@ -3268,7 +3268,7 @@ void KailleraP2PDialog::onHostedGame(QString game)
 
 #ifdef RMGK_GAME_STATS
     if (m_replayRecordCheck)
-        m_replayRecordCheck->setVisible(m_gameName == "SmashRemix2.0.1");
+        m_replayRecordCheck->setVisible(Replay::IsSupportedGoodName(m_gameName.toStdString()));
 #endif
 
     if (localGameListContains(m_gameName))

@@ -35,14 +35,6 @@ static constexpr const char* kExportRomOption = "export-rom";
 static constexpr const char* kExportRmgrOutputOption = "export-rmgr-output";
 static constexpr const char* kExportVerboseOption = "export-verbose";
 
-// This feature's memory offsets (ReplayMemory.cpp, in RMG-Core) were only
-// ever derived/verified against Smash Remix 2.0.1 - same restriction as the
-// live-recording path (see Replay.cpp's DetermineGameFamily()). Checked
-// here too, against the krec's own stored game name, so a mismatched
-// recording fails fast with a clear reason instead of spinning up a whole
-// headless emulator to produce nothing.
-static constexpr const char* kSupportedGoodName = "SmashRemix2.0.1";
-
 static void printExportError(const std::string& message)
 {
     fprintf(stderr, "Replay export failed: %s\n", message.c_str());
@@ -212,12 +204,12 @@ static bool runReplayFileExport(ReplayFileExportOptions& options, std::string* e
         return false;
     }
 
-    if (krecData.header.gameName != kSupportedGoodName)
+    if (!ReplayIsSupportedGoodName(krecData.header.gameName))
     {
         if (errorMessage != nullptr)
         {
             *errorMessage = "This recording's game (" + krecData.header.gameName +
-                ") isn't Smash Remix 2.0.1 - replay file export only supports that game";
+                ") isn't a supported Smash 64 build for replay file export";
         }
         return false;
     }

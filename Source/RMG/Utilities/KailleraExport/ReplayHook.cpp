@@ -22,6 +22,11 @@ bool IsReplayCoreApiHooked()
     return m64p::Core.IsHooked();
 }
 
+bool ReplayIsSupportedGoodName(const std::string& goodName)
+{
+    return Replay::IsSupportedGoodName(goodName);
+}
+
 void ReplaySetEnabledOverride(bool enabled)
 {
     Replay::SetEnabledOverride(enabled);
@@ -65,6 +70,11 @@ bool HookReplayCoreApi(void*)
 }
 
 bool IsReplayCoreApiHooked()
+{
+    return false;
+}
+
+bool ReplayIsSupportedGoodName(const std::string&)
 {
     return false;
 }
