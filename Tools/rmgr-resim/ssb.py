@@ -190,6 +190,27 @@ def read_items(m):
     return out
 
 
+EFGROUND_ACTOR = 0x8012F668   # JP: EFGroundActor {s32 make_wait; u16 effect_id; u16 make_queue; ...; s32 lr @0x10}
+
+
+def read_stage_timers(m):
+    """Stage-init state drawn before the recorder captures rngSeed (Dream Land):
+    whispy_wind_wait, whispy_blink_wait, background-actor make_wait, effect_id, make_queue, lr."""
+    a = EFGROUND_ACTOR
+    return (m.r16(WHISPY_WIND_WAIT), m.r16(WHISPY_WIND_WAIT + 4), m.r32(a), m.r16(a + 4), m.r16(a + 6), m.r32(a + 0x10))
+
+
+def write_stage_timers(m, t):
+    a = EFGROUND_ACTOR
+    m.w16(WHISPY_WIND_WAIT, t[0])
+    m.w16(WHISPY_WIND_WAIT + 4, t[1])
+    if len(t) > 2:
+        m.w32(a, t[2])
+        m.w16(a + 4, t[3])
+        m.w16(a + 6, t[4])
+        m.w32(a + 0x10, t[5])
+
+
 def read_hazards(m, stage):
     if stage == 0x06:
         blowing = m.r8(WHISPY_STATUS) == 4

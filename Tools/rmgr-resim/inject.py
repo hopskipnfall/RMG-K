@@ -66,11 +66,15 @@ def main():
                     help="when to write the seed: at the recorder's capture callback, or at the first callback "
                          "after the game's first RNG draw following it (see README: the capture point's phase "
                          "relative to the stage-load draws depends on the previous match's leftover game_status)")
-    ap.add_argument("--timers", help="WAIT,BLINK: write Dream Land whispy_wind_wait / whispy_blink_wait on the callback that records frame 0 (the missing state test)")
+    ap.add_argument("--timers", help="WIND,BLINK[,MAKE_WAIT,EFFECT_ID,MAKE_QUEUE,LR]: write Dream Land whispy_wind_wait / whispy_blink_wait on the callback that records frame 0 (the missing state test)")
     ap.add_argument("--cap", type=int, default=0, help="stop after this many recorded frames (quick divergence check)")
+    ap.add_argument("--scene-seed", type=int, help="write this seed on the first callback after the scene changes to the VS "
+                    "match screen (before stage init draws), instead of at the recorder's capture point; implies --no-seed")
     ap.add_argument("--no-settings", action="store_true", help="do not write the settings either")
     ap.add_argument("--extra-frames", type=int, default=120, help="frames to run past the recorded length")
     args = ap.parse_args()
+    if args.scene_seed is not None:
+        args.no_seed = True
     os.makedirs(args.out, exist_ok=True)
 
     k = krec.load(args.krec)
@@ -111,7 +115,7 @@ def main():
             pickle.dump(match, f)
         res = compare.diff(match, rm)
         out = {"tag": i, "natural_seed": st["natural_seed"], "recorded_seed": s["rng_seed"],
-               "seed_written": st.get("seed_written_cb"), "open_cb": st.get("open_n"),
+               "seed_written": st.get("seed_written_cb"), "scene_seed_cb": st.get("scene_cb"), "open_cb": st.get("open_n"),
                "frames": res["nframes"], "first": res["first"], "per_field": res["per_field"],
                "frames_differing": res["frames_differing"], "settings_diff": res["settings"],
                "seed_changes": [x[0] for x in match["seed_log"]],
@@ -127,6 +131,15 @@ def main():
             st["rec"] = ssb.Recorder(st["mem"], {"on_close": finish})
         rec = st["rec"]
         mem = st["mem"]
+        scr = mem.r8(ssb.CURRENT_SCREEN)
+        if args.scene_seed is not None:
+            if scr == ssb.SCREEN_VS_MATCH and st.get("pscr") != ssb.SCREEN_VS_MATCH:
+                st["scene_entries"] = st.get("scene_entries", 0) + 1
+                if st["scene_entries"] == args.route_open:
+                    st["scene_natural"] = mem.r32(ssb.RNG_SEED)
+                    mem.w32(ssb.RNG_SEED, args.scene_seed & 0xFFFFFFFF)
+                    st["scene_cb"] = st["n"]
+        st["pscr"] = scr
         # the recorder's capture point: first VS-match-screen callback with status 0/1
         if (rec.state == "waiting" and mem.r8(ssb.CURRENT_SCREEN) == ssb.SCREEN_VS_MATCH):
             mi = ssb.read_match_info(mem)
@@ -149,9 +162,7 @@ def main():
             st["seed_written_cb"] = st["n"]
         if args.timers and rec.state == "recording" and rec.cur is not None and not rec.cur["frames"] \
                 and ssb.read_match_info(mem)["status"] == 1 and not st.get("timers_done"):
-            w, b = (int(x) for x in args.timers.split(","))
-            mem.w16(ssb.WHISPY_WIND_WAIT, w)
-            mem.w16(ssb.WHISPY_WIND_WAIT + 4, b)
+            ssb.write_stage_timers(mem, [int(x) for x in args.timers.split(",")])
             st["timers_done"] = True
         rec.on_frame()
         if args.trace and (rec.state == "recording" or mem.r8(ssb.CURRENT_SCREEN) == ssb.SCREEN_VS_MATCH) and st["injected"]:

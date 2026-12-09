@@ -40,7 +40,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--cap", type=int, default=4000)
     ap.add_argument("--only", default="")
-    ap.add_argument("--variants", default="negative,seed,timers")
+    ap.add_argument("--variants", default="negative,seed,timers,scene")
     ap.add_argument("common", nargs=argparse.REMAINDER, help="-- then the common args plus --krec")
     a = ap.parse_args()
     common = [x for x in a.common if x != "--"]
@@ -53,7 +53,7 @@ def main():
             continue
         row = rows[n] = {"match": n, "rmgr": os.path.basename(f)}
         cp = os.path.join(a.control_dir, "match%02d.pkl" % n)
-        timers = None
+        timers = scene_seed = None
         if os.path.exists(cp):
             m = pickle.load(open(cp, "rb"))
             res = compare.diff(m, R.load(f))
@@ -61,6 +61,7 @@ def main():
                               "first": res["first"], "nframes": res["nframes"],
                               "seed_changes": [x[0] for x in m["seed_log"]]}
             timers = m.get("f0_timers")
+            scene_seed = m.get("scene_seed")
         base = [sys.executable, "-I", os.path.join(HERE, "inject.py")] + common + ["--rmgr", f, "--out", a.out]
         if "negative" in a.variants:
             jobs.append((n, "negative", base + ["--tag", "m%02d_neg" % n, "--no-seed", "--cap", str(a.cap)]))
@@ -69,7 +70,10 @@ def main():
                                            "--cap", str(a.cap)]))
         if "timers" in a.variants and timers:
             jobs.append((n, "timers", base + ["--tag", "m%02d_timers" % n, "--seed-phase", "after-first-draw",
-                                             "--timers", "%d,%d" % timers]))
+                                             "--timers", ",".join(str(x) for x in timers)]))
+        if "scene" in a.variants and scene_seed is not None:
+            ss = scene_seed - (1 << 32) if scene_seed >> 31 else scene_seed
+            jobs.append((n, "scene", base + ["--tag", "m%02d_scene" % n, "--scene-seed", str(ss)]))
     with cf.ThreadPoolExecutor(a.jobs) as ex:
         futs = {ex.submit(run, c): (n, v) for n, v, c in jobs}
         for fu in cf.as_completed(futs):

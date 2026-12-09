@@ -55,6 +55,7 @@ def main():
     st = {"n": 0, "t": time.time(), "rec": None, "closed": 0, "screens": []}
 
     def on_open(match, mi):
+        match["scene_seed"] = st.get("scene_seed")
         match["open_polls"] = polls.value
         match["open_vi"] = st["n"]
         print("match %d open at vi %d polls %d seed %d stage %d" % (
@@ -66,7 +67,7 @@ def main():
             match["f0_vi"] = st["n"]
             m = st["rec"].m
             # Dream Land timers on the callback that recorded frame 0
-            match["f0_timers"] = (m.r16(ssb.WHISPY_WIND_WAIT), m.r16(ssb.WHISPY_WIND_WAIT + 4))
+            match["f0_timers"] = ssb.read_stage_timers(m)
 
     def on_close(match):
         i = len(st["rec"].matches)
@@ -89,11 +90,14 @@ def main():
         if args.trace and st["rec"].m.r8(ssb.CURRENT_SCREEN) == ssb.SCREEN_VS_MATCH:
             st.setdefault("trace", {}).setdefault(len(st["rec"].matches), []).append(common.trace_row(st["rec"].m, st["n"], st["rec"]))
         scr = st["rec"].m.r8(ssb.CURRENT_SCREEN)
+        if scr == ssb.SCREEN_VS_MATCH and st.get("scr") != scr:
+            st["scene_seed"] = st["rec"].m.r32(ssb.RNG_SEED)  # first callback on the battle scene
         if scr != st.get("scr"):
             st["scr"] = scr
             st["screens"].append((st["n"], polls.value, scr))
             if args.log_screens:
-                print("vi %d polls %d screen 0x%02x" % (st["n"], polls.value, scr), flush=True)
+                print("vi %d polls %d screen 0x%02x seed %d prev_cb_seed %d" % (st["n"], polls.value, scr, ssb.s32(st["rec"].m.r32(ssb.RNG_SEED)), st.get("pseed", 0)), flush=True)
+        st["pseed"] = ssb.s32(st["rec"].m.r32(ssb.RNG_SEED))
         if st["n"] >= args.max_frames or rr.rr_finished and C.c_int.in_dll(rr, "rr_finished").value:
             e.stop()
 
