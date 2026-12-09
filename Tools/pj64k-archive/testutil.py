@@ -44,16 +44,21 @@ def build_rmgr(frames=7200, stage=6, game_type=2, stock_setting=3, item_frequenc
     damage = {p: 0 for p in ports}
     stocks = {p: stock_setting for p in ports}
     hurt = {p: 0 for p in ports}
+    ko_at = {}   # port -> frame its stock is lost (a KO comes after the hit)
     for f in range(frames):
         if extra_event and f == 10:
             ev += bytes([0x20]) + b"\1" * 6
+        for p, at in list(ko_at.items()):
+            if f == at:
+                stocks[p] -= 1
+                damage[p] = 0
+                del ko_at[p]
         if hit_every and f and f % hit_every == 0:
             victim = (f // hit_every) % len(ports)
             damage[victim] += 12
             hurt[victim] = 20
-            if damage[victim] > 150 and stocks[victim] > 0:
-                stocks[victim] -= 1
-                damage[victim] = 0
+            if damage[victim] > 150 and stocks[victim] > 0 and victim not in ko_at:
+                ko_at[victim] = f + 10
         for p in ports:
             btn = 0 if neutral else (1 if (f // 7 + p) % 2 else 0x8000)
             sx = 0 if neutral else ((f * 3 + p * 40) % 120) - 60

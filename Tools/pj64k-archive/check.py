@@ -151,7 +151,11 @@ def _is_remix(m):
 
 def _hit_evidence(s, i):
     """Was this port hit (damage, hitstun, knockback state) shortly before i?"""
-    for j in range(max(0, i - HIT_EVIDENCE_WINDOW), i + 1):
+    # Only frames before the stock loss, while alive: the game sets 45 frames
+    # of hitstun on the death frame itself, which is not evidence of a hit.
+    for j in range(max(0, i - HIT_EVIDENCE_WINDOW), i):
+        if s.action[j] <= rmgr.AS_DEAD_LAST:
+            continue
         if s.hitstun[j] > 0 or s.combo_hits[j] > 0 or 0x25 <= s.action[j] <= 0x39:
             return True
         if j > 0 and s.damage[j] > s.damage[j - 1]:
