@@ -418,6 +418,12 @@ int s_OverrideMatchNumber = 0;
 bool                       s_HasPlayerNamesOverride = false;
 std::array<std::string, 4> s_PlayerNamesOverride;
 
+// The cheats in effect, set via Replay::SetAppliedCheatsOverride() by a
+// headless export, whose cheats go straight to its own core and never reach
+// RMG-Core's cheat list. Cleared at OnEmulationStop().
+bool                              s_HasAppliedCheatsOverride = false;
+std::vector<CoreAppliedCheatCode> s_AppliedCheatsOverride;
+
 // Per-session recordedAtEpochMillis override, set via
 // Replay::SetRecordedAtBaseOverride(). Applies to every OpenNewFile() call
 // for the rest of this session; cleared at OnEmulationStop() - see that
@@ -948,7 +954,14 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
     WriteEvent(EventCode::SessionSettings, ReadSessionSettings(romSettings));
 
     std::vector<CoreAppliedCheatCode> cheatCodes;
-    CoreGetAppliedCheatCodes(cheatCodes);
+    if (s_HasAppliedCheatsOverride)
+    {
+        cheatCodes = s_AppliedCheatsOverride;
+    }
+    else
+    {
+        CoreGetAppliedCheatCodes(cheatCodes);
+    }
     for (const CoreAppliedCheatCode& cheatCode : cheatCodes)
     {
         CheatCodeEvent cheatEvent{};
@@ -1330,6 +1343,13 @@ CORE_EXPORT void SetPlayerNamesOverride(const std::array<std::string, 4>& names)
     s_PlayerNamesOverride = names;
 }
 
+CORE_EXPORT void SetAppliedCheatsOverride(const std::vector<CoreAppliedCheatCode>& codes)
+{
+    std::lock_guard<std::mutex> lock(s_Mutex);
+    s_HasAppliedCheatsOverride = true;
+    s_AppliedCheatsOverride = codes;
+}
+
 CORE_EXPORT void SetRecordedAtBaseOverride(uint64_t krecBaseEpochSeconds, FrameIndexProvider frameIndexProvider)
 {
     std::lock_guard<std::mutex> lock(s_Mutex);
@@ -1362,6 +1382,8 @@ CORE_EXPORT void OnEmulationStop(void)
     s_OverrideMatchNumber = 0;
     s_HasPlayerNamesOverride = false;
     s_PlayerNamesOverride = {};
+    s_HasAppliedCheatsOverride = false;
+    s_AppliedCheatsOverride.clear();
     s_HasRecordedAtBaseOverride = false;
     s_RecordedAtBaseEpochSeconds = 0;
     s_RecordedAtFrameIndexProvider = nullptr;

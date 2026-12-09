@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace KailleraExport
 {
@@ -38,6 +39,9 @@ bool ReplayIsSupportedGoodName(const std::string& goodName);
 void ReplaySetEnabledOverride(bool enabled);
 void ReplaySetOutputPathOverride(const std::string& path);
 void ReplaySetPlayerNamesOverride(const std::array<std::string, 4>& names);
+// Replay::SetAppliedCheatsOverride, one {cheat index, address, value} per
+// code, in the order applied.
+void ReplaySetAppliedCheatsOverride(const std::vector<std::array<uint32_t, 3>>& codes);
 // `frameIndexProvider` is really a Replay::FrameIndexProvider (int(*)(void))
 // - taken as a plain function pointer here for the same reason every other
 // type in this file is primitive, see the isolation-boundary comment above.

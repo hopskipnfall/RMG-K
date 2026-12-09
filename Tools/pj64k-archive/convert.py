@@ -20,7 +20,7 @@ import sys
 import time
 import zlib
 
-CONVERTER_VERSION = "1"
+CONVERTER_VERSION = "2"
 
 # Project64k side
 PJ64K_MAGIC = b"KRC1"
@@ -177,7 +177,8 @@ class CheatDecoder:
     A transmission is the sender's enabled cheats, one block per frame:
     (cheat number, code index, address, value). A block with an address is a
     code of that cheat; no address and value 0 ends a cheat; no address and
-    value 0x00FF0000 ends the list. A list with no cheats clears them.
+    value 0x00FF0000 ends the list. A list with no cheats does not turn the
+    cheats off (see convert_bytes).
     A block whose (cheat, index) doesn't advance restarts the transmission,
     and what came before is dropped as interrupted.
     """
@@ -252,7 +253,7 @@ def describe_transmission(t):
     if t["status"] != "complete":
         return f"  frames {span}: {t['status']}, dropped"
     if not t["cheats"]:
-        text = "no cheats (clears)" if t.get("applied", True) else "no cheats (nothing to clear)"
+        text = "no cheats (ignored: Project64k leaves the cheats on)"
     else:
         text = "; ".join(f"{n}: " + ", ".join(_fmt_code(a, v) for a, v in codes)
                          for n, codes in t["cheats"])
@@ -307,8 +308,12 @@ def convert_bytes(data, cf, name_overrides=None):
         active = False
         for t in sorted(per_port[port], key=lambda t: t["first_frame"]):
             if t["status"] == "complete":
-                # an empty list while nothing is on changes nothing
-                t["applied"] = bool(t["cheats"]) or active
+                # An empty list leaves the cheats on. Project64k sends one
+                # after the real list (68dd11e90102: frame 579, after the
+                # list at 439-445), and that session only replays in sync
+                # with the cheats left on: turning them off at 580 gives
+                # timed matches with items, which the players didn't play.
+                t["applied"] = bool(t["cheats"])
                 if t["applied"]:
                     t["record_position"] = t["last_frame"] + 1
                     after_frame.setdefault(t["last_frame"], []).append(

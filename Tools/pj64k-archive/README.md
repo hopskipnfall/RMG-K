@@ -51,7 +51,7 @@ files run when the four sample krecs are in
   `0x04` set is a cheat-sync block, not controller input. At +4 it holds
   `u32 cheat, u32 code index, u32 address, u32 value`. A block with an address
   is one code of that cheat; no address and value 0 ends a cheat; no address
-  and value `0x00FF0000` ends the list. A list with no cheats clears them.
+  and value `0x00FF0000` ends the list. A list with no cheats does not turn the cheats off: Project64k sends one after the real list, and `68dd11e90102.krec` only replays in sync with the cheats left on, so the converter writes no record for it.
   The game sees no buttons on those frames. One block per frame, from the
   sender only (in the samples, always port 1).
 - A transmission can be interrupted and restarted: the cheat number and code
@@ -71,7 +71,7 @@ then records:
 | `0x12` input | `u16 length, 4 bytes per player` (the Project64k bytes reversed; zero for cheat-sync blocks); length 0 for a delay frame |
 | `0x08` chat | `nick\0 msg\0` (UTF-8) |
 | `0x14` drop | `nick\0 i32 player` |
-| `0x19` cheats | `u8 0x19, u32 length, payload`. The payload is what `CoreSerializeNetplayCheats()` writes: `"RMGKCHT1"`, `u32` cheat count, then per cheat `str name, str author (empty), str note (empty), u8 hasOptions (0), u32 option count (0), u32 code count`, then per code `u32 address, i32 value, u8 useOptions (0), i32 optionIndex (0), i32 optionSize (0)` (`str` is `u32 length` + bytes). It sits right after the input record of the transmission's last frame: from the next input record on, exactly that list of cheats is on, replacing the previous list. An empty list clears them. |
+| `0x19` cheats | `u8 0x19, u32 length, payload`. The payload is what `CoreSerializeNetplayCheats()` writes: `"RMGKCHT1"`, `u32` cheat count, then per cheat `str name, str author (empty), str note (empty), u8 hasOptions (0), u32 option count (0), u32 code count`, then per code `u32 address, i32 value, u8 useOptions (0), i32 optionIndex (0), i32 optionSize (0)` (`str` is `u32 length` + bytes). It sits right after the input record of the transmission's last frame: from the next input record on, exactly that list of cheats is on, replacing the previous list. |
 
 Cheats are named `cheat 0`, `cheat 1`, ... (Project64k sends no names).
 Addresses and values are kept as sent: `80xxxxxx` codes write 8 bits and

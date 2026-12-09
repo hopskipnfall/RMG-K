@@ -41,6 +41,20 @@ void ReplaySetPlayerNamesOverride(const std::array<std::string, 4>& names)
     Replay::SetPlayerNamesOverride(names);
 }
 
+void ReplaySetAppliedCheatsOverride(const std::vector<std::array<uint32_t, 3>>& codes)
+{
+    std::vector<CoreAppliedCheatCode> applied;
+    for (const auto& code : codes)
+    {
+        CoreAppliedCheatCode appliedCode;
+        appliedCode.CheatIndex = code[0];
+        appliedCode.Address    = code[1];
+        appliedCode.Value      = code[2];
+        applied.push_back(appliedCode);
+    }
+    Replay::SetAppliedCheatsOverride(applied);
+}
+
 void ReplaySetRecordedAtBaseOverride(uint64_t krecBaseEpochSeconds, int (*frameIndexProvider)(void))
 {
     Replay::SetRecordedAtBaseOverride(krecBaseEpochSeconds, frameIndexProvider);
@@ -81,6 +95,7 @@ bool ReplayIsSupportedGoodName(const std::string&)
 void ReplaySetEnabledOverride(bool) {}
 void ReplaySetOutputPathOverride(const std::string&) {}
 void ReplaySetPlayerNamesOverride(const std::array<std::string, 4>&) {}
+void ReplaySetAppliedCheatsOverride(const std::vector<std::array<uint32_t, 3>>&) {}
 void ReplaySetRecordedAtBaseOverride(uint64_t, int (*)(void)) {}
 void ReplayOnEmulationStart() {}
 void ReplayOnFrame() {}
