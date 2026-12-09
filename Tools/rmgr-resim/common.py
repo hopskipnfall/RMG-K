@@ -19,8 +19,8 @@ def add_common_args(ap):
     ap.add_argument("--workdir", required=True, help="scratch directory (core config goes here)")
     ap.add_argument("--data", default=os.path.join(REPO, "Source/3rdParty/mupen64plus-core/data"),
                     help="directory holding mupen64plus.ini")
-    ap.add_argument("--cpu", type=int, default=1, choices=(0, 1),
-                    help="R4300Emulator: 0 pure interpreter, 1 cached interpreter (default)")
+    ap.add_argument("--cpu", type=int, default=1, choices=(0, 1, 2),
+                    help="R4300Emulator: 0 pure interpreter, 1 cached interpreter (default), 2 dynarec")
     ap.add_argument("--count-per-op", type=int, default=1,
                     help="CountPerOp (the J ROM database value is 1)")
     ap.add_argument("--sram", default=os.path.join(HERE, "unlock_all.sram"),

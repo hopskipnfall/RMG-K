@@ -7,7 +7,7 @@ NAMES = R.STATE_NAMES  # frame port char action x y facing ...
 _IDX = {n: i for i, n in enumerate(R.STATE_NAMES)}
 
 
-def diff(match, rm, max_report=5):
+def diff(match, rm, max_report=5, expected=()):
     """Returns a dict summarising the comparison.
 
     first: (frame, field) of the first divergence (None when identical)
@@ -15,7 +15,7 @@ def diff(match, rm, max_report=5):
     nframes: (harness, rmgr)
     """
     res = {"first": None, "per_field": {}, "frames_differing": 0, "nframes": None,
-           "settings": {}, "detail": []}
+           "settings": {}, "detail": [], "expected_first": {}, "expected_frames": {}}
     frames = match["frames"]
     seated = rm.seated()
     nr = len(rm.inputs.get(seated[0], [])) if seated else 0
@@ -51,7 +51,11 @@ def diff(match, rm, max_report=5):
             for name, v in zip(ssb.STATE_FIELDS, row):
                 pairs.append((name, v, exp[_IDX[name]]))
             for name, a, b in pairs:
-                if a != b:
+                if a != b and name in expected:
+                    # known, accepted difference (e.g. Remix combo rules): counted apart
+                    res["expected_first"].setdefault(name, (f, port, a, b))
+                    res["expected_frames"][name] = res["expected_frames"].get(name, 0) + 1
+                elif a != b:
                     fbad = True
                     if name not in res["per_field"]:
                         res["per_field"][name] = f

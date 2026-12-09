@@ -79,6 +79,9 @@ class Mem:
     def w32(self, a, v):
         self.w[(a & 0x7FFFFF) >> 2] = v & 0xFFFFFFFF
 
+    def wf(self, a, v):
+        self.w[(a & 0x7FFFFF) >> 2] = _I.unpack(_F.pack(v))[0]
+
     def w8(self, a, v):
         i = (a & 0x7FFFFF) >> 2
         sh = 24 - 8 * (a & 3)

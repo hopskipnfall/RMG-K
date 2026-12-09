@@ -27,6 +27,7 @@ import ssb
 import common
 import compare
 import rmgr_read as R
+import remix
 
 
 def pack(buttons, sx, sy):
@@ -46,10 +47,28 @@ def poke_settings(mem, mp, s):
     mem.w8(mp + ssb.MI_ITEM_FREQ, s["item_frequency"])
     for port in range(4):
         base = mp + ssb.MI_PORT_BASE + port * ssb.MI_PORT_STRIDE
+        if "slot_types" in s:
+            mem.w8(base + ssb.PORT_SLOT_TYPE, s["slot_types"][port])
+            if s["slot_types"][port] == 2:
+                continue  # empty port: leave the rest as the game has it
         mem.w8(base + ssb.PORT_CHAR, s["characters"][port])
         mem.w8(base + ssb.PORT_COSTUME, s["costumes"][port])
         mem.w8(base + ssb.PORT_TEAM, s["port_team"][port])
         mem.w8(base + ssb.PORT_TEAM_COLOR, s["team_color"][port])
+
+
+def align_start(mem, mp, rm, seated):
+    """Copy the file's frame-0 position, facing and stock count into the fighters."""
+    for port in seated:
+        row = rm.states[port][0]
+        x, y, facing, stocks = row[4], row[5], row[6], row[10]
+        ps = ssb.read_player(mem, mp, port)["ps"]
+        pp = mem.r32(ps + ssb.PS_POS_PTR)
+        mem.wf(pp, x)
+        mem.wf(pp + 4, y)
+        mem.w32(ps + ssb.PS_FACING, facing & 0xFFFFFFFF)
+        mem.w8(ps + 0x14, stocks & 0xFF)  # FTStruct.stock_count
+        mem.w8(mp + ssb.MI_PORT_BASE + port * ssb.MI_PORT_STRIDE + ssb.PORT_STOCKS, stocks & 0xFF)
 
 
 def main():
@@ -70,25 +89,42 @@ def main():
     ap.add_argument("--cap", type=int, default=0, help="stop after this many recorded frames (quick divergence check)")
     ap.add_argument("--scene-seed", type=int, help="write this seed on the first callback after the scene changes to the VS "
                     "match screen (before stage init draws), instead of at the recorder's capture point; implies --no-seed")
+    ap.add_argument("--remix", action="store_true", help="the .rmgr is a Smash Remix file: map its Japanese-version "
+                    "character ids to the vanilla ones (remix.py) and ignore the Remix combo fields")
+    ap.add_argument("--scene-k", type=int, help="scene seed = the rmgr rngSeed stepped back this many LCG draws "
+                    "(implies --scene-seed); the settings are also written on the scene-switch callback")
+    ap.add_argument("--pre-trace", help="json file: per-callback status, fighter position/facing/action on the VS screen")
+    ap.add_argument("--align-start", action="store_true", help="on the callback that records frame 0, overwrite each "
+                    "fighter's position, facing and stock count with the file's frame-0 values (spawn data and per-port "
+                    "stocks differ between the Remix and vanilla ROMs; this lets the comparison proceed past frame 0)")
     ap.add_argument("--no-settings", action="store_true", help="do not write the settings either")
     ap.add_argument("--extra-frames", type=int, default=120, help="frames to run past the recorded length")
     args = ap.parse_args()
+    if args.scene_k is not None:
+        args.scene_seed = remix.step_back(R.load(args.rmgr).settings["rng_seed"], args.scene_k)
     if args.scene_seed is not None:
         args.no_seed = True
     os.makedirs(args.out, exist_ok=True)
 
     k = krec.load(args.krec)
     rm = R.load(args.rmgr)
+    if args.remix:
+        remix.to_vanilla(rm)
     seated = rm.seated()
     nrec = len(rm.inputs[seated[0]])
     s = rm.settings
-    e = common.make_emu(args, k["nplayers"])
+    s["slot_types"] = list(rm.slot_types)
+    # controllers present: the route's, or all four when the match uses a port the route does not
+    npres = max(k["nplayers"], max(seated) + 1)
+    if npres > k["nplayers"]:
+        npres = 4
+    e = common.make_emu(args, npres)
     rr = e.rr
-    words = (C.c_uint32 * (len(k["records"]) * k["nplayers"]))()
+    words = (C.c_uint32 * (len(k["records"]) * npres))()
     for i, r in enumerate(k["records"]):
         for j, w in enumerate(r):
-            words[i * k["nplayers"] + j] = w
-    C.c_int.in_dll(rr, "rr_nplayers").value = k["nplayers"]
+            words[i * npres + j] = w
+    C.c_int.in_dll(rr, "rr_nplayers").value = npres
     C.c_int.in_dll(rr, "rr_tape_len").value = len(k["records"])
     C.c_void_p.in_dll(rr, "rr_tape").value = C.cast(words, C.c_void_p).value
     rr_mode = C.c_int.in_dll(rr, "rr_mode")
@@ -113,11 +149,12 @@ def main():
         match["injected"] = st["injected"]
         with open(os.path.join(args.out, i + ".pkl"), "wb") as f:
             pickle.dump(match, f)
-        res = compare.diff(match, rm)
+        res = compare.diff(match, rm, expected=(("combo_hits", "combo_damage") if args.remix else ()))
         out = {"tag": i, "natural_seed": st["natural_seed"], "recorded_seed": s["rng_seed"],
                "seed_written": st.get("seed_written_cb"), "scene_seed_cb": st.get("scene_cb"), "open_cb": st.get("open_n"),
                "frames": res["nframes"], "first": res["first"], "per_field": res["per_field"],
-               "frames_differing": res["frames_differing"], "settings_diff": res["settings"],
+               "frames_differing": res["frames_differing"], "expected_first": res["expected_first"],
+               "expected_frames": res["expected_frames"], "detail": res["detail"], "settings_diff": res["settings"],
                "seed_changes": [x[0] for x in match["seed_log"]],
                "recorded_seed_changes": None, "summary": compare.summary_line(res)}
         st["result"] = out
@@ -139,6 +176,10 @@ def main():
                     st["scene_natural"] = mem.r32(ssb.RNG_SEED)
                     mem.w32(ssb.RNG_SEED, args.scene_seed & 0xFFFFFFFF)
                     st["scene_cb"] = st["n"]
+                    if args.scene_k is not None and not args.no_settings:
+                        mi0 = ssb.read_match_info(mem)
+                        if mi0 is not None:
+                            poke_settings(mem, mi0["ptr"], s)
         st["pscr"] = scr
         # the recorder's capture point: first VS-match-screen callback with status 0/1
         if (rec.state == "waiting" and mem.r8(ssb.CURRENT_SCREEN) == ssb.SCREEN_VS_MATCH):
@@ -160,10 +201,24 @@ def main():
                 and mem.r32(ssb.RNG_SEED) != st["natural_seed"]):
             mem.w32(ssb.RNG_SEED, s["rng_seed"])
             st["seed_written_cb"] = st["n"]
+        if args.align_start and rec.state == "recording" and rec.cur is not None and not rec.cur["frames"] \
+                and not st.get("aligned"):
+            mi2 = ssb.read_match_info(mem)
+            if mi2["status"] == 1:
+                align_start(mem, mi2["ptr"], rm, seated)
+                st["aligned"] = True
         if args.timers and rec.state == "recording" and rec.cur is not None and not rec.cur["frames"] \
                 and ssb.read_match_info(mem)["status"] == 1 and not st.get("timers_done"):
             ssb.write_stage_timers(mem, [int(x) for x in args.timers.split(",")])
             st["timers_done"] = True
+        if args.pre_trace and scr == ssb.SCREEN_VS_MATCH and st["injected"]:
+            mi1 = ssb.read_match_info(mem)
+            if mi1 is not None:
+                row = [st["n"], mi1["status"]]
+                for port in range(2):
+                    ps1 = ssb.read_player(mem, mi1["ptr"], port)
+                    row.append(None if ps1 is None else (ps1["x"], ps1["y"], ps1["facing"], ps1["action"], ps1["action_frame"]))
+                st.setdefault("pre", []).append(row)
         rec.on_frame()
         if args.trace and (rec.state == "recording" or mem.r8(ssb.CURRENT_SCREEN) == ssb.SCREEN_VS_MATCH) and st["injected"]:
             st.setdefault("trace", []).append(common.trace_row(mem, st["n"], rec))
@@ -184,6 +239,8 @@ def main():
         json.dump(seed_rows, open(args.seedtrace, "w"))
     out = st["result"] or {"tag": args.tag, "summary": "match did not finish", "natural_seed": st["natural_seed"]}
     out["elapsed_s"] = round(time.time() - st["t"], 1)
+    if args.pre_trace:
+        json.dump(st.get("pre", []), open(args.pre_trace, "w"))
     if args.trace:
         json.dump(st.get("trace", []), open(args.trace, "w"))
     print("RESULT " + json.dumps(out), flush=True)
