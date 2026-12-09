@@ -228,15 +228,29 @@ static bool runReplayFileExport(ReplayFileExportOptions& options, std::string* e
     }
     prepareConfigDirectory(std::filesystem::path(temporaryConfigDirectory.path().toStdString()));
 
-    const std::filesystem::path corePath = CoreGetCoreDirectory() / "mupen64plus.dll";
-    const std::filesystem::path inputPluginPath = getPluginPath("Input", "RMG-Input.dll");
-    const std::filesystem::path rspPluginPath = getPluginPath("RSP", "mupen64plus-rsp-hle.dll");
+#ifdef _WIN32
+    const std::string coreLibFileName = "mupen64plus";
+    const std::string fileExt = ".dll";
+#else
+    const std::string coreLibFileName = "libmupen64plus";
+    const std::string fileExt = ".so";
+#endif
+    const std::filesystem::path corePath = CoreGetCoreDirectory() / (coreLibFileName + fileExt);
+    const std::filesystem::path inputPluginPath = getPluginPath("Input", ("RMG-Input" + fileExt).c_str());
+    const std::filesystem::path rspPluginPath = getPluginPath("RSP", ("mupen64plus-rsp-hle" + fileExt).c_str());
+    // Nothing is rendered, so off Windows the game runs against a no-op video
+    // plugin and needs no display or GPU (GLideN64 can't initialize without
+    // one). Windows keeps GLideN64, which is what it has always used there.
+#ifdef _WIN32
     const std::filesystem::path gfxPluginPath = getPluginPath("GFX", "mupen64plus-video-GLideN64.dll");
+#else
+    const std::filesystem::path gfxPluginPath = getPluginPath("GFX", "RMG-Video-Null.so");
+#endif
     // Reuses the capture-only audio plugin from MP4 export - not because its
     // captured audio is used here (it isn't), but because it's already a
     // lightweight, headless-safe plugin that doesn't need a real audio
     // device, and mupen64plus-core needs some audio plugin attached to run.
-    const std::filesystem::path audioPluginPath = getPluginPath("Audio", "RMG-Audio-Capture.dll");
+    const std::filesystem::path audioPluginPath = getPluginPath("Audio", ("RMG-Audio-Capture" + fileExt).c_str());
     const std::filesystem::path dataDirectory = CoreGetSharedDataDirectory();
 
     if (!requireExistingFile(options.krecPath, "recording", errorMessage) ||
@@ -274,6 +288,31 @@ static bool runReplayFileExport(ReplayFileExportOptions& options, std::string* e
         return false;
     }
     auto shutdownGuard = [&emulator]() { emulator.shutdown(); };
+
+    // Gives RMG-Core's own m64p::Core wrapper (which ReplayMemory.cpp reads
+    // emulated memory through) working function pointers into the SAME
+    // loaded core module this proxy is driving - EmulatorProxy talks to the
+    // core directly and never goes through RMG-Core's own Emulation.cpp, so
+    // without this, Replay::OnFrame()'s memory reads would silently no-op.
+    // Done before the plugins are attached so the input plugin (which reads
+    // its controller profiles through the same RMG-Core wrapper) sees this
+    // process's config too.
+    // (Also returns false outright on a non-GAME_STATS build - see
+    // ReplayHook.cpp - which is exactly the right failure here, since this
+    // whole feature has nothing to do without it.)
+    if (!IsReplayCoreApiHooked())
+    {
+        if (!HookReplayCoreApi(emulator.getCoreHandle()))
+        {
+            shutdownGuard();
+            if (errorMessage != nullptr)
+            {
+                *errorMessage = "Failed to hook RMG-Core's API against the replay export emulator";
+            }
+            return false;
+        }
+    }
+
 
     if (!emulator.openRom(options.romPath.string()))
     {
@@ -378,27 +417,6 @@ static bool runReplayFileExport(ReplayFileExportOptions& options, std::string* e
         }
     }
 
-    // Gives RMG-Core's own m64p::Core wrapper (which ReplayMemory.cpp reads
-    // emulated memory through) working function pointers into the SAME
-    // loaded core module this proxy is driving - EmulatorProxy talks to the
-    // core directly and never goes through RMG-Core's own Emulation.cpp, so
-    // without this, Replay::OnFrame()'s memory reads would silently no-op.
-    // (Also returns false outright on a non-GAME_STATS build - see
-    // ReplayHook.cpp - which is exactly the right failure here, since this
-    // whole feature has nothing to do without it.)
-    if (!IsReplayCoreApiHooked())
-    {
-        if (!HookReplayCoreApi(emulator.getCoreHandle()))
-        {
-            shutdownGuard();
-            if (errorMessage != nullptr)
-            {
-                *errorMessage = "Failed to hook RMG-Core's API against the replay export emulator";
-            }
-            return false;
-        }
-    }
-
     InitializePifReplay(&krecData);
     emulator.setPifCallback(PifReplayCallback);
 
@@ -454,9 +472,9 @@ bool IsReplayFileExportRequested(const QCommandLineParser& parser)
 
 int RunReplayFileExportFromCommandLine(const QCommandLineParser& parser)
 {
-#if !defined(_WIN32) || !defined(RMGK_GAME_STATS)
+#if !defined(RMGK_GAME_STATS)
     (void)parser;
-    printExportError("Replay file export requires Windows and a GAME_STATS build");
+    printExportError("Replay file export requires a GAME_STATS build");
     return 1;
 #else
     // RMG-Core's own CoreAddCallbackMessage() (used throughout Replay.cpp

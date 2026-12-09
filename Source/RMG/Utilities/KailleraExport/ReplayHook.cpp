@@ -4,7 +4,6 @@
 // comment for why these two header worlds can't coexist in one TU.
 #ifdef RMGK_GAME_STATS
 #include <RMG-Core/Replay.hpp>
-#include <RMG-Core/m64p/Api.hpp>
 #endif
 
 namespace KailleraExport
@@ -14,12 +13,12 @@ namespace KailleraExport
 
 bool HookReplayCoreApi(void* coreLibraryHandle)
 {
-    return m64p::Core.Hook(static_cast<m64p_dynlib_handle>(coreLibraryHandle));
+    return Replay::HookCoreLibrary(coreLibraryHandle);
 }
 
 bool IsReplayCoreApiHooked()
 {
-    return m64p::Core.IsHooked();
+    return Replay::IsCoreLibraryHooked();
 }
 
 bool ReplayIsSupportedGoodName(const std::string& goodName)
