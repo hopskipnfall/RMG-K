@@ -180,9 +180,11 @@ bool ReadKrecGameOptions(const std::filesystem::path& path, std::string& section
         return false;
     }
 
-    // The save record (0x16), if any, comes first, then the game options (0x17).
+    // The records after the header and before the inputs: the save (0x16), the
+    // game options (0x17), the ROM settings (0x18) and cheats (0x19), of which
+    // only the game options are wanted here.
     file.seekg(isKrc1 ? 400 : 272);
-    for (int record = 0; record < 2; record++)
+    for (;;)
     {
         char type = 0;
         uint32_t length = 0;
@@ -190,12 +192,13 @@ bool ReadKrecGameOptions(const std::filesystem::path& path, std::string& section
         {
             return true;
         }
-        if ((static_cast<uint8_t>(type) != 0x16 && static_cast<uint8_t>(type) != 0x17) ||
+        const uint8_t recordType = static_cast<uint8_t>(type);
+        if ((recordType < 0x16 || recordType > 0x19) ||
             !file.read(reinterpret_cast<char*>(&length), sizeof(length)))
         {
             return true;
         }
-        if (static_cast<uint8_t>(type) == 0x16)
+        if (recordType != 0x17)
         {
             file.seekg(length, std::ios::cur);
             continue;
@@ -212,7 +215,6 @@ bool ReadKrecGameOptions(const std::filesystem::path& path, std::string& section
         }
         return true;
     }
-    return true;
 }
 
 bool ParseKrecFile(const std::filesystem::path& path, KrecData& outData, std::string* errorMessage)
@@ -354,7 +356,7 @@ bool ParseKrecFile(const std::filesystem::path& path, KrecData& outData, std::st
             scan += std::min(line.message.size() + 1, static_cast<size_t>(end - scan));
             outData.chat.push_back(std::move(line));
         }
-        else if (type == 0x16 || type == 0x17 || type == 0x18)
+        else if (type == 0x16 || type == 0x17 || type == 0x18 || type == 0x19)
         {
             uint32_t length = 0;
             if (scan + 4 > end)
@@ -367,9 +369,16 @@ bool ParseKrecFile(const std::filesystem::path& path, KrecData& outData, std::st
             {
                 break;
             }
-            (type == 0x16 ? outData.saveData : type == 0x17 ? outData.gameOptions : outData.romSettings)
-                .assign(reinterpret_cast<const char*>(scan), length);
+            const std::string payload(reinterpret_cast<const char*>(scan), length);
             scan += length;
+            if (type == 0x19)
+            {
+                outData.cheatChanges.push_back({outData.totalInputFrames, payload});
+            }
+            else
+            {
+                (type == 0x16 ? outData.saveData : type == 0x17 ? outData.gameOptions : outData.romSettings) = payload;
+            }
         }
         else
         {

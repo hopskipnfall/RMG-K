@@ -5554,6 +5554,11 @@ void MainWindow::on_Lobby_SessionRequested(QString gameName, QString romFile, QS
         CoreNetplayRomSettings romSettings;
         n02::recordingSetRomSettings(CoreGetNetplayRomSettings(romSettings)
             ? CoreSerializeNetplayRomSettings(romSettings) : std::string());
+        // And one with netplay cheats on keeps them, on from its first input.
+        std::string cheats;
+        if (!CoreGetNetplayCheats().empty())
+            CoreSerializeNetplayCheats(CoreGetNetplayCheats(), cheats);
+        n02::recordingSetCheats(cheats);
         const std::string recAppName = "RMG-K " + CoreGetVersion();
         n02::recordingOpen(recAppName.c_str(), gameName.toStdString().c_str(),
                            localPlayer, seatCount);

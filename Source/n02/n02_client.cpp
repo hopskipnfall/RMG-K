@@ -230,6 +230,8 @@ static std::string playback_game_options;
 // settings its match ran on at all (KREC_HEADER_FLAG_ROM_SETTINGS).
 static std::string recording_rom_settings;
 static std::string playback_rom_settings;
+// The cheats the next lobby capture's match runs with (recordingSetCheats).
+static std::string recording_cheats;
 static bool playback_knows_rom_settings = false;
 
 // Local saving and live streaming are independent destinations for the same
@@ -526,6 +528,9 @@ static void openRecordingFile(const char* appName, const char* game, int player,
                 writeFileRecord(n02::KREC_GAME_OPTIONS_RECORD, recording_game_options);
             if (!recording_rom_settings.empty())
                 writeFileRecord(n02::KREC_ROM_SETTINGS_RECORD, recording_rom_settings);
+            // The cheats on from the first input (see recordingSetCheats).
+            if (!recording_cheats.empty())
+                writeFileRecord(n02::KREC_CHEATS_RECORD, recording_cheats);
         }
     }
 
@@ -662,6 +667,14 @@ public:
     std::vector<PortEvent> portEvents;
     char headerNames[4][32] = {};
 
+    // 0x19 records by the number of input records before them: the cheats
+    // that are on from that input record on.
+    struct CheatEvent {
+        int frame;
+        std::string payload;
+    };
+    std::vector<CheatEvent> cheatEvents;
+
     void reset_all() {
         data.clear();
         pos = 0; headerSize = 0; scanPos = 0;
@@ -670,6 +683,7 @@ public:
         malformed = false;
         frameIndex.clear(); currentFrameIdx = 0;
         portEvents.clear();
+        cheatEvents.clear();
         memset(headerNames, 0, sizeof(headerNames));
     }
 
@@ -704,6 +718,7 @@ public:
 static std::recursive_mutex playbackMutex;
 static std::condition_variable_any playbackCondition;
 static std::function<void(const char (*)[32])> playback_port_names_callback;
+static std::function<void(const std::string&)> playback_cheats_callback;
 
 // Apply one 0x14 record to a port name table: a join names the port, a drop
 // empties it. Returns true when the table changed.
@@ -733,6 +748,21 @@ constexpr size_t MAX_STREAM_BYTES = 64u * 1024 * 1024;
 // terminator included. Recorders write far shorter ones.
 constexpr size_t MAX_RECORD_NICK_BYTES = 100;
 constexpr size_t MAX_RECORD_CHAT_BYTES = 500;
+// The most a cheats record (0x19) may hold; a real list is a few KB.
+constexpr size_t MAX_RECORD_CHEATS_BYTES = 4u * 1024 * 1024;
+
+// The cheats payload in effect as input record `frame` is read, empty before
+// the first record. Needs playbackMutex.
+static const std::string& cheats_in_effect(const PlayBackBufferC& pb, int frame) {
+    static const std::string none;
+    const std::string* payload = &none;
+    for (const auto& event : pb.cheatEvents) {
+        if (event.frame > frame)
+            break;
+        payload = &event.payload;
+    }
+    return *payload;
+}
 
 // Finds the NUL that ends the string at d[from]. Returns n while it hasn't
 // arrived yet. A string with no NUL inside maxBytes is malformed: without the
@@ -778,6 +808,11 @@ static bool streamRecordComplete(PlayBackBufferC& pb) {
         z++;
         const size_t z2 = find_record_str_end(pb.data.data(), z, n, MAX_RECORD_CHAT_BYTES, malformed);
         return z2 < n;                // both strings terminated
+    } else if (t == n02::KREC_CHEATS_RECORD) {
+        uint32_t length;
+        if (p + 5 > n) return false;
+        memcpy(&length, pb.data.data() + p + 1, 4);
+        return length <= MAX_RECORD_CHEATS_BYTES && p + 5 + (size_t)length <= n;
     }
     return false;
 }
@@ -851,6 +886,17 @@ static void scanFrames() {
             const size_t z2 = find_record_str_end(d, z, n, MAX_RECORD_CHAT_BYTES, pb.malformed);
             if (z2 >= n) break;
             scan = z2 + 1;
+        } else if (t == n02::KREC_CHEATS_RECORD) {
+            uint32_t length;
+            if (scan + 5 > n) break;
+            memcpy(&length, d + scan + 1, 4);
+            if (length > MAX_RECORD_CHEATS_BYTES) {
+                pb.malformed = true;
+                break;
+            }
+            if (scan + 5 + (size_t)length > n) break;
+            pb.cheatEvents.push_back({static_cast<int>(pb.frameIndex.size()), std::string(d + scan + 5, length)});
+            scan += 5 + (size_t)length;
         } else {
             break;
         }
@@ -946,6 +992,18 @@ static int player_MPV(void* values, int size) {
             // broadcasters leave it out; this drops it from older ones.
             if (!pb.streaming && infos.chatReceivedCallback)
                 infos.chatReceivedCallback(nick, msg);
+            continue;
+        }
+        if (b == n02::KREC_CHEATS_RECORD) {
+            const uint32_t length = static_cast<uint32_t>(pb.load_int());
+            if (length > pb.size() - pb.pos) {
+                player_EndGame();
+                return -1;
+            }
+            // A stream's viewer gets the cheats from the match's manifest.
+            if (!pb.streaming && playback_cheats_callback)
+                playback_cheats_callback(std::string(pb.data.data() + pb.pos, length));
+            pb.pos += length;
             continue;
         }
         return -1;
@@ -1066,6 +1124,11 @@ static bool player_seekToFrame(int frameIdx) {
         memcpy(recording_player_names, names, sizeof(names));
         notify_playback_port_names();
     }
+
+    // Likewise the cheat records in between: the ones on at the target are
+    // those of the last record before it.
+    if (!PlayBackBuffer.streaming && !PlayBackBuffer.cheatEvents.empty() && playback_cheats_callback)
+        playback_cheats_callback(cheats_in_effect(PlayBackBuffer, frameIdx));
     return true;
 }
 
@@ -1430,6 +1493,10 @@ void recordingSetRomSettings(const std::string& romSettings) {
     recording_rom_settings = romSettings;
 }
 
+void recordingSetCheats(const std::string& cheats) {
+    recording_cheats = cheats;
+}
+
 void setRecordingStreamSink(std::function<void(const void*, int)> sink) {
     recording_stream_sink = std::move(sink);
 }
@@ -1586,6 +1653,20 @@ bool playbackIsStream() {
 void setPlaybackPortNamesCallback(std::function<void(const char (*names)[32])> callback) {
     std::lock_guard<std::recursive_mutex> lock(playbackMutex);
     playback_port_names_callback = std::move(callback);
+}
+
+void setPlaybackCheatsCallback(std::function<void(const std::string& payload)> callback) {
+    std::lock_guard<std::recursive_mutex> lock(playbackMutex);
+    playback_cheats_callback = std::move(callback);
+}
+
+bool playbackCheatsAt(int record, std::string& payload) {
+    std::lock_guard<std::recursive_mutex> lock(playbackMutex);
+    payload.clear();
+    if (PlayBackBuffer.streaming || PlayBackBuffer.cheatEvents.empty())
+        return false;
+    payload = cheats_in_effect(PlayBackBuffer, record);
+    return true;
 }
 
 } // namespace n02

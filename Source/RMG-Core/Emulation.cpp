@@ -1549,6 +1549,33 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
         s_PlaybackSpeedRestore = (address == "KAILLERA" && CoreIsKailleraPlaybackMode()) ? CoreGetSpeedFactor() : -1;
 #endif
 
+#ifdef RMGK_HAVE_P2P_TRANSPORT
+        // A replay file's cheat records (see KREC_CHEATS_RECORD) switch the
+        // cheats at the input record they sit at: the ones of record 0 now,
+        // before the game boots as in the match, the rest as the replay reads
+        // them. A file without any leaves the cheats alone.
+        if (address == "KAILLERA" && CoreIsKailleraPlaybackMode() && !n02::playbackIsStream())
+        {
+            std::string startCheats;
+            if (n02::playbackCheatsAt(0, startCheats))
+            {
+                if (!CoreApplyReplayCheats(startCheats))
+                {
+                    CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+                        "Replay cheats could not all be applied: " + CoreGetError());
+                }
+                n02::setPlaybackCheatsCallback([](const std::string& cheats)
+                {
+                    if (!CoreApplyReplayCheats(cheats))
+                    {
+                        CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+                            "Replay cheats could not all be applied: " + CoreGetError());
+                    }
+                });
+            }
+        }
+#endif
+
         // A failed execute must not report an error an earlier settings
         // lookup left behind.
         CoreSetError("");
@@ -1595,6 +1622,9 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
 
     // a seek cut short by the end of emulation still restores normal output
     CoreStopPlaybackSeek();
+#ifdef RMGK_HAVE_P2P_TRANSPORT
+    n02::setPlaybackCheatsCallback(nullptr);
+#endif
     s_PlaybackSpeedRestore = -1;
 
     if (!netplay && rollbackExecute)

@@ -292,6 +292,11 @@ public:
     // Runs the open ROM on the per-game settings the replay's host had, in
     // place of the ROM database's, before execute().
     bool setRomSettings(int saveType, bool disableExtraMem, bool transferPak, int countPerOp, int siDmaDuration);
+    // Turns a cheat on in the open ROM, adding it or replacing the codes of
+    // one of that name (CoreAddCheat), or off (CoreCheatEnabled). They work
+    // while the game runs, from the thread that runs it.
+    bool addCheat(const std::string& name, const std::vector<std::pair<uint32_t, int32_t>>& codes);
+    bool disableCheat(const std::string& name);
     void configureControllersForReplay(int numPlayers);
     void setPifCallback(pif_sync_callback_t callback);
     void setFrameCallback(m64p_frame_callback callback);
@@ -330,6 +335,8 @@ private:
     using ConfigSetParameterFn = m64p_error (*)(m64p_handle, const char*, m64p_type, const void*);
     using SetPifSyncCallbackFn = void (*)(pif_sync_callback_t);
     using ReadScreen2Fn = void (*)(void* dest, int* width, int* height, int front);
+    using CoreAddCheatFn = m64p_error (*)(const char*, void*, int);
+    using CoreCheatEnabledFn = m64p_error (*)(const char*, int);
 
     CoreStartupFn m_CoreStartup = nullptr;
     CoreShutdownFn m_CoreShutdown = nullptr;
@@ -340,6 +347,8 @@ private:
     ConfigSetParameterFn m_ConfigSetParameter = nullptr;
     SetPifSyncCallbackFn m_SetPifCallback = nullptr;
     ReadScreen2Fn m_ReadScreen2 = nullptr;
+    CoreAddCheatFn m_CoreAddCheat = nullptr;
+    CoreCheatEnabledFn m_CoreCheatEnabled = nullptr;
 
     bool m_RomOpen = false;
     bool m_PluginsAttached = false;

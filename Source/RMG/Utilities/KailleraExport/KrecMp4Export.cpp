@@ -463,7 +463,7 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
     encoderConfig.fps = options.fps;
     encoderConfig.crf = options.crf;
 
-    InitializePifReplay(&krecData);
+    InitializePifReplay(&krecData, &emulator);
     emulator.setPifCallback(PifReplayCallback);
 
     PortLabelConfig portLabelConfig;
