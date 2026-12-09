@@ -27,7 +27,7 @@ import archive  # noqa: E402
 STUB_CONVERT = '''
 import argparse, os, sys
 ap = argparse.ArgumentParser()
-ap.add_argument("src"); ap.add_argument("--cf", type=int); ap.add_argument("--out")
+ap.add_argument("src"); ap.add_argument("--cf", type=int); ap.add_argument("--out"); ap.add_argument("--cheats", default="file")
 a = ap.parse_args()
 name = os.path.splitext(os.path.basename(a.src))[0]
 if "brokenconv" in name:
@@ -56,6 +56,9 @@ with open(os.environ["STUB_COUNTER"], "a") as f:
     f.write("export %s %d\\n" % (name, cf))
 if "noexp" in name:
     sys.exit(1)
+if "nomatch" in name:
+    print("Replay export finished: " + out)
+    sys.exit(0)
 healthy = "both" in name or ("sync2" in name and cf == 2)
 base = out[:-5]
 for i in (1, 2):
@@ -74,7 +77,7 @@ class ArchiveTests(unittest.TestCase):
         t = self.tmp.name
         self.src = os.path.join(t, "src")
         os.makedirs(self.src)
-        for n in ("sync2", "both", "neither", "noexp", "brokenconv"):
+        for n in ("sync2", "both", "neither", "noexp", "brokenconv", "nomatch"):
             with open(os.path.join(self.src, n + ".krec"), "wb") as f:
                 f.write(b"KRC1")
         self.convert = os.path.join(t, "convert_stub.py")
@@ -123,7 +126,7 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(self.report("brokenconv")["status"], "failed")
         # outputs stay under --out and the index lists everything
         with open(os.path.join(self.out, "index.json")) as f:
-            self.assertEqual(len(json.load(f)), 5)
+            self.assertEqual(len(json.load(f)), 6)
         with open(os.path.join(self.out, "REPORT.md")) as f:
             md = f.read()
         self.assertIn("sync2", md)
@@ -150,14 +153,48 @@ class ArchiveTests(unittest.TestCase):
 
     def test_choose_unit(self):
         def r(cf, verdict, score, status="ok"):
-            return {"cf": cf, "status": status, "verdict": verdict, "score": score}
-        self.assertEqual(archive.choose([r(1, "desync", 9), r(2, "ok", 0)])[:2], ("in_sync", 2))
-        self.assertEqual(archive.choose([r(1, "ok", 0), r(2, "ok", 1)])[:3], ("both_ok", None, 1))
+            return {"cf": cf, "cheats": "file", "label": "cf%d" % cf, "status": status, "verdict": verdict, "score": score}
+        self.assertEqual(archive.choose([r(1, "desync", 9), r(2, "ok", 0)])[:2], ("in_sync", "cf2"))
+        self.assertEqual(archive.choose([r(1, "ok", 0), r(2, "ok", 1)])[:3], ("both_ok", None, "cf1"))
         self.assertEqual(archive.choose([r(1, "suspect", 1), r(2, "desync", 9)])[:3],
-                         ("neither_ok", None, 1))
+                         ("neither_ok", None, "cf1"))
         self.assertEqual(archive.choose([r(1, "ok", 0), r(2, None, 0, "export_failed")])[0],
                          "single_ok_partial")
         self.assertEqual(archive.choose([r(1, None, 0, "export_failed")])[0], "failed")
+
+    def test_export_with_no_matches(self):
+        self.run_archive()
+        rep = self.report("nomatch")
+        self.assertEqual((rep["status"], rep["chosen"]), ("no_matches", None))
+        self.assertEqual(archive.choose([{"cf": 2, "cheats": "file", "label": "cf2", "status": "no_matches"},
+                                         {"cf": 1, "cheats": "file", "label": "cf1", "status": "export_failed"}])[0],
+                         "no_matches")
+
+    def test_good_dir(self):
+        good = os.path.join(self.tmp.name, "good")
+        self.run_archive("--good-dir", good)
+        files = sorted(os.listdir(good))
+        self.assertIn("sync2.json", files)
+        self.assertTrue([f for f in files if f.endswith(".rmgr")])
+        self.assertNotIn("neither.json", files)
+        with open(os.path.join(good, "sync2.json")) as f:
+            m = json.load(f)
+        self.assertEqual((m["cf"], m["cheats_mode"], m["checker"]["verdict"]), (2, "file", "ok"))
+
+    def test_candidates(self):
+        self.assertEqual(archive.parse_candidates("2,1,2:settei,1:none"),
+                         [(2, "file"), (1, "file"), (2, "settei"), (1, "none")])
+        self.assertEqual(archive.candidate_label(2, "file"), "cf2")
+        self.assertEqual(archive.candidate_label(2, "settei"), "cf2-settei")
+        with self.assertRaises(ValueError):
+            archive.parse_candidates("2:bogus")
+
+    def test_first_ok_stops_early(self):
+        self.run_archive("--candidates", "1,2,2:settei", "--first-ok")
+        rep = self.report("sync2")
+        self.assertEqual(rep["tried"], ["cf1", "cf2"])
+        self.assertEqual((rep["status"], rep["chosen"], rep["chosen_cheats"]), ("in_sync", "cf2", "file"))
+        self.assertFalse([c for c in self.calls() if c.startswith("convert sync2 2") and "settei" in c])
 
 
 if __name__ == "__main__":
