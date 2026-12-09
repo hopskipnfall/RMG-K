@@ -14,6 +14,7 @@
 #include "File.hpp"
 #include "Library.hpp"
 #include "RomSettings.hpp"
+#include "Cheats.hpp"
 #include "Version.hpp"
 #ifdef RMGK_HAVE_P2P_TRANSPORT
 #include "kailleraclient.h"
@@ -91,6 +92,8 @@ enum class EventCode : uint8_t
     MatchStart = 0x02,
     InputFrame = 0x03,
     MatchEnd   = 0x05,
+    SessionSettings = 0x0A,
+    CheatCode       = 0x0B,
     // smash64 game-family extension (present only when gameFamily ==
     // "smash64" - see IsSmash64() below):
     StateFrame        = 0x04,
@@ -141,8 +144,49 @@ struct MatchEndEvent
 };
 static_assert(sizeof(MatchEndEvent) == 5, "MatchEndEvent must be 5 bytes");
 
-// smash64 extension event, code 0x08. Written exactly once, immediately
-// after MatchStart - the game-family-specific counterpart split out of what
+// Core event, code 0x0A. Written exactly once, immediately after MatchStart:
+// the emulator settings in effect for the session that recorded the match,
+// which change the emulated timing/hardware and so are needed to reproduce
+// it. Every value is the one the running core resolved (not RMG-K's own
+// settings), see ReadSessionSettings(). docs/RMGR_SPEC.md section 4.4.
+struct SessionSettingsEvent
+{
+    uint32_t countPerOp;          // effective CountPerOp (cycles per instruction)
+    uint32_t countPerOpDenomPot;  // effective CountPerOpDenomPot (0-31)
+    int32_t  siDmaDuration;       // effective SI DMA duration
+    uint8_t  expansionPak;        // 1 = 4MB expansion pak installed, 0 = disabled
+    uint8_t  saveType;            // m64p_rom_save_type: 0 EEPROM 4K, 1 EEPROM 16K, 2 SRAM, 3 FlashRAM, 4 Controller Pak, 5 none
+    uint8_t  randomizeInterrupt;  // 1 = the core randomized interrupt timing
+    uint8_t  saveLoadingDisabled; // 1 = the session started from blank saves
+};
+static_assert(sizeof(SessionSettingsEvent) == 16, "SessionSettingsEvent must be 16 bytes");
+static_assert(offsetof(SessionSettingsEvent, countPerOp) == 0x00, "SessionSettingsEvent::countPerOp must be at 0x00");
+static_assert(offsetof(SessionSettingsEvent, countPerOpDenomPot) == 0x04, "SessionSettingsEvent::countPerOpDenomPot must be at 0x04");
+static_assert(offsetof(SessionSettingsEvent, siDmaDuration) == 0x08, "SessionSettingsEvent::siDmaDuration must be at 0x08");
+static_assert(offsetof(SessionSettingsEvent, expansionPak) == 0x0C, "SessionSettingsEvent::expansionPak must be at 0x0C");
+static_assert(offsetof(SessionSettingsEvent, saveType) == 0x0D, "SessionSettingsEvent::saveType must be at 0x0D");
+static_assert(offsetof(SessionSettingsEvent, randomizeInterrupt) == 0x0E, "SessionSettingsEvent::randomizeInterrupt must be at 0x0E");
+static_assert(offsetof(SessionSettingsEvent, saveLoadingDisabled) == 0x0F, "SessionSettingsEvent::saveLoadingDisabled must be at 0x0F");
+
+// Core event, code 0x0B. One GameShark code of the cheats in effect, from
+// `frame` on. docs/RMGR_SPEC.md section 4.5.
+struct CheatCodeEvent
+{
+    int32_t  frame;      // first frame the code is in effect from; 0 = already applied when the match started
+    uint16_t cheatIndex; // groups the codes of one cheat; kCheatIndexNone = "no cheats from this frame on"
+    uint32_t address;    // as handed to the core (the code type is in the top byte)
+    uint32_t value;      // cheat options already combined in
+};
+static_assert(sizeof(CheatCodeEvent) == 14, "CheatCodeEvent must be 14 bytes");
+static_assert(offsetof(CheatCodeEvent, frame) == 0x00, "CheatCodeEvent::frame must be at 0x00");
+static_assert(offsetof(CheatCodeEvent, cheatIndex) == 0x04, "CheatCodeEvent::cheatIndex must be at 0x04");
+static_assert(offsetof(CheatCodeEvent, address) == 0x06, "CheatCodeEvent::address must be at 0x06");
+static_assert(offsetof(CheatCodeEvent, value) == 0x0A, "CheatCodeEvent::value must be at 0x0A");
+
+constexpr uint16_t kCheatIndexNone = 0xFFFF;
+
+// smash64 extension event, code 0x08. Written exactly once, after
+// MatchStart (and the SessionSettings/CheatCode events that follow it) - the game-family-specific counterpart split out of what
 // used to be one combined GameStart event. Everything here is
 // Smash-specific and static for the whole match.
 struct MatchSettingsEvent
@@ -452,12 +496,85 @@ ReplayMemory::RomVariant DetermineRomVariant(const std::string& goodName)
     return ReplayMemory::RomVariant::Unknown;
 }
 
-// Copies as much of `s` as fits into `dest` (size `destSize`), NUL-padding
-// or truncating as needed - `dest` is assumed zero-initialized already, so
-// this only needs to write the bytes that actually fit.
+// Length of the valid UTF-8 character starting at s[i], or 0 if the bytes
+// there aren't well-formed UTF-8 (overlong, surrogate and out-of-range
+// encodings count as malformed).
+size_t ValidUtf8CharLength(const std::string& s, size_t i)
+{
+    const unsigned char lead = static_cast<unsigned char>(s[i]);
+    size_t length = 0;
+    if (lead < 0x80)
+    {
+        return 1;
+    }
+    else if (lead >= 0xC2 && lead <= 0xDF)
+    {
+        length = 2;
+    }
+    else if (lead >= 0xE0 && lead <= 0xEF)
+    {
+        length = 3;
+    }
+    else if (lead >= 0xF0 && lead <= 0xF4)
+    {
+        length = 4;
+    }
+    else
+    {
+        return 0;
+    }
+
+    if (i + length > s.size())
+    {
+        return 0;
+    }
+    for (size_t j = 1; j < length; j++)
+    {
+        if ((static_cast<unsigned char>(s[i + j]) & 0xC0) != 0x80)
+        {
+            return 0;
+        }
+    }
+    if (length >= 3)
+    {
+        const unsigned char second = static_cast<unsigned char>(s[i + 1]);
+        if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second > 0x9F) ||
+            (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second > 0x8F))
+        {
+            return 0;
+        }
+    }
+    return length;
+}
+
+// Copies `s` into `dest` (size `destSize`) as UTF-8, NUL-padding as needed -
+// `dest` is assumed zero-initialized already. Every byte that isn't part of
+// a well-formed UTF-8 character is written as '_', and a value that doesn't
+// fit is cut at a character boundary, never in the middle of a character, so
+// the field always holds valid UTF-8 (docs/RMGR_SPEC.md section 7).
 void WriteFixedString(char* dest, size_t destSize, const std::string& s)
 {
-    std::memcpy(dest, s.data(), std::min(s.size(), destSize));
+    size_t written = 0;
+    for (size_t i = 0; i < s.size();)
+    {
+        const size_t length = ValidUtf8CharLength(s, i);
+        const size_t outLength = length == 0 ? 1 : length;
+        if (written + outLength > destSize)
+        {
+            break;
+        }
+        if (length == 0)
+        {
+            dest[written] = '_';
+            i++;
+        }
+        else
+        {
+            std::memcpy(dest + written, s.data() + i, length);
+            i += length;
+        }
+        written += outLength;
+    }
 }
 
 // Appends raw bytes to the in-memory buffer for the match currently being
@@ -488,8 +605,8 @@ void WriteEvent(EventCode code, const T& payload)
 // The Event Payloads event (0x01) is always first: it declares the exact
 // payload size of every other event code THIS file uses, so a parser
 // reading an unfamiliar/old-version file can skip unknown or resized events
-// instead of breaking. Declares only the 3 core codes for a core-only
-// (unrecognized game) recording; declares all 8 for a smash64 recording -
+// instead of breaking. Declares only the 5 core codes for a core-only
+// (unrecognized game) recording; declares all 10 for a smash64 recording -
 // see docs/RMGR_SPEC.md section 5.0.
 void WriteEventPayloadsEvent(bool familyRecognized)
 {
@@ -502,6 +619,11 @@ void WriteEventPayloadsEvent(bool familyRecognized)
         {EventCode::MatchStart, static_cast<uint16_t>(sizeof(MatchStartEvent))},
         {EventCode::InputFrame, static_cast<uint16_t>(sizeof(InputFrameEvent))},
         {EventCode::MatchEnd,   static_cast<uint16_t>(sizeof(MatchEndEvent))},
+        // Always declared, even when no cheats are active: a file that
+        // declares CheatCode but holds none means "no cheats", while one
+        // that doesn't declare it predates cheat recording (unknown).
+        {EventCode::SessionSettings, static_cast<uint16_t>(sizeof(SessionSettingsEvent))},
+        {EventCode::CheatCode,       static_cast<uint16_t>(sizeof(CheatCodeEvent))},
     };
     static constexpr EventSize kSmash64Sizes[] = {
         {EventCode::StateFrame,        static_cast<uint16_t>(sizeof(StateFrameEvent))},
@@ -555,6 +677,46 @@ std::vector<uint8_t> DeflateCompress(const std::vector<uint8_t>& input)
 
     output.resize(actualLen);
     return output;
+}
+
+// Reads the settings the running core resolved for this session, the same
+// way mupen64plus-core's main.c does when it starts emulating (count_per_op,
+// disable_extra_mem, si_dma_duration there): the core config value, falling
+// back to the ROM's own settings. Read from the core (M64CMD_ROM_GET_SETTINGS
+// via `romSettings`, and its config section), not from RMG-K's own settings,
+// so synced netplay sessions - where apply_kaillera_deterministic_settings()
+// has already forced the config values - and per-game settings are all
+// accounted for. See docs/RMGR_SPEC.md section 4.4.
+SessionSettingsEvent ReadSessionSettings(const CoreRomSettings& romSettings)
+{
+    SessionSettingsEvent settings{};
+
+    // Core config values are unsigned in the core: only 0 falls back to the ROM.
+    uint32_t countPerOp = static_cast<uint32_t>(CoreSettingsGetIntValue(SettingsID::Core_CountPerOp));
+    if (countPerOp == 0)
+    {
+        countPerOp = static_cast<uint32_t>(romSettings.CountPerOp);
+    }
+    settings.countPerOp = countPerOp;
+
+    settings.countPerOpDenomPot = std::min<uint32_t>(
+        static_cast<uint32_t>(CoreSettingsGetIntValue(SettingsID::Core_CountPerOpDenomPot)), 31);
+
+    int32_t siDmaDuration = static_cast<int32_t>(CoreSettingsGetIntValue(SettingsID::Core_SiDmaDuration));
+    if (siDmaDuration < 0)
+    {
+        siDmaDuration = romSettings.SiDMADuration;
+    }
+    settings.siDmaDuration = siDmaDuration;
+
+    // The ROM's own "disable" wins over the config, never the other way round.
+    const bool disableExtraMem = romSettings.DisableExtraMem || CoreSettingsGetBoolValue(SettingsID::Core_DisableExtraMem);
+    settings.expansionPak = disableExtraMem ? 0 : 1;
+
+    settings.saveType = static_cast<uint8_t>(romSettings.SaveType);
+    settings.randomizeInterrupt = CoreSettingsGetBoolValue(SettingsID::Core_RandomizeInterrupt) ? 1 : 0;
+    settings.saveLoadingDisabled = CoreSettingsGetBoolValue(SettingsID::Core_DisableSaveFileLoading) ? 1 : 0;
+    return settings;
 }
 
 std::string SanitizeForFilename(const std::string& input)
@@ -777,6 +939,24 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
     }
 
     WriteEvent(EventCode::MatchStart, startEvent);
+
+    // Everything needed to reproduce the match beyond its inputs, written
+    // once, right after MatchStart and before any per-frame event - the
+    // emulator settings, then the cheats in effect (only the list at the
+    // time the match starts is recorded; see docs/RMGR_SPEC.md section 4.5).
+    WriteEvent(EventCode::SessionSettings, ReadSessionSettings(romSettings));
+
+    std::vector<CoreAppliedCheatCode> cheatCodes;
+    CoreGetAppliedCheatCodes(cheatCodes);
+    for (const CoreAppliedCheatCode& cheatCode : cheatCodes)
+    {
+        CheatCodeEvent cheatEvent{};
+        cheatEvent.frame      = 0;
+        cheatEvent.cheatIndex = static_cast<uint16_t>(std::min<uint32_t>(cheatCode.CheatIndex, kCheatIndexNone - 1));
+        cheatEvent.address    = cheatCode.Address;
+        cheatEvent.value      = cheatCode.Value;
+        WriteEvent(EventCode::CheatCode, cheatEvent);
+    }
 
     if (s_FamilyRecognized)
     {
