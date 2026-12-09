@@ -31,6 +31,18 @@ SETTINGS_U8 = (
     ("time_limit", 0x03), ("damage_ratio", 0x04), ("item_frequency", 0x05),
     ("teams", 0x06), ("handicap_mode", 0x07), ("team_attack", 0x4B),
 )
+# Remix Toggles.asm settings, MatchSettings 0x24..0x4A (docs/RMGR_SPEC.md 5.1)
+TOGGLE_NAMES = (
+    "hitstun", "hitlag", "di", "japanese_sounds", "japanese_stun_sleep", "momentum_slide",
+    "shield_stun", "z_cancel", "punish_failed_z_cancel", "improved_ai", "tripping", "rage",
+    "footstool_jumping", "air_dodging", "jab_locking", "edge_c_jumping", "perfect_shielding",
+    "parrying", "spot_dodging", "fast_fall_aerials", "ledge_trumping", "wall_teching",
+    "charge_smashes", "item_containers", "game_speed", "special_zoom", "blastzone_warp",
+    "single_button_mode", "all_items_r_drop_aerial", "move_staling", "stopwatch_item",
+    "stage_select_layout", "hazard_mode", "whispy_mode", "saffron_pokemon_rate",
+    "pokemon_announcer", "dragon_king_hud", "camera_mode", "yoshi_island_cloud_anims")
+TOGGLE_OFF = 0x24
+
 SETTINGS_ARR = (
     ("characters", 0x08), ("costumes", 0x0C), ("team_color", 0x10),
     ("port_team", 0x14), ("port_handicap", 0x18), ("port_cpu_level", 0x1C),
@@ -108,6 +120,7 @@ def parse(data, path=None):
             for nm, o in SETTINGS_ARR:
                 s[nm] = list(ev[pos + o:pos + o + 4])
             s["rng_seed"] = struct.unpack_from("<i", ev, pos + 0x20)[0]
+            s["toggles"] = [ev[pos + TOGGLE_OFF + i] if TOGGLE_OFF + i < size else 0 for i in range(len(TOGGLE_NAMES))]
             m.settings = s
         elif code == 6:
             f, addr, link, kind, x, y, z = struct.unpack_from("<iIBifff", ev, pos)

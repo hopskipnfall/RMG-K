@@ -18,6 +18,36 @@ WHISPY_WIND_WAIT = 0x8012EFA0   # u16 wait, u16 duration, s16 blink wait (GRComm
 
 SCREEN_VS_MATCH = 0x16
 
+# --- region tables: the seven absolute addresses that move (ReplayMemory.cpp kJpAddrs/kUsAddrs).
+# "remix" is the US set (Smash Remix and vanilla US share it) plus the Remix-only reads.
+REGIONS = {
+    "jp": dict(CURRENT_SCREEN=0x800A2A90, MATCH_RESET_FLAG=0x800A2AA2, MATCH_INFO_PTR=0x800A30A8,
+               RNG_SEED=0x8003BD50, GC_COMMON_LINKS=0x800466E0, WHISPY_STATUS=0x8012EFA6, WHISPY_LR=0x8012EFAA),
+    "remix": dict(CURRENT_SCREEN=0x800A4AD0, MATCH_RESET_FLAG=0x800A4AE2, MATCH_INFO_PTR=0x800A50E8,
+                  RNG_SEED=0x8003B940, GC_COMMON_LINKS=0x800466F0, WHISPY_STATUS=0x80131416, WHISPY_LR=0x8013141A),
+}
+REGION = "jp"
+# Remix-only (ReplayMemory.cpp): GameEnd.is_salty_runback, and the Toggles.asm live-value words
+ADDR_SALTY_RUNBACK = 0x8048B174
+REMIX_TOGGLE_ADDRS = (  # same order as rmgr_read.TOGGLE_NAMES (MatchSettings 0x24..0x4A)
+    0x804623F8, 0x80462428, 0x80462458, 0x80462484, 0x804624BC, 0x804624F8, 0x80462530, 0x80462564,
+    0x80462598, 0x804625D8, 0x8046260C, 0x80462640, 0x80462670, 0x804626AC, 0x804626E0, 0x80462714,
+    0x8046274C, 0x80462788, 0x804627C0, 0x804627F8, 0x80462834, 0x8046286C, 0x804628A4, 0x804628DC,
+    0x80462914, 0x80462948, 0x80462984, 0x804629C4, 0x80462A00, 0x80462A44, 0x80462A7C,
+    0x80466ED4, 0x80466F10, 0x80466F44, 0x80466F78, 0x80466FB8, 0x80466FF4, 0x8046702C, 0x80467060)
+
+
+def set_region(name):
+    """Rebind the module's absolute addresses (every user reads them as ssb.NAME)."""
+    global REGION
+    REGION = name
+    globals().update(REGIONS[name])
+
+
+def read_toggles(m):
+    return [m.r32(a) & 0xFF for a in REMIX_TOGGLE_ADDRS]
+
+
 MI_STAGE_ID, MI_TEAMS, MI_GAME_TYPE = 0x01, 0x02, 0x03
 MI_TIME_LIMIT, MI_STOCK_COUNT, MI_HANDICAP_MODE, MI_TEAM_ATTACK = 0x06, 0x07, 0x08, 0x09
 MI_DAMAGE_RATIO, MI_GAME_STATUS, MI_ITEM_FREQ = 0x0B, 0x11, 0x1C
@@ -236,6 +266,7 @@ class Recorder:
         self.cur = None
         self.hooks = hooks or {}
         self.cb_index = 0
+        self.prev_salty = False
 
     def _open(self, mi, cbn):
         m = self.m
@@ -254,6 +285,8 @@ class Recorder:
             "port_cpu_level": [pl["cpu_level"] if pl else 0 for pl in players],
             "slot_types": [p["slot"] for p in ports],
         }
+        if REGION == "remix":
+            s["toggles"] = read_toggles(m)
         self.cur = {"settings": s, "open_cb": cbn, "frames": [], "seed_log": [], "status_log": [],
                     "end": None, "mem_ptr": mp}
         self.matches.append(self.cur)
@@ -277,6 +310,8 @@ class Recorder:
             if mi["status"] in (0, 1):
                 self._open(mi, cbn)
                 self.state = "recording"
+                # Replay.cpp re-baselines the Salty Runback level when it opens a match
+                self.prev_salty = REGION == "remix" and m.r32(ADDR_SALTY_RUNBACK) != 0
             return
         cur = self.cur
         # seed bookkeeping (net change per frame callback)
@@ -288,7 +323,12 @@ class Recorder:
         if mi["status"] != cur.get("last_status"):
             cur["status_log"].append((len(cur["frames"]), cbn, mi["status"]))
             cur["last_status"] = mi["status"]
-        if mi["status"] == 5:
+        salty = False
+        if REGION == "remix":
+            active = m.r32(ADDR_SALTY_RUNBACK) != 0
+            salty = active and not self.prev_salty
+            self.prev_salty = active
+        if mi["status"] == 5 or salty:
             self._finalize(0 if mi["was_reset"] else 1, cbn)
             self.state = "waiting"
             return
