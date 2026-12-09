@@ -42,13 +42,16 @@ MAX_STUCK_RUN = 600              # frames; good <= 443
 MAX_NEUTRAL_RUN = 600            # all ports neutral; good <= 273
 PORT_NEUTRAL_FRACTION = 0.9      # per port; good <= 0.47
 ODD_STOCK_SETTING = 20           # 0-based setting >= this is not played
-HIT_EVIDENCE_WINDOW = 150        # frames before a stock loss; real KOs follow the last hit by up to ~120
+HIT_EVIDENCE_WINDOW = 185        # frames before a stock loss; real KOs follow the last hit by up to ~180
+SEVERE_UNPROVOKED_GAP = 350      # a single stock loss with no hit for this long is a clear SD (good <= 264)
 UNPROVOKED_RUN = 2               # this many stock losses in a row with no hit before them
 UNPROVOKED_MIN_DEATHS = 3        # ... or this share of at least this many stock losses
 UNPROVOKED_FRACTION = 0.4
+ORDINARY_HIT_GRACE = 50          # ignore ordinary-state KOs when hit within this many frames (edgeguards)
 ORDINARY_DEATH_MIN = 3           # stock losses from ordinary jump/fall states (not knocked back): this many ...
-ORDINARY_DEATH_FRACTION = 0.5    # ... and this share of all stock losses; good 0, bad 0.33-0.83
+ORDINARY_DEATH_FRACTION = 0.5    # ... and this share of all stock losses; good 0, bad 0.60-0.67
 DISTANCE_SPLIT_RATIO = 1.7       # after/before median distance; good 1.09, bad 1.85-2.77
+DISTANCE_MIN_AFTER = 2400        # post-split median must also be wide (good <= 2393, bad >= 2465)
 DISTANCE_MIN_SIDE = 900          # frames on each side of a split point
 DISTANCE_MIN_MATCH = 3000
 TIMER_END_SLACK = 15             # frames around time_limit * 3600
@@ -157,22 +160,30 @@ def _is_remix(m):
     return m.header.good_name.startswith("SmashRemix")
 
 
-def _hit_evidence(s, i):
-    """Was this port hit (damage, hitstun, knockback state) shortly before i?"""
+def _frames_since_hit(s, i):
+    """Frames between the last alive frame before i and the most recent hit
+    evidence (damage, hitstun, combo_hits, or knockback action), or None if
+    this port was never hit before dying."""
     # The window ends at the last frame the fighter was alive: the game sets
     # 45 frames of hitstun on the death frame itself, and the KO animation
     # can run for a while before the stock count drops.
     end = i - 1
     while end > 0 and s.action[end] <= rmgr.AS_DEAD_LAST:
         end -= 1
-    for j in range(max(0, end - HIT_EVIDENCE_WINDOW), end + 1):
+    for j in range(end, -1, -1):
         if s.action[j] <= rmgr.AS_DEAD_LAST:
             continue
         if s.hitstun[j] > 0 or s.combo_hits[j] > 0 or 0x25 <= s.action[j] <= 0x39:
-            return True
+            return end - j
         if j > 0 and s.damage[j] > s.damage[j - 1]:
-            return True
-    return False
+            return end - j
+    return None
+
+
+def _hit_evidence(s, i, window=HIT_EVIDENCE_WINDOW):
+    """Was this port hit (damage, hitstun, knockback state) within window frames before i?"""
+    gap = _frames_since_hit(s, i)
+    return gap is not None and gap <= window
 
 
 def _last_alive_action(s, i):
@@ -188,16 +199,34 @@ def stock_losses(m, ports):
     in the HIT_EVIDENCE_WINDOW frames before it; the death frame's own
     hitstun does not count. ``ordinary`` is true when its last action before
     the KO was an ordinary movement state (stand, walk, jump, fall), not a
-    knockback or an attack/special."""
+    knockback or an attack/special, and it was not hit in the previous
+    ORDINARY_HIT_GRACE frames."""
     out = []
     for p in ports:
         st = m.states[p]
         for i in range(1, len(st)):
             if st.stocks[i] < st.stocks[i - 1]:
-                out.append((st.frame[i], p, _hit_evidence(st, i),
-                            _last_alive_action(st, i) < rmgr.AS_HITSTUN.start))
+                gap = _frames_since_hit(st, i)
+                provoked = gap is not None and gap <= HIT_EVIDENCE_WINDOW
+                ordinary = (_last_alive_action(st, i) < rmgr.AS_HITSTUN.start
+                            and (gap is None or gap > ORDINARY_HIT_GRACE))
+                out.append((st.frame[i], p, provoked, ordinary))
     out.sort()
     return out
+
+
+def _max_unprovoked_gap(m, ports):
+    """(gap, frame) of the stock loss with the longest hit-free stretch before it."""
+    best_gap, best_frame = 0, None
+    for p in ports:
+        st = m.states[p]
+        for i in range(1, len(st)):
+            if st.stocks[i] < st.stocks[i - 1]:
+                gap = _frames_since_hit(st, i)
+                g = st.frame[i] if gap is None else gap
+                if g > best_gap:
+                    best_gap, best_frame = g, st.frame[i]
+    return best_gap, best_frame
 
 
 def unprovoked_summary(losses):
@@ -239,12 +268,12 @@ def distance_series(m, ports):
     return out
 
 
-def distance_shift(series, min_side=DISTANCE_MIN_SIDE):
+def distance_shift(series, min_side=DISTANCE_MIN_SIDE, min_after=DISTANCE_MIN_AFTER):
     """(ratio, frame): the largest rise of the median distance after a split
     point against before it (split points every 100 frames, at least
-    ``min_side`` frames on each side). Fighters who stop reacting to each other
-    drift apart; a match that stays in sync keeps a steady distance. (1.0, None)
-    when there is no valid split."""
+    ``min_side`` frames on each side, and post-split median >= ``min_after``).
+    Fighters who stop reacting to each other drift apart; a match that stays in
+    sync keeps a steady distance. (1.0, None) when there is no valid split."""
     best, at = 1.0, None
     n = len(series)
     for cut in range(min_side, n - min_side + 1, 100):
@@ -253,7 +282,7 @@ def distance_shift(series, min_side=DISTANCE_MIN_SIDE):
         if len(a) < min_side * 0.6 or len(b) < min_side * 0.6:
             continue
         ma, mb = statistics.median(a), statistics.median(b)
-        if ma > 0 and mb / ma > best:
+        if ma > 0 and mb >= min_after and mb / ma > best:
             best, at = mb / ma, cut
     return best, at
 
@@ -421,12 +450,17 @@ def analyze_match(m, exp=None, is_last=False, humans=None):
                               stuck_at))
     ordinary = [l for l in losses if l[3]]
     stats["ordinary_state_deaths"] = len(ordinary)
+    max_gap, max_gap_frame = _max_unprovoked_gap(m, ports)
+    stats["max_death_hit_gap"] = max_gap
     if run >= UNPROVOKED_RUN or (len(losses) >= UNPROVOKED_MIN_DEATHS
                                  and unprov >= UNPROVOKED_FRACTION * len(losses) and unprov >= 2):
         first = next(l[0] for l in losses if not l[2]) if run < UNPROVOKED_RUN else run_at
         reasons.append(Reason("unprovoked_deaths", LEVEL_SUSPECT,
                               "%d of %d stock losses with no hit in the previous %d frames "
                               "(%d in a row)" % (unprov, len(losses), HIT_EVIDENCE_WINDOW, run), first))
+    elif max_gap >= SEVERE_UNPROVOKED_GAP:
+        reasons.append(Reason("unprovoked_deaths", LEVEL_SUSPECT,
+                              "stock loss with no hit for %d frames" % max_gap, max_gap_frame))
     elif len(ordinary) >= ORDINARY_DEATH_MIN and len(ordinary) >= ORDINARY_DEATH_FRACTION * len(losses):
         reasons.append(Reason("unprovoked_deaths", LEVEL_SUSPECT,
                               "%d of %d stock losses from ordinary jump/fall states, not knocked back"
