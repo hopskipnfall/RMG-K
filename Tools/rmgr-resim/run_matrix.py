@@ -63,6 +63,10 @@ def main():
             timers = m.get("f0_timers")
             scene_seed = m.get("scene_seed")
         base = [sys.executable, "-I", os.path.join(HERE, "inject.py")] + common + ["--rmgr", f, "--out", a.out]
+        if os.path.exists(cp):
+            base += ["--control", cp]
+        if n == 1:
+            base += ["--route-open", "2"]
         if "negative" in a.variants:
             jobs.append((n, "negative", base + ["--tag", "m%02d_neg" % n, "--no-seed", "--cap", str(a.cap)]))
         if "seed" in a.variants:

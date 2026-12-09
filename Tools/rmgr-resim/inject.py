@@ -70,6 +70,8 @@ def main():
     ap.add_argument("--cap", type=int, default=0, help="stop after this many recorded frames (quick divergence check)")
     ap.add_argument("--scene-seed", type=int, help="write this seed on the first callback after the scene changes to the VS "
                     "match screen (before stage init draws), instead of at the recorder's capture point; implies --no-seed")
+    ap.add_argument("--control", help="control.py pickle of the same match: feed the inputs the game actually received "
+                    "in it (not the .rmgr InputFrames, which differ on a few frames) and also compare against it")
     ap.add_argument("--no-settings", action="store_true", help="do not write the settings either")
     ap.add_argument("--extra-frames", type=int, default=120, help="frames to run past the recorded length")
     args = ap.parse_args()
@@ -97,10 +99,16 @@ def main():
     st = {"n": 0, "rec": None, "opened": 0, "injected": False, "result": None, "t": time.time(),
           "natural_seed": None, "seed_after": None}
 
+    ctl = pickle.load(open(args.control, "rb")) if args.control else None
+
     def feed(frame):
         for port in range(4):
             direct[port] = 0
-        if frame < nrec:
+        if ctl is not None:
+            if frame < len(ctl["frames"]):
+                for port, got in ctl["frames"][frame]["ports"].items():
+                    direct[port] = pack(got[0], got[1], got[2])
+        elif frame < nrec:
             for port in seated:
                 _, b, sx, sy = rm.inputs[port][frame]
                 direct[port] = pack(b, sx, sy)
@@ -119,7 +127,11 @@ def main():
                "frames": res["nframes"], "first": res["first"], "per_field": res["per_field"],
                "frames_differing": res["frames_differing"], "settings_diff": res["settings"],
                "seed_changes": [x[0] for x in match["seed_log"]],
-               "recorded_seed_changes": None, "summary": compare.summary_line(res)}
+               "vs_control": None, "summary": compare.summary_line(res)}
+        if ctl is not None:
+            rc = compare.diff_match(match, ctl)
+            out["vs_control"] = {"first": rc["first"], "frames_differing": rc["frames_differing"],
+                                 "nframes": rc["nframes"], "detail": rc["detail"]}
         st["result"] = out
         e.stop()
 

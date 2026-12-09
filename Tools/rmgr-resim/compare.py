@@ -93,3 +93,43 @@ def summary_line(res):
     if res["settings"]:
         parts.append("settings differ %s" % res["settings"])
     return "; ".join(parts) or "frames identical, settings/length noted"
+
+
+def diff_match(match, ref, max_report=5):
+    """Compare two harness matches (e.g. an injection against its control run)."""
+    res = {"first": None, "per_field": {}, "frames_differing": 0, "nframes": (len(match["frames"]), len(ref["frames"])),
+           "detail": []}
+    n = min(len(match["frames"]), len(ref["frames"]))
+    for f in range(n):
+        a, b = match["frames"][f], ref["frames"][f]
+        fbad = False
+        for port in sorted(set(a["ports"]) | set(b["ports"])):
+            pa, pb = a["ports"].get(port), b["ports"].get(port)
+            if pa is None or pb is None:
+                fbad = True
+                res["per_field"].setdefault("missing_port%d" % port, f)
+                continue
+            pairs = [("buttons", pa[0], pb[0]), ("stick_x", pa[1], pb[1]), ("stick_y", pa[2], pb[2])]
+            pairs += list(zip(ssb.STATE_FIELDS, pa[3], pb[3]))
+            for name, x, y in pairs:
+                if x != y:
+                    fbad = True
+                    if name not in res["per_field"]:
+                        res["per_field"][name] = f
+                        if len(res["detail"]) < max_report:
+                            res["detail"].append((f, port, name, x, y))
+        if a["haz"] != b["haz"]:
+            fbad = True
+            res["per_field"].setdefault("whispy", f)
+        ia = sorted((k, x, y, z) for _, _, k, x, y, z in a["items"])
+        ib = sorted((k, x, y, z) for _, _, k, x, y, z in b["items"])
+        if ia != ib:
+            fbad = True
+            res["per_field"].setdefault("items", f)
+        if fbad:
+            res["frames_differing"] += 1
+            if res["first"] is None:
+                res["first"] = f
+    if res["first"] is not None:
+        res["first"] = (res["first"], sorted(k for k, v in res["per_field"].items() if v == res["first"]))
+    return res
