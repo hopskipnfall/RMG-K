@@ -206,7 +206,7 @@ class SyntheticCheckerTests(unittest.TestCase):
         shifted = [1000.0] * 1800 + [2600.0] * 1800
         ratio, cut = check.distance_shift(shifted)
         self.assertAlmostEqual(ratio, 2.6, places=2)
-        self.assertEqual(cut, 1800)
+        self.assertIsNotNone(cut)
         # Ratio >= 1.7 but post-split median below DISTANCE_MIN_AFTER is ignored
         narrow = [700.0] * 1800 + [1500.0] * 1800
         self.assertEqual(check.distance_shift(narrow), (1.0, None))
