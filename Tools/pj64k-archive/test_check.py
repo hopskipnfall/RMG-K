@@ -156,6 +156,92 @@ class SyntheticCheckerTests(unittest.TestCase):
         reasons, _ = check.analyze_match(m, {}, is_last=False)
         self.assertEqual(check.verdict_of(reasons), "suspect")
 
+    def test_stock_losses_and_unprovoked_summary(self):
+        class FakeState:
+            def __init__(self, n):
+                self.frame = list(range(n))
+                self.stocks = [4] * n
+                self.damage = [0] * n
+                self.hitstun = [0] * n
+                self.combo_hits = [0] * n
+                self.action = [0x14] * n  # ordinary jump/fall (< 0x25)
+            def __len__(self):
+                return len(self.frame)
+
+        class FakeMatch:
+            def __init__(self, states):
+                self.states = states
+
+        s0, s1 = FakeState(1200), FakeState(1200)
+        # Death 1 at frame 200: hit at frame 180 (provoked, not ordinary due to grace)
+        s0.hitstun[180] = 10
+        s0.action[199] = 0x34  # knockback
+        for f in range(200, 1200):
+            s0.stocks[f] = 3
+        # Death 2 at frame 500: no hit since 180 (gap 319 > 185), ordinary state, with 10-frame KO anim
+        for f in range(490, 500):
+            s0.action[f] = 0x01  # dead anim
+            s0.hitstun[f] = 45   # death-frame hitstun must be ignored
+        for f in range(500, 1200):
+            s0.stocks[f] = 2
+        # Death 3 at frame 900 on port 1: never hit (unprovoked, ordinary)
+        for f in range(900, 1200):
+            s1.stocks[f] = 3
+
+        m = FakeMatch({0: s0, 1: s1})
+        losses = check.stock_losses(m, [0, 1])
+        self.assertEqual(losses, [
+            (200, 0, True, False),
+            (500, 0, False, True),
+            (900, 1, False, True),
+        ])
+        run, unprov, run_at = check.unprovoked_summary(losses)
+        self.assertEqual((run, unprov, run_at), (2, 2, 500))
+
+    def test_distance_shift(self):
+        # Steady distance: ratio stays 1.0
+        steady = [1200.0] * 3600
+        self.assertEqual(check.distance_shift(steady), (1.0, None))
+        # Clear shift from 1000 to 2600 at frame 1800
+        shifted = [1000.0] * 1800 + [2600.0] * 1800
+        ratio, cut = check.distance_shift(shifted)
+        self.assertAlmostEqual(ratio, 2.6, places=2)
+        self.assertEqual(cut, 1800)
+        # Ratio >= 1.7 but post-split median below DISTANCE_MIN_AFTER is ignored
+        narrow = [700.0] * 1800 + [1500.0] * 1800
+        self.assertEqual(check.distance_shift(narrow), (1.0, None))
+
+
+LABELLED_DIR = "/tmp/claude-1002/agent-pj64sample/run/sessions"
+LABELLED_OK = [
+    os.path.join(LABELLED_DIR, "6848437a0204/cf2/rmgr/250610233850-pj64k-cf2-6848437a0204-1.rmgr"),
+    os.path.join(LABELLED_DIR, "68f9ec9e0103/cf2/rmgr/251023175142-pj64k-cf2-68f9ec9e0103-1.rmgr"),
+]
+LABELLED_DESYNC = [
+    os.path.join(LABELLED_DIR, "6848437a0204/cf2/rmgr/250610233850-pj64k-cf2-6848437a0204-2.rmgr"),
+    os.path.join(LABELLED_DIR, "6848437a0204/cf2/rmgr/250610233850-pj64k-cf2-6848437a0204-3.rmgr"),
+    os.path.join(LABELLED_DIR, "68f9ec9e0103/cf2/rmgr/251023175142-pj64k-cf2-68f9ec9e0103-2.rmgr"),
+]
+
+
+@unittest.skipUnless(all(os.path.exists(p) for p in LABELLED_OK + LABELLED_DESYNC),
+                     "labelled pj64k sample files not available")
+class LabelledPj64kTests(unittest.TestCase):
+    def test_labelled_correct_matches_are_ok(self):
+        for path in LABELLED_OK:
+            m = rmgr.load(path)
+            reasons, _ = check.analyze_match(m)
+            self.assertEqual(check.verdict_of(reasons), "ok", os.path.basename(path))
+
+    def test_labelled_desynced_matches_are_desync(self):
+        for path in LABELLED_DESYNC:
+            m = rmgr.load(path)
+            reasons, _ = check.analyze_match(m)
+            self.assertEqual(check.verdict_of(reasons), "desync", os.path.basename(path))
+            codes = {r.code for r in reasons}
+            self.assertIn("unprovoked_deaths", codes, os.path.basename(path))
+            self.assertIn("distance_shift", codes, os.path.basename(path))
+
 
 @unittest.skipUnless(GOOD_VANILLA, "sample files not available")
 class SampleReaderTests(unittest.TestCase):

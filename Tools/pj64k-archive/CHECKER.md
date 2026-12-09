@@ -57,7 +57,8 @@ Thresholds come from the samples below. "Good" is live-recorded matches
 | Aborted match | weak | not the last match, not reset within 30 s | none | 1 of 2 |
 | Stock match ended with several sides alive (vanilla ROM only) | weak | any | none | none |
 | Setting outlier against the session's majority | weak | sessions of 4+ matches, majority 60%+ | none | n/a |
-| Self-destructs (stock lost with no damage, hitstun or knockback state in the 120 frames before) | weak | 3+ and half of all stock losses | 0 in every match | 0 (see below) |
+| Unprovoked / ordinary-state stock losses (`unprovoked_deaths`) | weak | 2+ consecutive losses with no hit in the 185 frames before the last alive frame; or 40%+ of 3+ losses (min 2); or any single loss with no hit for 350+ frames; or 50%+ of 3+ losses from ordinary jump/fall states with no hit in the previous 50 frames | 0 flagged in all 31 vanilla + 10 teams live matches (max hit-free death gap 264) | 3 of 3 labelled desyncs (`6848437a0204-2`, `-3`, `68f9ec9e0103-2`) |
+| Distance shift (`distance_shift`) | weak | matches >= 3000 frames; after/before median nearest-fighter distance >= 1.7x (900+ frames each side) and post-split median >= 2400 | 0 flagged in live matches (labelled good: 1.09x; live post-split medians <= 2393) | 3 of 3 labelled desyncs (1.85x/2465, 2.57x/2752, 2.77x/3520) |
 | Matches cover under 25% of the krec (`--session-frames`), or more than 100% | weak / desync | 0.25 | 31% to 53% in the sample run's plausible sessions | 5% to 11% (the wrong counter factor ended the run of matches early) |
 
 ### Results on the calibration sets
@@ -83,8 +84,10 @@ playing with CPUs, which is also a reason to look at a session.
   separation. Dropped.
 - Fraction of neutral inputs: 0.16 to 0.47 in good, 0.25 to 0.39 in bad.
   Only kept for the extreme (over 90%).
-- Self-destructs: zero in every sample, good and bad, so it is untested; kept
-  at a high bar because the plan lists it as a sign.
+- Self-destructs (naive 120-frame window): originally had a bug where the death
+  frame's own 45 frames of hitstun counted as "was hit". Replaced by
+  `unprovoked_deaths` (anchored at the last alive frame, 185-frame window,
+  consecutive runs, 350-frame single-SD gap, and ordinary-state KOs).
 - "Stock match ended with several sides alive" on Smash Remix: 29 false
   positives in live data (pause-menu and Salty Runback endings). Vanilla ROM
   only.
