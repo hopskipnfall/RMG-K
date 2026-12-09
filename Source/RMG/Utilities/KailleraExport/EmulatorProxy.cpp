@@ -98,6 +98,8 @@ bool EmulatorProxy::loadCore(const std::string& path)
 
     m_SetPifCallback = reinterpret_cast<SetPifSyncCallbackFn>(GET_PROC(m_CoreHandle, "set_pif_sync_callback"));
     m_ReadScreen2 = nullptr;
+    m_CoreAddCheat = reinterpret_cast<CoreAddCheatFn>(GET_PROC(m_CoreHandle, "CoreAddCheat"));
+    m_CoreCheatEnabled = reinterpret_cast<CoreCheatEnabledFn>(GET_PROC(m_CoreHandle, "CoreCheatEnabled"));
     return true;
 }
 
@@ -538,6 +540,49 @@ bool EmulatorProxy::setRomSettings(int saveType, bool disableExtraMem, bool tran
     settings.countperop = static_cast<unsigned int>(countPerOp);
     settings.sidmaduration = static_cast<unsigned int>(siDmaDuration);
     return coreDoCommand(M64CMD_ROM_SET_SETTINGS, sizeof(settings), &settings) == M64ERR_SUCCESS;
+}
+
+bool EmulatorProxy::addCheat(const std::string& name, const std::vector<std::pair<uint32_t, int32_t>>& codes)
+{
+    if (m_CoreAddCheat == nullptr || codes.empty())
+    {
+        return false;
+    }
+
+    // m64p_cheat_code
+    struct CheatCode
+    {
+        uint32_t address;
+        int32_t value;
+    };
+    std::vector<CheatCode> list;
+    list.reserve(codes.size());
+    for (const auto& code : codes)
+    {
+        list.push_back({ code.first, code.second });
+    }
+    const m64p_error result = m_CoreAddCheat(name.c_str(), list.data(), static_cast<int>(list.size()));
+    if (result != M64ERR_SUCCESS)
+    {
+        writeLog(M64MSG_ERROR, "CoreAddCheat(%s) failed with error %d", name.c_str(), result);
+        return false;
+    }
+    return true;
+}
+
+bool EmulatorProxy::disableCheat(const std::string& name)
+{
+    if (m_CoreCheatEnabled == nullptr)
+    {
+        return false;
+    }
+    const m64p_error result = m_CoreCheatEnabled(name.c_str(), 0);
+    if (result != M64ERR_SUCCESS)
+    {
+        writeLog(M64MSG_ERROR, "CoreCheatEnabled(%s) failed with error %d", name.c_str(), result);
+        return false;
+    }
+    return true;
 }
 
 bool EmulatorProxy::patchRom(const std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& patches)

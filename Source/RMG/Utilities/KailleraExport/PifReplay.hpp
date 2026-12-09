@@ -6,7 +6,10 @@
 namespace KailleraExport
 {
 
-void InitializePifReplay(const KrecData* krecData);
+// `emulator` is the core the replay runs in: the krec's cheat records
+// (KrecData::cheatChanges) are switched on and off in it as their input
+// records are read, those of record 0 right away. Call before execute().
+void InitializePifReplay(const KrecData* krecData, EmulatorProxy* emulator = nullptr);
 void ResetPifReplayFrameSync(void);
 // input records the replay has read
 //

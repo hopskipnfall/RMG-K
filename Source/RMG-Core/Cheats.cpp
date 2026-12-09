@@ -1149,6 +1149,11 @@ CORE_EXPORT bool CoreSetNetplayCheats(const std::vector<CoreCheat>& cheats)
     return true;
 }
 
+CORE_EXPORT const std::vector<CoreCheat>& CoreGetNetplayCheats(void)
+{
+    return l_NetplayCheats;
+}
+
 CORE_EXPORT bool CoreGetEnabledNetplayCheats(std::filesystem::path file, std::vector<CoreCheat>& enabledCheats)
 {
     std::vector<CoreCheat> cheats;
@@ -1290,15 +1295,49 @@ CORE_EXPORT bool CoreDeserializeNetplayCheats(const std::string& data, std::vect
     return true;
 }
 
+CORE_EXPORT bool CoreGetNetplayCheatCodes(const CoreCheat& cheat, std::vector<std::pair<uint32_t, int32_t>>& codes)
+{
+    CoreCheatOption cheatOption;
+    int32_t combinedValue;
+
+    codes.clear();
+    for (const CoreCheatCode& code : cheat.CheatCodes)
+    {
+        if (code.UseOptions)
+        {
+            // make sure an option has been set and is valid
+            if (cheat.CheatOptions.size() != 1)
+            {
+                codes.clear();
+                return false;
+            }
+
+            cheatOption = cheat.CheatOptions[0];
+
+            // make sure combining the cheat code & option succeeds
+            if (!combine_cheat_code_and_option(code, cheatOption, combinedValue))
+            {
+                codes.clear();
+                return false;
+            }
+
+            codes.push_back({code.Address, combinedValue});
+        }
+        else
+        {
+            codes.push_back({code.Address, code.Value});
+        }
+    }
+
+    return !codes.empty();
+}
+
 CORE_EXPORT bool CoreApplyNetplayCheats(void)
 {
     std::string error;
     m64p_error ret;
     std::vector<m64p_cheat_code> m64p_cheatCodes;
-    std::vector<CoreCheat> cheats;
-    CoreCheatOption cheatOption;
-    bool skipCheat = false;
-    int32_t combinedValue;
+    std::vector<std::pair<uint32_t, int32_t>> codes;
 
     if (!m64p::Core.IsHooked())
     {
@@ -1307,41 +1346,15 @@ CORE_EXPORT bool CoreApplyNetplayCheats(void)
 
     for (const CoreCheat& cheat : l_NetplayCheats)
     {
-        m64p_cheatCodes.clear();
-        skipCheat = false;
-
-        for (const CoreCheatCode& code : cheat.CheatCodes)
-        {
-            if (code.UseOptions)
-            {
-                // make sure an option has been set and is valid
-                if (cheat.CheatOptions.size() != 1)
-                {
-                    skipCheat = true;
-                    break;
-                }
-
-                // make sure retrieving it succeeds
-                cheatOption = cheat.CheatOptions[0];
-
-                // make sure combining the cheat code & option succeeds
-                if (!combine_cheat_code_and_option(code, cheatOption, combinedValue))
-                {
-                    skipCheat = true;
-                    break;
-                }
-
-                m64p_cheatCodes.push_back({code.Address, combinedValue});
-            }
-            else
-            {
-                m64p_cheatCodes.push_back({code.Address, code.Value});
-            }
-        }
-
-        if (skipCheat)
+        if (!CoreGetNetplayCheatCodes(cheat, codes))
         {
             continue;
+        }
+
+        m64p_cheatCodes.clear();
+        for (const auto& code : codes)
+        {
+            m64p_cheatCodes.push_back({code.first, code.second});
         }
 
         ret = m64p::Core.AddCheat(cheat.Name.c_str(), m64p_cheatCodes.data(), m64p_cheatCodes.size());
@@ -1356,10 +1369,124 @@ CORE_EXPORT bool CoreApplyNetplayCheats(void)
         }
 
         // add cheat to loaded cheats
-        l_LoadedCheats.push_back({cheat, cheatOption});
+        l_LoadedCheats.push_back({cheat, CoreCheatOption()});
     }
 
     return true;
+}
+
+CORE_EXPORT bool CoreSwitchCheats(const std::vector<CoreCheat>& wanted, std::vector<CoreCheat>& active, const CoreCheatSink& sink)
+{
+    std::vector<CoreCheat> next;
+    std::vector<std::pair<uint32_t, int32_t>> codes;
+    bool ok = true;
+
+    for (const CoreCheat& cheat : wanted)
+    {
+        if (!CoreGetNetplayCheatCodes(cheat, codes))
+        {
+            ok = false;
+            continue;
+        }
+
+        // a later cheat of the same name replaces an earlier one, as in the core
+        std::erase_if(next, [&cheat](const CoreCheat& other) { return other.Name == cheat.Name; });
+
+        const auto onNow = std::find_if(active.begin(), active.end(),
+            [&cheat](const CoreCheat& other) { return other.Name == cheat.Name; });
+        if (onNow != active.end() && *onNow == cheat)
+        {
+            next.push_back(cheat);
+            continue;
+        }
+
+        if (!sink.Add(cheat.Name, codes))
+        {
+            ok = false;
+            continue;
+        }
+        next.push_back(cheat);
+    }
+
+    for (const CoreCheat& cheat : active)
+    {
+        const bool stays = std::any_of(next.begin(), next.end(),
+            [&cheat](const CoreCheat& other) { return other.Name == cheat.Name; });
+        if (!stays && !sink.Disable(cheat.Name))
+        {
+            ok = false;
+        }
+    }
+
+    active = next;
+    return ok;
+}
+
+CORE_EXPORT bool CoreApplyReplayCheats(const std::string& data)
+{
+    std::string error;
+    std::vector<CoreCheat> wanted;
+    std::vector<CoreCheat> active;
+    std::vector<m64p_cheat_code> m64p_cheatCodes;
+
+    if (!m64p::Core.IsHooked())
+    {
+        return false;
+    }
+
+    // no data is no cheats, which is what a replay seeked to before its
+    // first cheat record has
+    if (!data.empty() && !CoreDeserializeNetplayCheats(data, wanted))
+    {
+        return false;
+    }
+
+    for (const l_LoadedCheat& loadedCheat : l_LoadedCheats)
+    {
+        active.push_back(loadedCheat.cheat);
+    }
+
+    CoreCheatSink sink;
+    sink.Add = [&](const std::string& name, const std::vector<std::pair<uint32_t, int32_t>>& codes)
+    {
+        m64p_cheatCodes.clear();
+        for (const auto& code : codes)
+        {
+            m64p_cheatCodes.push_back({code.first, code.second});
+        }
+        const m64p_error ret = m64p::Core.AddCheat(name.c_str(), m64p_cheatCodes.data(), m64p_cheatCodes.size());
+        if (ret != M64ERR_SUCCESS)
+        {
+            error = "CoreApplyReplayCheats m64p::Core.AddCheat(" + name + ") Failed:" + m64p::Core.ErrorMessage(ret);
+            return false;
+        }
+        return true;
+    };
+    sink.Disable = [&](const std::string& name)
+    {
+        const m64p_error ret = m64p::Core.CheatEnabled(name.c_str(), 0);
+        if (ret != M64ERR_SUCCESS)
+        {
+            error = "CoreApplyReplayCheats m64p::Core.CheatEnabled(" + name + ") Failed:" + m64p::Core.ErrorMessage(ret);
+            return false;
+        }
+        return true;
+    };
+
+    const bool ok = CoreSwitchCheats(wanted, active, sink);
+
+    // what is on now is what CoreClearCheats has to turn off
+    l_LoadedCheats.clear();
+    for (const CoreCheat& cheat : active)
+    {
+        l_LoadedCheats.push_back({cheat, CoreCheatOption()});
+    }
+
+    if (!error.empty())
+    {
+        CoreSetError(error);
+    }
+    return ok;
 }
 
 CORE_EXPORT bool CorePressGamesharkButton(bool enabled)
@@ -1388,6 +1515,44 @@ CORE_EXPORT bool CorePressGamesharkButton(bool enabled)
         error += m64p::Core.ErrorMessage(ret);
         CoreSetError(error);
         return false;
+    }
+
+    return true;
+}
+
+CORE_EXPORT bool CoreGetAppliedCheatCodes(std::vector<CoreAppliedCheatCode>& codes)
+{
+    int32_t combinedValue = 0;
+
+    codes.clear();
+
+    // mirrors what CoreApplyCheats()/CoreApplyNetplayCheats() handed to the
+    // core: l_LoadedCheats only holds cheats that were added successfully
+    for (size_t index = 0; index < l_LoadedCheats.size(); index++)
+    {
+        const l_LoadedCheat& loadedCheat = l_LoadedCheats[index];
+
+        for (const CoreCheatCode& code : loadedCheat.cheat.CheatCodes)
+        {
+            CoreAppliedCheatCode appliedCode;
+            appliedCode.CheatIndex = static_cast<uint32_t>(index);
+            appliedCode.Address    = code.Address;
+
+            if (code.UseOptions)
+            {
+                if (!combine_cheat_code_and_option(code, loadedCheat.cheatOption, combinedValue))
+                {
+                    continue;
+                }
+                appliedCode.Value = static_cast<uint32_t>(combinedValue);
+            }
+            else
+            {
+                appliedCode.Value = static_cast<uint32_t>(code.Value);
+            }
+
+            codes.push_back(appliedCode);
+        }
     }
 
     return true;

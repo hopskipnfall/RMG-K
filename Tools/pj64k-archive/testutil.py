@@ -1,0 +1,77 @@
+"""Builds small synthetic .rmgr files (format version 6, smash64) for tests."""
+
+import struct
+import zlib
+
+SIZES = {0x02: 132, 0x03: 9, 0x04: 71, 0x05: 5, 0x08: 76, 0x09: 4}
+
+
+def build_rmgr(frames=7200, stage=6, game_type=2, stock_setting=3, item_frequency=0,
+               time_limit=3, characters=(1, 2), hit_every=100, end_reason=1,
+               good_name="Nintendo All-Star! Dairantou Smash Brothers (J) [!]",
+               slot_types=None, neutral=False, extra_event=False):
+    ports = list(range(len(characters)))
+    slot_types = slot_types or [0 if p in ports else 2 for p in range(4)]
+    chars4 = list(characters) + [28] * (4 - len(characters))
+    ev = bytearray()
+    sizes = dict(SIZES)
+    if extra_event:
+        sizes[0x20] = 6
+    ev += bytes([0x01, len(sizes)])
+    for code, size in sizes.items():
+        ev += struct.pack("<BH", code, size)
+    ev += bytes([0x02]) + b"\0" * 128 + bytes(slot_types)
+    settings = bytearray(76)
+    settings[0:8] = bytes([stage, game_type, stock_setting, time_limit, 100,
+                           item_frequency, 0, 0])
+    settings[8:12] = bytes(chars4)
+    settings[0x14:0x18] = bytes([0, 1, 2, 3])
+    ev += bytes([0x08]) + bytes(settings)
+    damage = {p: 0 for p in ports}
+    stocks = {p: stock_setting for p in ports}
+    hurt = {p: 0 for p in ports}
+    for f in range(frames):
+        if extra_event and f == 10:
+            ev += bytes([0x20]) + b"\1" * 6
+        if hit_every and f and f % hit_every == 0:
+            victim = (f // hit_every) % len(ports)
+            damage[victim] += 12
+            hurt[victim] = 20
+            if damage[victim] > 150 and stocks[victim] > 0:
+                stocks[victim] -= 1
+                damage[victim] = 0
+        for p in ports:
+            btn = 0 if neutral else (1 if (f // 7 + p) % 2 else 0x8000)
+            sx = 0 if neutral else ((f * 3 + p * 40) % 120) - 60
+            ev += bytes([0x03]) + struct.pack("<iBHbb", f, p, btn, sx, 0)
+            x = 0.0 if neutral else float(((f * 5 + p * 900) % 6000) - 3000)
+            st = bytearray(71)
+            st[0:4] = struct.pack("<i", f)
+            st[4] = p
+            st[5] = chars4[p]
+            action = 0x26 if hurt[p] else 0x0A
+            struct.pack_into("<H", st, 6, action)
+            struct.pack_into("<ff", st, 8, x, 0.0)
+            struct.pack_into("<i", st, 0x10, 1)
+            struct.pack_into("<I", st, 0x1C, damage[p])
+            struct.pack_into("<b", st, 0x20, stocks[p])
+            struct.pack_into("<H", st, 0x24, hurt[p])
+            ev += bytes([0x04]) + bytes(st)
+        for p in ports:
+            if hurt[p]:
+                hurt[p] -= 1
+    if end_reason == 1 and game_type != 1:
+        stocks[ports[-1]] = -1  # a stock match ends with one side eliminated
+    ev += bytes([0x05]) + struct.pack("<iB", frames - 1, end_reason)
+    ev += bytes([0x09]) + struct.pack("<4b", *[stocks.get(p, -1) for p in range(4)])
+    comp = zlib.compress(bytes(ev), 6)
+    hdr = bytearray(136)
+    hdr[0:4] = b"RMGR"
+    hdr[4] = 6
+    struct.pack_into("<H", hdr, 5, 2)
+    hdr[8:8 + 7] = b"smash64"
+    name = good_name.encode()
+    hdr[0x18:0x18 + len(name)] = name
+    hdr[0x58:0x58 + 9] = b"test-0.0\0"[:9]
+    struct.pack_into("<QII", hdr, 0x78, 1700000000000, len(ev), len(comp))
+    return bytes(hdr) + comp

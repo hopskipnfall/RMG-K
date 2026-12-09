@@ -1,5 +1,7 @@
 #include "PifReplay.hpp"
 
+#include <RMG-Core/Cheats.hpp>
+
 #include <cstring>
 
 namespace KailleraExport
@@ -20,10 +22,48 @@ static bool s_SyncedThisFrame = false;
 static bool s_ReplayFinished = false;
 static uint32_t s_CachedInput[4] = {};
 static int s_CachedNumPlayers = 0;
+static EmulatorProxy* s_Emulator = nullptr;
+static size_t s_NextCheatChange = 0;
+static std::vector<CoreCheat> s_ActiveCheats;
 
-void InitializePifReplay(const KrecData* krecData)
+// Switches to the cheats of every cheat record at or before input record
+// `record` that hasn't been switched to yet, in order.
+static void ApplyCheatChanges(int record)
+{
+    if (s_KrecData == nullptr || s_Emulator == nullptr)
+    {
+        return;
+    }
+
+    CoreCheatSink sink;
+    sink.Add = [](const std::string& name, const std::vector<std::pair<uint32_t, int32_t>>& codes)
+    {
+        return s_Emulator->addCheat(name, codes);
+    };
+    sink.Disable = [](const std::string& name)
+    {
+        return s_Emulator->disableCheat(name);
+    };
+
+    const auto& changes = s_KrecData->cheatChanges;
+    while (s_NextCheatChange < changes.size() && changes[s_NextCheatChange].record <= record)
+    {
+        std::vector<CoreCheat> wanted;
+        if (CoreDeserializeNetplayCheats(changes[s_NextCheatChange].payload, wanted))
+        {
+            CoreSwitchCheats(wanted, s_ActiveCheats, sink);
+        }
+        s_NextCheatChange++;
+    }
+}
+
+void InitializePifReplay(const KrecData* krecData, EmulatorProxy* emulator)
 {
     s_KrecData = krecData;
+    s_Emulator = emulator;
+    s_NextCheatChange = 0;
+    s_ActiveCheats.clear();
+    ApplyCheatChanges(0);
     s_InputFrameIndex = 0;
     s_SyncedThisFrame = false;
     s_ReplayFinished = false;
@@ -72,6 +112,9 @@ void PifReplayCallback(struct pif* pifState)
     if (isControllerRead && !s_SyncedThisFrame)
     {
         s_SyncedThisFrame = true;
+
+        // cheats switched at this input record, before it is read
+        ApplyCheatChanges(s_InputFrameIndex);
 
         const int bytesPerFrame = numPlayers * 4;
         const int offset = s_InputFrameIndex * bytesPerFrame;

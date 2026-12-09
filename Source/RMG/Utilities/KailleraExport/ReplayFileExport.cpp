@@ -417,7 +417,7 @@ static bool runReplayFileExport(ReplayFileExportOptions& options, std::string* e
         }
     }
 
-    InitializePifReplay(&krecData);
+    InitializePifReplay(&krecData, &emulator);
     emulator.setPifCallback(PifReplayCallback);
 
     s_Emulator = &emulator;
