@@ -164,4 +164,22 @@ bool CoreApplyNetplayCheats(void);
 // attemps to press the gameshark button
 bool CorePressGamesharkButton(bool enabled);
 
+// one GameShark code currently applied to the core
+struct CoreAppliedCheatCode
+{
+    // index of the cheat this code belongs to, in the order the cheats were
+    // applied (codes of one cheat are consecutive and keep their order)
+    uint32_t CheatIndex = 0;
+
+    // the address and value exactly as handed to the core (cheat options
+    // already combined into the value)
+    uint32_t Address = 0;
+    uint32_t Value   = 0;
+};
+
+// retrieves the codes of the cheats currently applied (read-only, applies
+// nothing); empty when no cheats are in effect. Not synchronized with the
+// functions that apply/clear cheats.
+bool CoreGetAppliedCheatCodes(std::vector<CoreAppliedCheatCode>& codes);
+
 #endif // CORE_CHEATS_HPP

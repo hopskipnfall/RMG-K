@@ -8,7 +8,7 @@ Versions before `6` were used only for prototyping and are not covered by this s
 
 A `.rmgr` file is a self-contained binary recording of one N64 match. It serves two distinct purposes, and most tools that use these files will want both:
 
-1. **Best-effort deterministic replay** — the recorded controller inputs, together with the RNG seed captured in `MatchSettings`, are enough to re-simulate the match's player-driven and RNG-dependent events from scratch. This is deterministic replay-from-inputs, not frame-perfect *live analysis without re-simulating*: the seed lets a replayer reproduce the original RNG stream by driving it forward with the same inputs, but it does not make any already-recorded state field (e.g. an item spawn that already happened) independently derivable without actually re-running that simulation.
+1. **Best-effort deterministic replay** — the recorded controller inputs, together with the RNG seed captured in `MatchSettings` and the emulator settings and cheats recorded in `SessionSettings` and `CheatCode` (§4.4, §4.5), are enough to re-simulate the match's player-driven and RNG-dependent events from scratch. This is deterministic replay-from-inputs, not frame-perfect *live analysis without re-simulating*: the seed lets a replayer reproduce the original RNG stream by driving it forward with the same inputs, but it does not make any already-recorded state field (e.g. an item spawn that already happened) independently derivable without actually re-running that simulation.
 2. **Direct analysis** — recorded game state (position, damage, stocks, action state, …) is enough to build stats, visualizations, or search tooling *without* re-running the emulator at all.
 
 A recording is one of two kinds:
@@ -37,7 +37,7 @@ The design is modeled on [Slippi's `.slp` format](https://github.com/project-sli
 
 ### 2.1 The core / game-family-extension split
 
-Every `.rmgr` file always contains the **core** event set: `MatchStart` (player names, port slot types), `InputFrame` (controller state, one per seated port per frame), and `MatchEnd` (final frame count, end reason). This is deliberately close to a `.krec`-equivalent recording — enough to know who played, on which ports, and what they pressed, for *any* N64 title, whether or not this recorder has ever heard of it.
+Every `.rmgr` file always contains the **core** event set: `MatchStart` (player names, port slot types), `SessionSettings` and `CheatCode` (the emulator settings and cheats the match was played with, needed to reproduce it), `InputFrame` (controller state, one per seated port per frame), and `MatchEnd` (final frame count, end reason). This is deliberately close to a `.krec`-equivalent recording — enough to know who played, on which ports, and what they pressed, for *any* N64 title, whether or not this recorder has ever heard of it.
 
 A file *additionally* contains a **game-family extension** event set when `FileHeader.gameFamily` is non-empty — i.e. when this recorder specifically knows how to read that title's memory layout. Right now exactly one family is defined, `smash64` (§5), covering Smash Remix, vanilla SSB64 (US and JP), and 19XXTE 1.6 (US and JP). A future family (e.g. Mario Kart 64) would define its own, entirely separate extension event set under its own `gameFamily` string — it would never carry Smash-only fields like `damagePercent` or `stocksRemaining`, the same way `smash64` files never carry fields a future racing-game family would need.
 
@@ -55,7 +55,7 @@ A file *additionally* contains a **game-family extension** event set when `FileH
 | Byte order | Big-endian | Little-endian | Matches the host platforms; structs are written as-is |
 | Scope | Melee only | Any N64 title: core events always, game-family extension events when the game is recognized | One format across N64 games |
 | Versioning | One major.minor.build version in Game Start covers every field | A container version, a version per game family's extension spec, and the writer's name and version | The container, a family's game data and the writer change independently, so each gets its own field |
-| Event codes | 0x35–0x41; Event Payloads begins with its own byte size (3n+1) | 0x01–0x09; Event Payloads begins with an entry count | Arbitrary; no practical difference. A count byte allows up to 255 event types; a 3n+1 size byte caps the list at 84 |
+| Event codes | 0x35–0x41; Event Payloads begins with its own byte size (3n+1) | 0x01–0x0B; Event Payloads begins with an entry count | Arbitrary; no practical difference. A count byte allows up to 255 event types; a 3n+1 size byte caps the list at 84 |
 | Per-frame events | Frame Start, Pre-Frame, Post-Frame, Item Update, Frame Bookend | InputFrame (core); StateFrame, ItemUpdate, StageHazardUpdate (smash64); no frame start or end markers | Inputs are game-agnostic; state belongs to the game family |
 | RNG seed | In Game Start, every Frame Start and every Pre-Frame | Once, at match start, in MatchSettings | There is currently no reason to store the seed on every frame |
 | Inputs | Processed sticks and triggers (floats), processed and physical buttons, physical triggers, raw stick bytes | Processed buttons (u16) and stick X/Y (i8) only | Processed values are the only form available for both human and CPU ports |
@@ -89,7 +89,7 @@ There is no footer, no trailing metadata block, and no UBJSON/JSON wrapper of an
 | 0x05 | 2 | `u16` | `familyVersion` | Version of the `gameFamily` extension spec this file follows, e.g. `2` for the `smash64` events in §5. `0` when `gameFamily` is empty. See §3.2. |
 | 0x07 | 1 | `u8` | `reserved` | Always zero. Reserved for future header fields. |
 | 0x08 | 16 | `char[16]` | `gameFamily` | NUL-padded ASCII identifier for which game-family extension event set (§5) applies, e.g. `"smash64"`. **All-zero** (empty) if the loaded ROM's game family isn't recognized by this recorder — the file is still a fully valid core-only recording in that case, just with no extension events. Truncated if longer than 16 bytes (no defined family name is expected to need that much room). |
-| 0x18 | 64 | `char[64]` | `goodName` | The recorded ROM's `GoodName` (mupen64plus-core's ROM database identity string), UTF-8, NUL-padded — not necessarily NUL-terminated if it fills the field. Truncated if longer than 64 bytes. All-zero if the ROM database has no identity for the loaded ROM. |
+| 0x18 | 64 | `char[64]` | `goodName` | The recorded ROM's `GoodName` (mupen64plus-core's ROM database identity string), UTF-8, NUL-padded — not necessarily NUL-terminated if it fills the field. Truncated (at a character boundary, §7) if longer than 64 bytes. All-zero if the ROM database has no identity for the loaded ROM. |
 | 0x58 | 32 | `char[32]` | `clientName` | Name and version of the program that wrote the file, UTF-8, NUL-padded — not necessarily NUL-terminated if it fills the field. For example `RMG-K v0.9.16` for a release, or `RMG-K vdev-2310-a1b2c3d4` for a development build (commit count and commit hash). See §3.2. |
 | 0x78 | 8 | `u64` | `recordedAtEpochMillis` | Wall-clock time the recording started, **milliseconds** since the Unix epoch (UTC) — from `std::chrono::system_clock`. Independent of the filename's timestamp (§3.3), though the recorder writes the same instant to both (truncated to whole seconds there). |
 | 0x80 | 4 | `u32` | `uncompressedLength` | Byte length of the event stream *after* decompression. Lets a reader preallocate its decompression output buffer instead of growing it dynamically. |
@@ -130,13 +130,13 @@ Always present in every file, regardless of `gameFamily`.
 
 ### 4.1 Match Start — code `0x02`
 
-Written exactly once, as the first event after `EventPayloads`. Player display names are sourced from netplay room metadata (RMG-K's own slot-indexed name table, populated by every netplay path), never from any in-game name tag — for an offline match, or a port with no assigned name, the corresponding `playerNames` entry is all zero bytes.
+Written exactly once, as the first event after `EventPayloads`, and followed immediately by `SessionSettings` (§4.4) and the `CheatCode` events (§4.5). Player display names are sourced from netplay room metadata (RMG-K's own slot-indexed name table, populated by every netplay path), never from any in-game name tag — for an offline match, or a port with no assigned name, the corresponding `playerNames` entry is all zero bytes.
 
 Payload size: **132 bytes.**
 
 | Offset | Size | Type | Field | Notes |
 | --: | --: | --- | --- | --- |
-| 0x00 | 128 | `char[4][32]` | `playerNames` | 4× a 32-byte, NUL-padded (not necessarily NUL-terminated if exactly 32 chars) name string, port 0-3 in order. |
+| 0x00 | 128 | `char[4][32]` | `playerNames` | 4× a 32-byte, NUL-padded (not necessarily NUL-terminated if the name fills all 32 bytes) **UTF-8** name string, port 0-3 in order. The 32 bytes are a byte limit, not a character limit: a longer name is cut at a character boundary, so no field ends in half a character. |
 | 0x80 | 4 | `u8[4]` | `slotType` | Per port 0-3: `0` human, `1` CPU, `2` empty. |
 
 Game-family-specific match settings (stage, character, stock count, damage ratio, items, teams, handicap, CPU difficulty, …) are **not** part of this event — see `MatchSettings` (§5.1) for the `smash64` extension equivalent. A game-agnostic reader (or a recognized-but-not-yet-supported title) has everything it needs from `MatchStart`/`InputFrame`/`MatchEnd` alone to reconstruct who played what inputs, on which ports.
@@ -169,6 +169,47 @@ Payload size: **5 bytes.**
 | 0x04 | 1 | `u8` | `endReason` | `0` aborted (match reset, or the emulator/process stopped mid-match — these two causes are not currently distinguished), `1` normal end. |
 
 Final per-port results (e.g. Smash's stocks-remaining placements) are not a universal concept across N64 titles and are **not** part of this event — see `MatchResult` (§5.5) for the `smash64` extension equivalent.
+
+### 4.4 Session Settings — code `0x0A`
+
+Written exactly once, immediately after `MatchStart`. The emulator settings the match was recorded under. They change the emulated hardware's timing or memory, so replaying the same inputs under different values can drift or desync (a different `countPerOp` shifts menu timing by several frames, for example). The writer reads each value from the running emulator core, where it has already been resolved, so it is right however the session was started: offline, a lobby or Kaillera match, `.krec` playback or a headless export.
+
+Payload size: **16 bytes.**
+
+| Offset | Size | Type | Field | Notes |
+| --: | --: | --- | --- | --- |
+| 0x00 | 4 | `u32` | `countPerOp` | The effective counter factor (CP0 `Count` cycles per emulated instruction) the core ran with: the core's `CountPerOp` setting if it is greater than `0`, otherwise the ROM database's value for the game. Synced netplay sessions force the setting to `0`, so the ROM's value is what's recorded there. |
+| 0x04 | 4 | `u32` | `countPerOpDenomPot` | The core's `CountPerOpDenomPot` setting (overclock: cycles per update are divided by 2^n), limited to `31` as the core does. |
+| 0x08 | 4 | `i32` | `siDmaDuration` | The effective SI DMA duration: the core's `SiDmaDuration` setting if it is `0` or greater, otherwise the ROM database's value. |
+| 0x0C | 1 | `u8` | `expansionPak` | `1` if the 4MB Expansion Pak was installed (8MB RDRAM), `0` if it was disabled. Disabled if either the ROM database or the core's `DisableExtraMem` setting says so. |
+| 0x0D | 1 | `u8` | `saveType` | The ROM's save type, as mupen64plus-core numbers it: `0` EEPROM 4Kbit, `1` EEPROM 16Kbit, `2` SRAM, `3` FlashRAM, `4` Controller Pak, `5` none. |
+| 0x0E | 1 | `u8` | `randomizeInterrupt` | `1` if the core randomized interrupt timing. Matches only reproduce with `0`. |
+| 0x0F | 1 | `u8` | `saveLoadingDisabled` | `1` if the session started from blank saves (no save file loaded, as in synced netplay), `0` if existing save files were loaded. The save data itself is not part of a `.rmgr` file. |
+
+**Placement.** The event comes right after `MatchStart` rather than first because `MatchStart` stays the first event after `EventPayloads`, and because the settings are only needed once, before any per-frame event. Readers parse the whole decompressed stream anyway, so the position only matters for being stable.
+
+**Absence.** A file whose `EventPayloads` doesn't declare code `0x0A` was written before this event existed: its settings are *unknown*, not defaults.
+
+### 4.5 Cheat Code — code `0x0B`
+
+The GameShark cheats in effect, one event per code. Events are fixed-size, so a cheat with several codes is several events sharing one `cheatIndex`. Cheats change the game's memory, so a replay has to apply the same ones.
+
+Payload size: **14 bytes.**
+
+| Offset | Size | Type | Field | Notes |
+| --: | --: | --- | --- | --- |
+| 0x00 | 4 | `i32` | `frame` | The first frame (same counter as `InputFrame.frame`) this code is in effect from. `0` for every code that was already applied when the match started. |
+| 0x04 | 2 | `u16` | `cheatIndex` | Groups the codes of one cheat: they share an index, which counts up from `0` in the order the cheats were applied. `0xFFFF` is the "no cheats" marker, below. |
+| 0x06 | 4 | `u32` | `address` | The code's address word as handed to the core, with the GameShark code type in the top byte. |
+| 0x0A | 4 | `u32` | `value` | The code's value word as handed to the core. For a cheat with a user-selected option, the option is already combined into the value, so a reader doesn't need the option tables. |
+
+**Reconstructing the active list.** Group the `CheatCode` events by `frame`. The list in effect at frame `F` is the group with the greatest `frame` that is less than or equal to `F`, replacing any earlier group completely, rather than adding to it. Within a group, apply the codes in stream order (conditional GameShark codes act on the code after them, so order matters), and use `cheatIndex` to tell where one cheat ends and the next begins. A group that consists of one event with `cheatIndex == 0xFFFF` (`address` and `value` zero) means *no cheats from this frame on*.
+
+- **No cheats:** no `CheatCode` events at all, in a file whose `EventPayloads` declares code `0x0B`. Every file from a writer that supports this event declares it, with or without cheats.
+- **Unknown:** a file that doesn't declare code `0x0B` predates cheat recording. Its cheats are unknown.
+- **Changes mid-match:** the format supports them (a new group at the frame of the change), but **the current writer records only the cheats in effect when the match starts**, all with `frame` `0`. Cheats changed from the cheat dialog while a match is running are not recorded. A reader must still handle later groups and the `0xFFFF` marker, so files from a writer that adds this later need no new reader.
+
+Cheats are recorded as applied to the core, not as the player's cheat list: a cheat that is enabled but skipped (for example one with a missing option) isn't applied and isn't recorded. The GameShark-button state isn't recorded either; synced netplay doesn't allow pressing it.
 
 ## 5. `smash64` game-family extension events
 
@@ -209,11 +250,11 @@ Each entry:
 | +0x00 | 1 | `u8` | `code` | The event command code this entry describes. |
 | +0x01 | 2 | `u16` | `size` | That event's payload size, in bytes. |
 
-A file with `gameFamily` empty declares only the three core codes (`MatchStart`, `InputFrame`, `MatchEnd`). A `smash64` file declares those three plus the five below. **A parser must always read an event's size from that file's own `EventPayloads` event, never hardcode it, and must always read `count` itself rather than assuming a fixed number of entries** — this is exactly why a reader that doesn't recognize a `gameFamily` (or an older reader facing a newer family version's appended fields) can still parse the rest of a file correctly.
+A file with `gameFamily` empty declares only the five core codes (`MatchStart`, `InputFrame`, `MatchEnd`, `SessionSettings`, `CheatCode`). A `smash64` file declares those five plus the five below. **A parser must always read an event's size from that file's own `EventPayloads` event, never hardcode it, and must always read `count` itself rather than assuming a fixed number of entries** — this is exactly why a reader that doesn't recognize a `gameFamily` (or an older reader facing a newer family version's appended fields) can still parse the rest of a file correctly.
 
 ### 5.1 Match Settings — code `0x08`
 
-Written exactly once, immediately after `MatchStart`. Everything Smash-specific and static for the whole match. `characterId`, `costumeId`, `teamColor` and `portTeam` come from the per-port slot data the character-select screen fills in before the match, so they're valid even when this event is written during the pre-match countdown. `portHandicap` and `portCpuLevel` come from the spawned fighter instead: if a port's character hasn't spawned yet when this is captured, those two are left at `0` rather than the real value, and a reader can't distinguish "genuinely 0" from "not available yet" for them alone.
+Written exactly once, after `MatchStart` and its `SessionSettings`/`CheatCode` events (§4.4, §4.5), before any per-frame event. Everything Smash-specific and static for the whole match. `characterId`, `costumeId`, `teamColor` and `portTeam` come from the per-port slot data the character-select screen fills in before the match, so they're valid even when this event is written during the pre-match countdown. `portHandicap` and `portCpuLevel` come from the spawned fighter instead: if a port's character hasn't spawned yet when this is captured, those two are left at `0` rather than the real value, and a reader can't distinguish "genuinely 0" from "not available yet" for them alone.
 
 Payload size: **76 bytes** (75 in `familyVersion` 1, which lacks `teamAttack`).
 
@@ -470,6 +511,13 @@ Two independent mechanisms:
 
 Within a game family, every change to the event definitions, whether a new event type or a new trailing field, bumps `familyVersion`. Fields added after a family's version `1` are marked in the layout tables with the version that added them.
 
+The core events follow the same two rules, but have no version number of their own: core events are not part of any game family, so `familyVersion` (which is `0` for a file with no `gameFamily`) doesn't track them, and adding one is not a breaking header or framing change, so `FileHeader.version` stays `6`. A reader tells which core events a file has from that file's `EventPayloads` event.
+
+Core event history, all within container version `6`:
+
+- `SessionSettings` (§4.4) and `CheatCode` (§4.5) were added as new event types. Older version `6` files don't declare them; a reader treats their settings and cheats as unknown (not as defaults, and not as "no cheats").
+- `playerNames` and the other string fields are specified as UTF-8 (§7), and the writer now guarantees it; older files may hold invalid UTF-8 or a name cut mid-character.
+
 ## 7. Byte order and encoding
 
 Everything in this file — the header and every (decompressed) event payload — is **little-endian**. Values are read directly from emulated memory via `DebugMemRead8/16/32` (which already normalize to host byte order) and written to disk as raw native-layout structs on little-endian host platforms.
@@ -479,6 +527,8 @@ Every event payload has a fixed size, with no padding and no bitfields: the layo
 Floats are IEEE-754 single precision (32-bit), stored as the exact bit pattern the game itself holds in memory — reinterpret the 4 bytes as a `float`/`f32`, don't scale or convert.
 
 Strings (`playerNames` in `MatchStart`, `goodName`/`gameFamily`/`clientName` in the header) are fixed-width byte arrays, NUL-padded, **not necessarily NUL-terminated** if the value fills the full field width — always read up to the declared field width and trim trailing NULs, never scan for a terminator past the field boundary.
+
+**Every string field is UTF-8**, including `playerNames`, which can hold any Unicode text (non-ASCII names are expected). `gameFamily` is plain ASCII, which is also valid UTF-8. A field that is too long is cut at a character boundary, so it always decodes cleanly, and the writer replaces any byte of its source text that is not valid UTF-8 with `_`. Decode the bytes before the first NUL (or the whole field if it has none) as UTF-8.
 
 ## 8. Reference tables
 
@@ -932,6 +982,6 @@ All other bits are currently always `0`, reserved for hazards not yet tracked (Z
 - **No live reading.** The file is written only at match end, so nothing can read a match in progress (spectating, stream overlays), and a crash leaves no file. `.slp` supports live reading (§2.2). Adding it would mean writing events as they happen with the header's length fields left at `0` until the end; dropping compression, or flushing the deflate stream periodically so a reader can decompress what is already written; and adding an end-of-frame marker event. A crash would then leave a truncated file, so readers would need rules for handling one.
 - **RNG seed timing relative to frame `0` is not pinned down.** `MatchSettings`, and its `rngSeed`, may be captured during the pre-match countdown (§5.1), but `InputFrame` events start only once the match is ongoing. If the RNG advances during those unrecorded frames, replaying from the seed alone may not reproduce the match. `.slp` avoids this by recording the seed at the start of every frame.
 - **No attacker attribution.** `StateFrame` (§5.2) does not record who last hit a fighter or with which move, so damage and KOs can't be credited to an attacker. `.slp` records both (Last Hit By, Last Hitting Attack ID).
-- **No stable player identity, and no stated name encoding.** `playerNames` (§4.1) holds a display name only, with no persistent ID like Slippi's connect code, and its character encoding is not yet specified.
+- **No stable player identity.** `playerNames` (§4.1) holds a display name only (UTF-8, §7), with no persistent ID like Slippi's connect code.
 - **Only processed inputs are recorded.** `InputFrame` (§4.2) carries the processed buttons and stick position; physical button state and raw stick values, which `.slp` also records, are not captured.
 - **Netplay lag and rollback corrections are not recorded.** Each frame reflects the game's final, canonical state, not necessarily what a player experienced.
