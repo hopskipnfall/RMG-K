@@ -242,8 +242,25 @@ int main(int argc, char **argv)
     // unless RMG_ALLOW_WAYLAND is set to 1, which'll allow wayland
     // as qt platform, so users can experiment with the
     // wayland support themselves
+    //
+    // The headless .rmgr export (--export-rmgr-output) never shows
+    // a window, so it uses Qt's "offscreen" platform instead and
+    // works without a display (unless the user chose a platform).
+    bool headlessExport = false;
+    for (int i = 1; i < argc; i++)
+    {
+        const std::string argument = argv[i];
+        if (argument == "--export-rmgr-output" || argument.rfind("--export-rmgr-output=", 0) == 0)
+        {
+            headlessExport = true;
+        }
+    }
     const char* allow_wayland = std::getenv("RMG_ALLOW_WAYLAND");
-    if (allow_wayland == nullptr ||
+    if (headlessExport)
+    {
+        setenv("QT_QPA_PLATFORM", "offscreen", 0);
+    }
+    else if (allow_wayland == nullptr ||
         std::string(allow_wayland) != "1")
     {
         setenv("QT_QPA_PLATFORM", "xcb", 1);
@@ -423,10 +440,10 @@ int main(int argc, char **argv)
     // .rmgr-only export request from an MP4 export request.
     if (parser.isSet(exportRmgrOutputOption))
     {
-#if defined(_WIN32) && defined(NETPLAY)
+#if defined(NETPLAY)
         return KailleraExport::RunReplayFileExportFromCommandLine(parser);
 #else
-        std::cerr << "Replay file export is only supported on Windows" << std::endl;
+        std::cerr << "Replay file export needs a NETPLAY build" << std::endl;
         return 1;
 #endif
     }

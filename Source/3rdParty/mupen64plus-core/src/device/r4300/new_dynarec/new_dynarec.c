@@ -8945,6 +8945,25 @@ static void pagespan_ds(void)
   load_regs_bt(regs[0].regmap,regs[0].is32,regs[0].dirty,start+4);
 }
 
+#if !defined(WIN32)
+/* mprotect() needs a page-aligned start. extra_memory is only 4096-aligned,
+   which is not enough on hosts with larger pages (16K on Raspberry Pi 5,
+   64K on some ARM64 kernels): the call used to fail with EINVAL, leaving the
+   cache non-executable and crashing on the first jump into it. Widen the
+   range to whole pages instead. */
+#include <unistd.h>
+static void make_cache_executable(void)
+{
+  uintptr_t page=(uintptr_t)sysconf(_SC_PAGESIZE);
+  uintptr_t start=(uintptr_t)g_dev.r4300.extra_memory;
+  uintptr_t end=start+(1<<TARGET_SIZE_2);
+  start&=~(page-1);
+  end=(end+page-1)&~(page-1);
+  if(mprotect((void*)start,end-start,PROT_READ|PROT_WRITE|PROT_EXEC)!=0)
+    DebugMessage(M64MSG_ERROR, "mprotect() of the dynarec cache failed");
+}
+#endif
+
 /**** Recompiler ****/
 void new_dynarec_init(void)
 {
@@ -8986,8 +9005,7 @@ void new_dynarec_init(void)
   assert(base_addr_rx!=(void*)-1);
   close(fd);
 #elif CACHE_ADDR==FIXED_CACHE_ADDR
-  mprotect ((u_char *)g_dev.r4300.extra_memory, 1<<TARGET_SIZE_2,
-            PROT_READ | PROT_WRITE | PROT_EXEC);
+  make_cache_executable();
   base_addr = g_dev.r4300.extra_memory;
   base_addr_rx = base_addr;
 #else /*DYNAMIC_CACHE_ADDR*/
@@ -8998,8 +9016,7 @@ void new_dynarec_init(void)
   base_addr_rx = base_addr;
 #endif
 #elif NEW_DYNAREC == NEW_DYNAREC_ARM
-  mprotect ((u_char *)g_dev.r4300.extra_memory, 1<<TARGET_SIZE_2,
-            PROT_READ | PROT_WRITE | PROT_EXEC);
+  make_cache_executable();
   base_addr = g_dev.r4300.extra_memory;
   base_addr_rx = base_addr;
 #else
@@ -9008,8 +9025,7 @@ void new_dynarec_init(void)
   VirtualProtect((void*)g_dev.r4300.extra_memory, 33554432, PAGE_EXECUTE_READWRITE, &dummy);
   base_addr = base_addr_rx = (void*)g_dev.r4300.extra_memory;
 #else
-  mprotect ((u_char *)g_dev.r4300.extra_memory, 1<<TARGET_SIZE_2,
-            PROT_READ | PROT_WRITE | PROT_EXEC);
+  make_cache_executable();
   base_addr = g_dev.r4300.extra_memory;
   base_addr_rx = base_addr;
 #endif

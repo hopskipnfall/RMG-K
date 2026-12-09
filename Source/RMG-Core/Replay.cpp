@@ -16,6 +16,7 @@
 #include "RomSettings.hpp"
 #include "Cheats.hpp"
 #include "Version.hpp"
+#include "m64p/Api.hpp"
 #ifdef RMGK_HAVE_P2P_TRANSPORT
 #include "kailleraclient.h"
 #endif
@@ -1226,6 +1227,19 @@ void RecordFrame(const ReplayMemory::MatchInfo& matchInfo)
 
 namespace Replay
 {
+CORE_EXPORT bool HookCoreLibrary(void* coreLibraryHandle)
+{
+    // The input plugin reads its controller profiles through RMG-Core's
+    // settings (m64p::Config), so that needs to be pointed at this core too.
+    const m64p_dynlib_handle handle = static_cast<m64p_dynlib_handle>(coreLibraryHandle);
+    return m64p::Core.Hook(handle) && m64p::Config.Hook(handle);
+}
+
+CORE_EXPORT bool IsCoreLibraryHooked(void)
+{
+    return m64p::Core.IsHooked();
+}
+
 CORE_EXPORT bool IsSupportedGoodName(const std::string& goodName)
 {
     return DetermineRomVariant(goodName) != ReplayMemory::RomVariant::Unknown;

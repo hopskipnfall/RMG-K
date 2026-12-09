@@ -33,6 +33,14 @@ namespace Replay
 // recognized builds.
 bool IsSupportedGoodName(const std::string& goodName);
 
+// For a headless exporter that drives its own mupen64plus-core instance
+// rather than going through Emulation.cpp: points RMG-Core's core API
+// wrapper (which ReplayMemory reads emulated memory through) at that
+// library. Exported here because the wrapper object itself isn't exported
+// from RMG-Core on every platform.
+bool HookCoreLibrary(void* coreLibraryHandle);
+bool IsCoreLibraryHooked(void);
+
 // Call once, right after CoreStartEmulation registers the frame callback.
 // Determines whether to arm the per-match state machine driven by
 // OnFrame(): uses SetEnabledOverride()'s value if one was set since the
