@@ -114,6 +114,22 @@ constexpr int KREC_HEADER_FLAGS_OFFSET = 131;
 constexpr unsigned char KREC_HEADER_FLAG_ROM_SETTINGS = 0x01;
 void recordingSetRomSettings(const std::string& romSettings);
 
+// The cheats a lobby capture's match runs with (RMG-Core's
+// CoreSerializeNetplayCheats() bytes), or empty for none. When it has any,
+// recordingOpen() writes one KREC_CHEATS_RECORD before the first input, in the
+// local file only.
+//
+// A 0x19 record is u8 0x19, u32 length, then exactly those bytes. From the
+// record's position on (the input record that follows it is the first one it
+// applies to) exactly these cheats are on, replacing whatever was on before;
+// a payload serializing an empty list turns every cheat off. A file may hold
+// any number of them, anywhere between its input records and after any 0x16 to
+// 0x18 records. A file without one keeps whatever cheats its player started
+// the session with (none, for a replay). Readers before cheats stop at the
+// record, so they play a match that relied on its cheats without them.
+constexpr unsigned char KREC_CHEATS_RECORD = 0x19;
+void recordingSetCheats(const std::string& cheats);
+
 // Register a sink for replay bytes (header + every flushed record), independent
 // of local file saving. Pass nullptr to clear. Set/clear only while emulation
 // is stopped; the sink is invoked on the emulation thread during play.
@@ -275,6 +291,20 @@ bool playbackIsStream();
 // a port change record (see recordingQueuePortChange) or a seek changes them.
 // The names are also copied into recording_player_names.
 void setPlaybackPortNamesCallback(std::function<void(const char (*names)[32])> callback);
+
+// Called with each KREC_CHEATS_RECORD payload of a loaded .krec (not of a
+// stream) when playback reaches its position, on the thread that reads the
+// input records, before the input record that follows it is returned. After a
+// seek (playbackSeekToFrame) it gets the payload in effect at the target, or
+// an empty string when no record is in effect yet. Never called for a file
+// without any such record.
+void setPlaybackCheatsCallback(std::function<void(const std::string& payload)> callback);
+
+// Whether a loaded .krec holds any KREC_CHEATS_RECORD, and if so the payload
+// in effect as input record `record` is read (empty before the first one).
+// Lets a player turn on the cheats of record 0 before the game boots, as a
+// live match does, instead of at its first input.
+bool playbackCheatsAt(int record, std::string& payload);
 
 } // namespace n02
 

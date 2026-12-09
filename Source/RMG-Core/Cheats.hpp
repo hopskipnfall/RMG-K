@@ -14,6 +14,8 @@
 #include <vector>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <utility>
 
 struct CoreCheatCode
 {
@@ -160,6 +162,36 @@ bool CoreDeserializeNetplayCheats(const std::string& data, std::vector<CoreCheat
 
 // attempts to apply the enabled netplay cheats
 bool CoreApplyNetplayCheats(void);
+
+// attempts to retrieve the netplay cheats set with CoreSetNetplayCheats
+const std::vector<CoreCheat>& CoreGetNetplayCheats(void);
+
+// the (address, value) code pairs a netplay cheat adds to the core, with its
+// chosen option filled in; false for a cheat that adds none (no codes, or an
+// option it needs that is missing or doesn't fit), which CoreApplyNetplayCheats
+// leaves out as well
+bool CoreGetNetplayCheatCodes(const CoreCheat& cheat, std::vector<std::pair<uint32_t, int32_t>>& codes);
+
+// What it takes to switch cheats on and off in some core: Add adds a cheat
+// turned on, or replaces the codes of one of that name and turns it on, and
+// Disable turns one off.
+struct CoreCheatSink
+{
+    std::function<bool(const std::string& name, const std::vector<std::pair<uint32_t, int32_t>>& codes)> Add;
+    std::function<bool(const std::string& name)> Disable;
+};
+
+// makes exactly `wanted` the cheats that are on, in a core where `active` are
+// on now, and leaves `active` as what is on afterwards. Cheats that are on
+// and unchanged are left alone. False if the sink failed or a cheat was left
+// out (see CoreGetNetplayCheatCodes) for any of them; the rest is done.
+bool CoreSwitchCheats(const std::vector<CoreCheat>& wanted, std::vector<CoreCheat>& active, const CoreCheatSink& sink);
+
+// makes the cheats of a serialized list (CoreSerializeNetplayCheats, a krec's
+// 0x19 record) exactly the ones that are on in the running core, whatever
+// cheats were on before, those of CoreApplyNetplayCheats included. The list
+// is applied as is, so an empty one turns every cheat off.
+bool CoreApplyReplayCheats(const std::string& data);
 
 // attemps to press the gameshark button
 bool CorePressGamesharkButton(bool enabled);
