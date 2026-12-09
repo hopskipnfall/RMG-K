@@ -11,6 +11,9 @@
 #include <RMG-Core/Callback.hpp>
 #include <RMG-Core/Directories.hpp>
 #include <RMG-Core/File.hpp>
+#include <RMG-Core/GameOptions.hpp>
+#include <RMG-Core/NetplaySave.hpp>
+#include <RMG-Core/RomSettings.hpp>
 
 #include <cstdio>
 #include <filesystem>
@@ -294,6 +297,86 @@ static bool runReplayFileExport(ReplayFileExportOptions& options, std::string* e
     }
 
     emulator.applyDeterministicSettings();
+
+    // Same as KrecMp4Export.cpp: replay from the session's own save data,
+    // the host's ROM settings and the game options the match was played
+    // with. Without them the game can take a different path through the
+    // menus (e.g. vanilla SSB64's unlocked characters come from the save),
+    // the inputs stop lining up and the recorded matches are wrong.
+
+    // A match that started from save data has to replay from it too.
+    {
+        CoreNetplaySaveData saveData;
+        if (!krecData.saveData.empty() &&
+            !CoreDeserializeNetplaySaveData(krecData.saveData, saveData))
+        {
+            shutdownGuard();
+            if (errorMessage != nullptr)
+            {
+                *errorMessage = "The replay's save data is damaged";
+            }
+            return false;
+        }
+        std::vector<std::vector<uint8_t>> kinds(saveData.Kinds.begin(), saveData.Kinds.end());
+        if (!emulator.setSaveData(kinds))
+        {
+            shutdownGuard();
+            if (errorMessage != nullptr)
+            {
+                *errorMessage = "Failed to set the replay's save data";
+            }
+            return false;
+        }
+    }
+
+    // On the host's per-game ROM settings, when the match ran on those.
+    if (!krecData.romSettings.empty())
+    {
+        CoreNetplayRomSettings romSettings;
+        if (!CoreDeserializeNetplayRomSettings(krecData.romSettings, romSettings) ||
+            !emulator.setRomSettings(romSettings.SaveType, romSettings.DisableExtraMem, romSettings.TransferPak,
+                                     romSettings.CountPerOp, romSettings.SiDMADuration))
+        {
+            shutdownGuard();
+            if (errorMessage != nullptr)
+            {
+                *errorMessage = "Failed to set the replay's ROM settings";
+            }
+            return false;
+        }
+    }
+
+    // And with the game options it was played with.
+    {
+        CoreNetplayGameOptions gameOptions;
+        if (!krecData.gameOptions.empty() &&
+            !CoreDeserializeNetplayGameOptions(krecData.gameOptions, gameOptions))
+        {
+            shutdownGuard();
+            if (errorMessage != nullptr)
+            {
+                *errorMessage = "The replay's game options are damaged";
+            }
+            return false;
+        }
+        std::vector<std::pair<uint32_t, std::vector<uint8_t>>> patches;
+        for (const CoreNetplayGameOption& option : gameOptions.Options)
+        {
+            for (const CoreGameOptionPatch& patch : option.Patches)
+            {
+                patches.emplace_back(patch.Offset, patch.Bytes);
+            }
+        }
+        if (!emulator.patchRom(patches))
+        {
+            shutdownGuard();
+            if (errorMessage != nullptr)
+            {
+                *errorMessage = "The replay's game options don't fit this ROM";
+            }
+            return false;
+        }
+    }
 
     // Gives RMG-Core's own m64p::Core wrapper (which ReplayMemory.cpp reads
     // emulated memory through) working function pointers into the SAME
