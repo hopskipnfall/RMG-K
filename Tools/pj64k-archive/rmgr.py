@@ -24,6 +24,7 @@ EV_ITEM = 0x06
 EV_HAZARD = 0x07
 EV_SETTINGS = 0x08
 EV_RESULT = 0x09
+EV_RNG_SEED = 0x0C
 
 
 class RmgrError(Exception):
@@ -138,6 +139,7 @@ class Match:
         self.final_frame = None
         self.end_reason = None
         self.placements = None          # per-port stocks remaining
+        self.rng_seeds = []             # (frame, seed) from RngSeed events, familyVersion 3+
         self.unknown_events = {}        # code -> count
 
     @property
@@ -266,6 +268,16 @@ def parse(data, path=None):
                 s["port_team"] = list(ev[pos + 0x14:pos + 0x18])
             if size >= 0x24:
                 s["rng_seed"] = unpack_from("<i", ev, pos + 0x20)[0]
+            # familyVersion 3+: the seed a replayer must load. None when the
+            # file predates it or the recorder couldn't capture it.
+            s["scene_seed"] = None
+            s["scene_seed_draws"] = None
+            s["scene_seed_prev"] = None
+            if size >= 0x51 and ev[pos + 0x50]:
+                s["scene_seed"] = unpack_from("<i", ev, pos + 0x4C)[0]
+                if size >= 0x57:
+                    s["scene_seed_draws"] = unpack_from("<H", ev, pos + 0x51)[0]
+                    s["scene_seed_prev"] = unpack_from("<i", ev, pos + 0x53)[0]
             m.settings = s
         elif code == EV_ITEM:
             m.item_events += 1
@@ -279,6 +291,8 @@ def parse(data, path=None):
                     m.items_per_frame_max = cur_items
         elif code == EV_MATCH_END and size >= 5:
             m.final_frame, m.end_reason = unpack_from("<iB", ev, pos)
+        elif code == EV_RNG_SEED and size >= 8:
+            m.rng_seeds.append(unpack_from("<ii", ev, pos))
         elif code == EV_RESULT and size >= 4:
             m.placements = list(unpack_from("<4b", ev, pos))
         elif code not in (EV_PAYLOADS, EV_HAZARD, EV_MATCH_START):

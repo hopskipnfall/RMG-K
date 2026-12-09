@@ -312,12 +312,12 @@ uint32_t ResolvePlayerStruct(uint32_t matchInfoPtr, int port)
 // shared stream, not scoped per-mechanic. Never explicitly reset at match
 // start; keeps advancing continuously from power-on, including once per
 // frame per active player slot while sitting on the character-select
-// screen. Captured once, at match start: sufficient for deterministic
-// replay when the exact same recorded inputs are replayed against a
-// from-seed re-simulation (the game's own logic reproduces the same RNG
-// draws at the same points given the same seed and inputs) - it does NOT
-// make a `.rmgr` file's *recorded* state fields independently reproducible
-// without re-simulating.
+// screen. When the VS battle scene loads, stage setup draws from it (on
+// Dream Land: Whispy's wind and blink waits, plus the background-actor
+// spawner) before the recorder can look, so the value read when a file is
+// opened (MatchInfo::rngSeed) is route-dependent and cannot re-simulate the
+// match. The value a replayer needs is the one at the screen switch to
+// kVsBattleScreenId, which Replay.cpp captures as the "scene seed".
 // RegionAddrs::rngSeed
 
 // Remix settings (Toggles.asm). Every setting - gameplay, stage, music,
@@ -383,7 +383,17 @@ void SetRomVariant(RomVariant variant)
 
 bool IsInVsMatchScreen(void)
 {
-    return m64p::Core.DebugMemRead8(Addrs().currentScreen) == 0x16;
+    return ReadCurrentScreen() == kVsBattleScreenId;
+}
+
+uint8_t ReadCurrentScreen(void)
+{
+    return m64p::Core.DebugMemRead8(Addrs().currentScreen);
+}
+
+int32_t ReadRngSeed(void)
+{
+    return static_cast<int32_t>(m64p::Core.DebugMemRead32(Addrs().rngSeed));
 }
 
 // See ADDR_SALTY_RUNBACK's own doc comment for what this flag is. Callers
@@ -433,7 +443,7 @@ MatchInfo ReadMatchInfo(void)
     info.teamsEnabled        = m64p::Core.DebugMemRead8(matchInfoPtr + MI_TEAMS_ENABLED) != 0;
     info.handicapMode        = m64p::Core.DebugMemRead8(matchInfoPtr + MI_HANDICAP_MODE);
     info.teamAttack          = m64p::Core.DebugMemRead8(matchInfoPtr + MI_TEAM_ATTACK) != 0;
-    info.rngSeed             = static_cast<int32_t>(m64p::Core.DebugMemRead32(Addrs().rngSeed));
+    info.rngSeed             = ReadRngSeed();
     return info;
 }
 

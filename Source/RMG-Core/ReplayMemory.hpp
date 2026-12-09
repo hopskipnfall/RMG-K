@@ -147,11 +147,11 @@ struct MatchInfo
     bool     teamsEnabled;
     bool     teamAttack;       // friendly fire; only applies when teamsEnabled
     uint8_t  handicapMode;     // 0 off, 1 on, 2 auto
-    // sSYUtilsRandomSeed, captured once at match start - see ADDR_RNG_SEED
-    // in the .cpp for the full determinism story. Sufficient for
-    // deterministic replay when paired with this match's recorded inputs;
-    // does NOT make already-recorded state fields independently derivable
-    // without re-simulating.
+    // sSYUtilsRandomSeed as of whenever the recorder opened the file - after
+    // stage setup may already have drawn from it, so NOT enough to
+    // re-simulate the match. The seed a replayer needs is the scene seed
+    // (Replay.cpp, captured at the VS battle screen switch); see
+    // docs/RMGR_SPEC.md section 5.1.
     int32_t  rngSeed;
 };
 
@@ -225,6 +225,18 @@ void SetRomVariant(RomVariant variant);
 
 // current_screen == 0x16 ("in a VS match")
 bool IsInVsMatchScreen(void);
+
+// SCKind id of the VS battle scene (nSCKindVSBattle in the decomp, 0x16 on
+// US and JP; Smash Remix's Global.screen.VS_BATTLE is the same value).
+constexpr uint8_t kVsBattleScreenId = 0x16;
+
+// The raw current-screen byte (gSCManagerSceneData.scene_curr).
+uint8_t ReadCurrentScreen(void);
+
+// sSYUtilsRandomSeed right now. See ReadMatchInfo()'s rngSeed and
+// docs/RMGR_SPEC.md section 5.1 for why the value captured with the rest of
+// the match info is not the one a replayer needs.
+int32_t ReadRngSeed(void);
 
 // Smash Remix's "Salty Runback" feature (always false on other variants) - see the .cpp's own doc comment
 // (on ADDR_SALTY_RUNBACK and this function) for exactly what's confirmed,
