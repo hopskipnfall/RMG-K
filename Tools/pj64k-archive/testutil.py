@@ -9,23 +9,37 @@ SIZES = {0x02: 132, 0x03: 9, 0x04: 71, 0x05: 5, 0x08: 76, 0x09: 4}
 def build_rmgr(frames=7200, stage=6, game_type=2, stock_setting=3, item_frequency=0,
                time_limit=3, characters=(1, 2), hit_every=100, end_reason=1,
                good_name="Nintendo All-Star! Dairantou Smash Brothers (J) [!]",
-               slot_types=None, neutral=False, extra_event=False):
+               slot_types=None, neutral=False, extra_event=False,
+               scene_seed=None, scene_seed_valid=True, scene_seed_draws=3, scene_seed_prev=None):
+    """scene_seed=None writes a familyVersion 2 style 76-byte MatchSettings;
+    an int writes the 87-byte familyVersion 3 layout (valid flag per
+    scene_seed_valid)."""
     ports = list(range(len(characters)))
     slot_types = slot_types or [0 if p in ports else 2 for p in range(4)]
     chars4 = list(characters) + [28] * (4 - len(characters))
     ev = bytearray()
     sizes = dict(SIZES)
+    settings_size = 76 if scene_seed is None else 87
+    sizes[0x08] = settings_size
+    if scene_seed is not None:
+        sizes[0x0C] = 8  # RngSeed (familyVersion 3)
     if extra_event:
         sizes[0x20] = 6
     ev += bytes([0x01, len(sizes)])
     for code, size in sizes.items():
         ev += struct.pack("<BH", code, size)
     ev += bytes([0x02]) + b"\0" * 128 + bytes(slot_types)
-    settings = bytearray(76)
+    settings = bytearray(settings_size)
     settings[0:8] = bytes([stage, game_type, stock_setting, time_limit, 100,
                            item_frequency, 0, 0])
     settings[8:12] = bytes(chars4)
     settings[0x14:0x18] = bytes([0, 1, 2, 3])
+    struct.pack_into("<i", settings, 0x20, 12345)
+    if scene_seed is not None:
+        struct.pack_into("<i", settings, 0x4C, scene_seed)
+        settings[0x50] = 1 if scene_seed_valid else 0
+        struct.pack_into("<H", settings, 0x51, scene_seed_draws)
+        struct.pack_into("<i", settings, 0x53, scene_seed if scene_seed_prev is None else scene_seed_prev)
     ev += bytes([0x08]) + bytes(settings)
     damage = {p: 0 for p in ports}
     stocks = {p: stock_setting for p in ports}
@@ -57,6 +71,8 @@ def build_rmgr(frames=7200, stage=6, game_type=2, stock_setting=3, item_frequenc
             struct.pack_into("<b", st, 0x20, stocks[p])
             struct.pack_into("<H", st, 0x24, hurt[p])
             ev += bytes([0x04]) + bytes(st)
+        if scene_seed is not None and f in (0, 5):
+            ev += bytes([0x0C]) + struct.pack("<ii", f, 1000 + f)
         for p in ports:
             if hurt[p]:
                 hurt[p] -= 1
@@ -68,7 +84,7 @@ def build_rmgr(frames=7200, stage=6, game_type=2, stock_setting=3, item_frequenc
     hdr = bytearray(136)
     hdr[0:4] = b"RMGR"
     hdr[4] = 6
-    struct.pack_into("<H", hdr, 5, 2)
+    struct.pack_into("<H", hdr, 5, 2 if scene_seed is None else 3)
     hdr[8:8 + 7] = b"smash64"
     name = good_name.encode()
     hdr[0x18:0x18 + len(name)] = name

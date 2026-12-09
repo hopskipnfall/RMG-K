@@ -29,6 +29,23 @@ BAD_CHEATS = sorted(glob.glob(os.path.join(SAMPLES, "251001203505-pj64k-68dd11e9
 
 
 class SyntheticReaderTests(unittest.TestCase):
+    def test_scene_seed(self):
+        m = rmgr.parse(build_rmgr(frames=10, scene_seed=-1234567))
+        self.assertEqual(m.settings["rng_seed"], 12345)
+        self.assertEqual(m.settings["scene_seed"], -1234567)
+        self.assertEqual(m.settings["scene_seed_draws"], 3)
+        self.assertEqual(m.settings["scene_seed_prev"], -1234567)
+        self.assertEqual(m.rng_seeds, [(0, 1000), (5, 1005)])
+        self.assertEqual(m.header.family_version, 3)
+        # Flag clear: the field is present but unknown.
+        m = rmgr.parse(build_rmgr(frames=10, scene_seed=99, scene_seed_valid=False))
+        self.assertIsNone(m.settings["scene_seed"])
+        # Older files (76-byte MatchSettings) still parse and have no scene seed.
+        m = rmgr.parse(build_rmgr(frames=10))
+        self.assertEqual(m.settings["rng_seed"], 12345)
+        self.assertIsNone(m.settings["scene_seed"])
+        self.assertEqual(m.rng_seeds, [])
+
     def test_reads_settings_and_state(self):
         m = rmgr.parse(build_rmgr(frames=300, characters=(1, 2)))
         self.assertEqual(m.header.version, 6)

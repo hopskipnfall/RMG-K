@@ -102,6 +102,7 @@ enum class EventCode : uint8_t
     StageHazardUpdate = 0x07,
     MatchSettings     = 0x08,
     MatchResult       = 0x09,
+    RngSeed           = 0x0C,
 };
 
 // Core event, code 0x02. Written exactly once, immediately after
@@ -253,8 +254,29 @@ struct MatchSettingsEvent
     uint8_t yoshiIslandCloudAnims;
     // Added in smash64 familyVersion 2.
     uint8_t teamAttack;        // 0 off, 1 on; only applies when teamsEnabled
+    // Added in smash64 familyVersion 3. sSYUtilsRandomSeed on the frame the
+    // current screen switched to the VS battle scene, before stage setup
+    // draws from it. This (not rngSeed) is what a replayer must load.
+    // Meaningful only when sceneSeedValid is 1. See docs/RMGR_SPEC.md 5.1.
+    int32_t sceneSeed;
+    uint8_t sceneSeedValid;    // 1 captured at the screen switch and verified, 0 unknown (the three fields are then 0)
+    // Number of RNG draws between sceneSeed and rngSeed (rngSeed ==
+    // sceneSeed stepped this many times through the LCG): the stage-setup
+    // draws, plus any since. Found by stepping up to kSceneSeedMaxDraws; if
+    // rngSeed isn't reachable, sceneSeed is not trusted and sceneSeedValid is 0.
+    uint16_t sceneSeedDraws;
+    // sSYUtilsRandomSeed on the last frame callback BEFORE the switch (the
+    // last callback on the previous screen). Equal to sceneSeed whenever no
+    // draw fell between the two callbacks; kept as a cross-check.
+    int32_t sceneSeedPrev;
 };
-static_assert(sizeof(MatchSettingsEvent) == 76, "MatchSettingsEvent must be 76 bytes");
+static_assert(sizeof(MatchSettingsEvent) == 87, "MatchSettingsEvent must be 87 bytes");
+static_assert(offsetof(MatchSettingsEvent, rngSeed) == 0x20, "MatchSettingsEvent::rngSeed must be at 0x20");
+static_assert(offsetof(MatchSettingsEvent, teamAttack) == 0x4B, "MatchSettingsEvent::teamAttack must be at 0x4B");
+static_assert(offsetof(MatchSettingsEvent, sceneSeed) == 0x4C, "MatchSettingsEvent::sceneSeed must be at 0x4C");
+static_assert(offsetof(MatchSettingsEvent, sceneSeedValid) == 0x50, "MatchSettingsEvent::sceneSeedValid must be at 0x50");
+static_assert(offsetof(MatchSettingsEvent, sceneSeedDraws) == 0x51, "MatchSettingsEvent::sceneSeedDraws must be at 0x51");
+static_assert(offsetof(MatchSettingsEvent, sceneSeedPrev) == 0x53, "MatchSettingsEvent::sceneSeedPrev must be at 0x53");
 
 // smash64 extension event, code 0x04. State-side data, captured after that
 // frame's physics/collision resolution - the resulting state. One event per
@@ -339,6 +361,18 @@ struct StageHazardUpdateEvent
 };
 static_assert(sizeof(StageHazardUpdateEvent) == 5, "StageHazardUpdateEvent must be 5 bytes");
 
+// smash64 extension event, code 0x0C (added in familyVersion 3). The
+// game's RNG seed (sSYUtilsRandomSeed) as of that frame's state read, written
+// only on frames where it differs from the previous frame's value, plus
+// always on the match's first recorded frame. The number of draws between
+// two events can be recovered by stepping the LCG (docs/RMGR_SPEC.md 5.6).
+struct RngSeedEvent
+{
+    int32_t frame;
+    int32_t seed;
+};
+static_assert(sizeof(RngSeedEvent) == 8, "RngSeedEvent must be 8 bytes");
+
 constexpr uint8_t kHazardFlagWhispyBlowing      = 0x01;
 constexpr uint8_t kHazardFlagWhispyBlowingRight = 0x02;
 
@@ -363,6 +397,7 @@ enum class State
 
 State                s_State = State::Idle;
 int32_t              s_FrameNumber = 0;
+int32_t              s_LastRngSeed = 0;      // last RngSeed event's value; valid once s_FrameNumber > 0
 // Previous frame's ReplayMemory::IsSaltyRunbackActive() reading, while
 // s_State == Recording - see OnFrame()'s own doc comment on why this is
 // edge-detected (0->1 transition) rather than a level check, and why it's
@@ -456,13 +491,45 @@ constexpr const char* kSmash64Family      = "smash64";
 // change to those definitions, including a new trailing field - see
 // docs/RMGR_SPEC.md sections 3.2 and 6. A writer bugfix that changes no
 // event definition doesn't bump it; clientName identifies those files.
-constexpr uint16_t kSmash64FamilyVersion = 2;
+constexpr uint16_t kSmash64FamilyVersion = 3;
 
 // FileHeader::clientName prefix; CoreGetVersion() is appended.
 constexpr const char* kClientNamePrefix = "RMG-K ";
 
 // The ROM variant for the current session, resolved once in OnEmulationStart().
 ReplayMemory::RomVariant s_RomVariant = ReplayMemory::RomVariant::Unknown;
+
+// Scene seed tracking (MatchSettingsEvent::sceneSeed). s_PrevScreen is the
+// current-screen byte seen on the previous frame callback, or -1 before the
+// first one. When it changes from anything else to the VS battle screen,
+// sSYUtilsRandomSeed is read and held as the pending scene seed for the
+// match that is about to start. Stage setup hasn't run at that point, so the
+// value is independent of how the player got there. It is consumed (cleared)
+// when a file opens and whenever the match ends or the screen leaves VS, so a
+// match that begins without a fresh switch gets "unknown": recording enabled
+// mid-session, or Smash Remix's Salty Runback, which rewrites the screen
+// byte from 0x16 to 0x16 and so never shows a change.
+int  s_PrevScreen = -1;
+bool s_HasPendingSceneSeed = false;
+int32_t s_PendingSceneSeed = 0;
+int32_t s_PendingSceneSeedPrev = 0; // seed at the last callback before the switch
+int32_t s_PrevCallbackSeed = 0;     // seed read on the previous callback
+
+// SSB64's RNG step (sySetRandomSeed/syUtilsRandom: seed = seed * 214013 + 2531011, mod 2^32).
+constexpr uint32_t kSceneSeedMaxDraws = 256;
+int StepsToReachSeed(int32_t from, int32_t to)
+{
+    uint32_t v = static_cast<uint32_t>(from);
+    for (uint32_t n = 0; n <= kSceneSeedMaxDraws; n++)
+    {
+        if (v == static_cast<uint32_t>(to))
+        {
+            return static_cast<int>(n);
+        }
+        v = v * 214013u + 2531011u;
+    }
+    return -1;
+}
 
 // Whether `goodName` is one of the recognized smash64-family builds, and
 // which. Returns Unknown for any unrecognized ROM (core-only recording).
@@ -613,7 +680,7 @@ void WriteEvent(EventCode code, const T& payload)
 // payload size of every other event code THIS file uses, so a parser
 // reading an unfamiliar/old-version file can skip unknown or resized events
 // instead of breaking. Declares only the 5 core codes for a core-only
-// (unrecognized game) recording; declares all 10 for a smash64 recording -
+// (unrecognized game) recording; declares all 11 for a smash64 recording -
 // see docs/RMGR_SPEC.md section 5.0.
 void WriteEventPayloadsEvent(bool familyRecognized)
 {
@@ -638,6 +705,7 @@ void WriteEventPayloadsEvent(bool familyRecognized)
         {EventCode::StageHazardUpdate, static_cast<uint16_t>(sizeof(StageHazardUpdateEvent))},
         {EventCode::MatchSettings,     static_cast<uint16_t>(sizeof(MatchSettingsEvent))},
         {EventCode::MatchResult,       static_cast<uint16_t>(sizeof(MatchResultEvent))},
+        {EventCode::RngSeed,           static_cast<uint16_t>(sizeof(RngSeedEvent))},
     };
     constexpr size_t kCoreCount    = sizeof(kCoreSizes) / sizeof(kCoreSizes[0]);
     constexpr size_t kSmash64Count = sizeof(kSmash64Sizes) / sizeof(kSmash64Sizes[0]);
@@ -985,6 +1053,31 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
         settingsEvent.handicapMode      = matchInfo.handicapMode;
         settingsEvent.teamAttack        = matchInfo.teamAttack ? 1 : 0;
         settingsEvent.rngSeed           = matchInfo.rngSeed;
+        if (s_HasPendingSceneSeed)
+        {
+            // Self-check: the live seed must be reachable from the scene seed
+            // in a handful of draws (stage setup and the countdown). If not,
+            // the capture was stale or wrong, so say "unknown" instead.
+            const int draws = StepsToReachSeed(s_PendingSceneSeed, matchInfo.rngSeed);
+            if (draws >= 0)
+            {
+                settingsEvent.sceneSeed      = s_PendingSceneSeed;
+                settingsEvent.sceneSeedValid = 1;
+                settingsEvent.sceneSeedDraws = static_cast<uint16_t>(draws);
+                settingsEvent.sceneSeedPrev  = s_PendingSceneSeedPrev;
+                if (s_PendingSceneSeedPrev != s_PendingSceneSeed)
+                {
+                    CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+                        "Replay: scene seed differs from the previous callback's seed (a draw fell between them)");
+                }
+            }
+            else
+            {
+                CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+                    "Replay: scene seed does not lead to the match's seed within 256 draws, recording it as unknown");
+            }
+        }
+        s_HasPendingSceneSeed = false; // one match per screen switch
 
         ReplayMemory::RemixSettings remixSettings = ReplayMemory::ReadRemixSettings();
         settingsEvent.hitstun               = remixSettings.hitstun;
@@ -1100,6 +1193,8 @@ void CompressAndWriteFile(std::vector<uint8_t> eventBuffer, FileHeader header, s
 
 void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo)
 {
+    // Whatever comes next (a Salty Runback, say) did not pass through a screen switch.
+    s_HasPendingSceneSeed = false;
     if (!s_HasPendingRecording)
     {
         return;
@@ -1133,6 +1228,8 @@ void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo)
 
 void RecordFrame(const ReplayMemory::MatchInfo& matchInfo)
 {
+    // Read at the same point as the StateFrame data below.
+    const int32_t rngSeedNow = ReplayMemory::ReadRngSeed();
     for (int port = 0; port < 4; port++)
     {
         ReplayMemory::PortMatchInfo portInfo = ReplayMemory::ReadPortMatchInfo(matchInfo.matchInfoPtr, port);
@@ -1193,6 +1290,15 @@ void RecordFrame(const ReplayMemory::MatchInfo& matchInfo)
 
     if (s_FamilyRecognized)
     {
+        if (s_FrameNumber == 0 || rngSeedNow != s_LastRngSeed)
+        {
+            RngSeedEvent seedEvent{};
+            seedEvent.frame = s_FrameNumber;
+            seedEvent.seed  = rngSeedNow;
+            WriteEvent(EventCode::RngSeed, seedEvent);
+            s_LastRngSeed = rngSeedNow;
+        }
+
         // One ItemUpdate per currently-live Item/Weapon GObj - after every
         // seated port's InputFrame/StateFrame pair, same as the per-port
         // events above. Zero events written when the list is empty this
@@ -1312,6 +1418,9 @@ CORE_EXPORT void OnEmulationStart(void)
         ReplayMemory::SetRomVariant(ReplayMemory::RomVariant::Unknown);
     }
 
+    s_PrevScreen = -1;
+    s_HasPendingSceneSeed = false;
+
     s_State = enabled ? State::WaitingForMatch : State::Idle;
     if (enabled)
     {
@@ -1398,7 +1507,24 @@ CORE_EXPORT void OnFrame(void)
         return;
     }
 
-    if (!ReplayMemory::IsInVsMatchScreen())
+    // Track the screen on every callback, recording or not, so the seed is
+    // taken on the exact callback where the VS battle scene is entered.
+    const int screen = ReplayMemory::ReadCurrentScreen();
+    if (screen == ReplayMemory::kVsBattleScreenId && s_PrevScreen != -1 &&
+        s_PrevScreen != ReplayMemory::kVsBattleScreenId)
+    {
+        s_PendingSceneSeed = ReplayMemory::ReadRngSeed();
+        s_PendingSceneSeedPrev = s_PrevCallbackSeed;
+        s_HasPendingSceneSeed = true;
+    }
+    else if (screen != ReplayMemory::kVsBattleScreenId)
+    {
+        s_HasPendingSceneSeed = false;
+    }
+    s_PrevScreen = screen;
+    s_PrevCallbackSeed = ReplayMemory::ReadRngSeed();
+
+    if (screen != ReplayMemory::kVsBattleScreenId)
     {
         if (s_State == State::Recording)
         {
