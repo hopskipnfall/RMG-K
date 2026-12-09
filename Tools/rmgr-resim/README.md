@@ -55,3 +55,17 @@ scripts). `--sram blank` gives the plain blank.
 - A further periodic, gameplay-invisible RNG consumer fires at different frames in
   the two routes (match 2: 4 steps at frame 6576 instead of 2 steps at 6615),
   shifting the seed stream; gameplay diverges at frame 8751.
+
+## Results across the session (scene-entry seed, no state copying)
+
+Each match was started from a different route (the krec's match-1 route, so the game arrives with a different history and seed), then given the recorded settings, the seed the game held on the first callback on the battle scene, and the inputs the control run's game received. Compared on every frame and every StateFrame field, against the control run and against the live `.rmgr`.
+
+- Identical to both the control run and the live `.rmgr` for the whole match: matches 3, 5, 6, 8-19, 23, 26-29, 31.
+- Identical to the control run for the whole match, and differing from the live `.rmgr` on exactly one frame, where the control run also differs from the live file (the live recording's InputFrame/StateFrame did not match what the game received on that frame): match 1 (frame 2771; the next frame's x is off by 1.0), 2 (2474), 4 (2120), 7 (10869), 20 (7156), 21 (151), 22 (8119), 25 (8121), 30 (1119).
+- Match 24 (19004 frames) did not finish in time and is not reported.
+- Match 1 is also reproduced after playing a second match first (`--route-open 2`): the same single blip frame.
+- Link (character 5) is in matches 7, 9 and 23; none diverges beyond a blip.
+- State-copy variant (Whispy and background-actor timers copied at frame 0, recorded seed at the capture point): fixes match 2 completely but diverges in many other matches (Whispy or action fields), so the copied state is incomplete. Capturing the seed at scene entry is the variant that works.
+- Without the seed (a different route's natural seed), every match diverges in Dream Land's wind within about 1000-2200 frames.
+
+Two harness notes: per-port `team`/`team_color` in the `.rmgr` are not the game's own values outside team battles, so the harness does not write them then; and the recorded `rngSeed` is the seed after stage init, not before.

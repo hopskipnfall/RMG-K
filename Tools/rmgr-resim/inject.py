@@ -48,8 +48,9 @@ def poke_settings(mem, mp, s):
         base = mp + ssb.MI_PORT_BASE + port * ssb.MI_PORT_STRIDE
         mem.w8(base + ssb.PORT_CHAR, s["characters"][port])
         mem.w8(base + ssb.PORT_COSTUME, s["costumes"][port])
-        mem.w8(base + ssb.PORT_TEAM, s["port_team"][port])
-        mem.w8(base + ssb.PORT_TEAM_COLOR, s["team_color"][port])
+        if s["teams"]:  # outside team battles the recorded per-port team values are not the game's own (see README)
+            mem.w8(base + ssb.PORT_TEAM, s["port_team"][port])
+            mem.w8(base + ssb.PORT_TEAM_COLOR, s["team_color"][port])
 
 
 def main():
@@ -114,7 +115,7 @@ def main():
                 direct[port] = pack(b, sx, sy)
 
     def finish(match):
-        if st["result"]:
+        if st["result"] or not st["injected"]:  # ignore route matches played before the target
             return
         i = args.tag
         match["natural_seed"] = st["natural_seed"]
@@ -151,6 +152,9 @@ def main():
                     st["scene_natural"] = mem.r32(ssb.RNG_SEED)
                     mem.w32(ssb.RNG_SEED, args.scene_seed & 0xFFFFFFFF)
                     st["scene_cb"] = st["n"]
+                    mi0 = ssb.read_match_info(mem)  # stale block from the previous match: poke early so stage/fighter init sees it
+                    if mi0 is not None and not args.no_settings:
+                        poke_settings(mem, mi0["ptr"], s)
         st["pscr"] = scr
         # the recorder's capture point: first VS-match-screen callback with status 0/1
         if (rec.state == "waiting" and mem.r8(ssb.CURRENT_SCREEN) == ssb.SCREEN_VS_MATCH):
