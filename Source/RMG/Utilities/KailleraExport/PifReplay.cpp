@@ -1,8 +1,13 @@
 #include "PifReplay.hpp"
 
 #include <RMG-Core/Cheats.hpp>
+#include "ReplayHook.hpp"
 
+#include <array>
 #include <cstring>
+#include <map>
+#include <string>
+#include <vector>
 
 namespace KailleraExport
 {
@@ -25,6 +30,30 @@ static int s_CachedNumPlayers = 0;
 static EmulatorProxy* s_Emulator = nullptr;
 static size_t s_NextCheatChange = 0;
 static std::vector<CoreCheat> s_ActiveCheats;
+// the codes each cheat in s_ActiveCheats was last added with, by name
+static std::map<std::string, std::vector<std::pair<uint32_t, int32_t>>> s_ActiveCheatCodes;
+
+// Tells the .rmgr writer which cheats are on: they go straight to this
+// export's own core, so RMG-Core's own cheat list never sees them.
+static void PublishActiveCheats()
+{
+    std::vector<std::array<uint32_t, 3>> codes;
+    uint32_t cheatIndex = 0;
+    for (const CoreCheat& cheat : s_ActiveCheats)
+    {
+        auto it = s_ActiveCheatCodes.find(cheat.Name);
+        if (it == s_ActiveCheatCodes.end())
+        {
+            continue;
+        }
+        for (const auto& [address, value] : it->second)
+        {
+            codes.push_back({cheatIndex, address, static_cast<uint32_t>(value)});
+        }
+        cheatIndex++;
+    }
+    ReplaySetAppliedCheatsOverride(codes);
+}
 
 // Switches to the cheats of every cheat record at or before input record
 // `record` that hasn't been switched to yet, in order.
@@ -38,7 +67,12 @@ static void ApplyCheatChanges(int record)
     CoreCheatSink sink;
     sink.Add = [](const std::string& name, const std::vector<std::pair<uint32_t, int32_t>>& codes)
     {
-        return s_Emulator->addCheat(name, codes);
+        if (!s_Emulator->addCheat(name, codes))
+        {
+            return false;
+        }
+        s_ActiveCheatCodes[name] = codes;
+        return true;
     };
     sink.Disable = [](const std::string& name)
     {
@@ -54,6 +88,7 @@ static void ApplyCheatChanges(int record)
             CoreSwitchCheats(wanted, s_ActiveCheats, sink);
         }
         s_NextCheatChange++;
+        PublishActiveCheats();
     }
 }
 
@@ -63,6 +98,7 @@ void InitializePifReplay(const KrecData* krecData, EmulatorProxy* emulator)
     s_Emulator = emulator;
     s_NextCheatChange = 0;
     s_ActiveCheats.clear();
+    s_ActiveCheatCodes.clear();
     ApplyCheatChanges(0);
     s_InputFrameIndex = 0;
     s_SyncedThisFrame = false;

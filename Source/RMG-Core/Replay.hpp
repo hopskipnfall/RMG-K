@@ -13,6 +13,9 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
+
+#include "Cheats.hpp"
 
 // New, independent per-match ".rmgr" replay recorder. Entirely separate
 // from Source/n02's .krec format - does not read, write, or otherwise
@@ -104,6 +107,13 @@ void SetOutputPathOverride(const std::string& path);
 // through to recording_player_names, and a stale override can never leak
 // into an unrelated later session.
 void SetPlayerNamesOverride(const std::array<std::string, 4>& names);
+
+// Override for the cheats recorded as in effect (CheatCode events), for a
+// headless export: its cheats are applied straight to its own core, so
+// RMG-Core's own list (CoreGetAppliedCheatCodes) knows nothing of them. Call
+// it whenever the export switches cheats; an empty list means none. Cleared
+// at OnEmulationStop().
+void SetAppliedCheatsOverride(const std::vector<CoreAppliedCheatCode>& codes);
 
 // Per-session override for how OpenNewFile() derives recordedAtEpochMillis,
 // for headless/offline .krec export tooling. Without this, OpenNewFile()

@@ -193,7 +193,8 @@ class ConvertTests(unittest.TestCase):
         self.assertEqual(meta["frames"], 3)
 
     def test_cheat_record_position(self):
-        # P2 sends a one-cheat list on frames 1-3, then clears at frame 5
+        # P2 sends a one-cheat list on frames 1-3, then an empty list at
+        # frame 5, which leaves the cheat on (no record)
         recs = [inp(block(), block()),
                 inp(block(), sync_block(0, 0, 0x800A28F7, 0xFF)),
                 inp(block(), sync_block(0, 1, 0, 0)),
@@ -204,13 +205,13 @@ class ConvertTests(unittest.TestCase):
         krec, meta = self.convert(recs)
         _, out = split_krec(krec)
         types = [t for t, _ in out]
-        self.assertEqual(types, [0x18, 0x12, 0x12, 0x12, 0x12, 0x19, 0x12, 0x12, 0x19, 0x12])
+        self.assertEqual(types, [0x18, 0x12, 0x12, 0x12, 0x12, 0x19, 0x12, 0x12, 0x12])
         self.assertEqual(out[5][1], C.serialize_netplay_cheats([("cheat 0", [(0x800A28F7, 0xFF)])]))
-        self.assertEqual(out[8][1], GOLDEN_EMPTY)
         self.assertEqual(meta["cheat_port"], 2)
         tl = meta["timeline"]
-        self.assertEqual([(t["first_frame"], t["last_frame"], t["record_position"]) for t in tl],
-                         [(1, 3, 4), (5, 5, 6)])
+        self.assertEqual([(t["first_frame"], t["last_frame"], t["applied"]) for t in tl],
+                         [(1, 3, True), (5, 5, False)])
+        self.assertEqual(tl[0]["record_position"], 4)
 
     def test_empty_list_with_nothing_on_is_not_written(self):
         krec, meta = self.convert([inp(block(), sync_block(0, 0, 0, 0x00FF0000)), inp(block(), block())])
@@ -344,11 +345,12 @@ class SampleTests(unittest.TestCase):
     def test_cheat_timeline_68dd11e90102(self):
         _, manifest, _ = self.results["68dd11e90102.krec"]
         tl = [t for t in manifest["cheats"]["timeline"] if t["applied"]]
-        self.assertEqual(len(tl), 2)
+        self.assertEqual(len(tl), 1)
         self.assertEqual((tl[0]["first_frame"], tl[0]["last_frame"]), (439, 445))
         self.assertEqual(tl[0]["cheats"], [{"name": "cheat 0", "codes": [
             "810A28F8 0FF0", "800A28F7 00FF", "800A2CCB 0002", "800A2CCF 0003", "800A2CE4 0000"]}])
-        self.assertEqual((tl[1]["first_frame"], tl[1]["last_frame"], tl[1]["cheats"]), (579, 579, []))
+        ignored = [t for t in manifest["cheats"]["timeline"] if not t["applied"]]
+        self.assertEqual([(t["first_frame"], t["cheats"]) for t in ignored], [(9, []), (579, [])])
         # the records sit right after the last frame of each transmission
         _, recs = split_krec(read(self.results["68dd11e90102.krec"][0]))
         seen, positions = 0, []
@@ -357,10 +359,9 @@ class SampleTests(unittest.TestCase):
                 seen += 1
             elif t == 0x19:
                 positions.append((seen, p))
-        self.assertEqual([s for s, _ in positions], [446, 580])
+        self.assertEqual([s for s, _ in positions], [446])
         self.assertEqual(positions[0][1], C.serialize_netplay_cheats([("cheat 0", [
             (0x810A28F8, 0x0FF0), (0x800A28F7, 0x00FF), (0x800A2CCB, 2), (0x800A2CCF, 3), (0x800A2CE4, 0)])]))
-        self.assertEqual(positions[1][1], GOLDEN_EMPTY)
 
     def test_interrupted_transmission(self):
         _, manifest, _ = self.results["68dd2ae40303.krec"]
