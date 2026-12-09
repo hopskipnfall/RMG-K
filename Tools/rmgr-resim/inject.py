@@ -163,9 +163,14 @@ def main():
         elif st["injected"]:
             feed(0)
 
+    seed_rows = []
+    if args.seedtrace:
+        e.enable_seed_trace(seed_rows, lambda: st["n"])
     e.set_frame_callback(cb)
     e.unlimited_speed()
     e.execute()
+    if args.seedtrace:
+        json.dump(seed_rows, open(args.seedtrace, "w"))
     out = st["result"] or {"tag": args.tag, "summary": "match did not finish", "natural_seed": st["natural_seed"]}
     out["elapsed_s"] = round(time.time() - st["t"], 1)
     if args.trace:

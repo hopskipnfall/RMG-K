@@ -26,6 +26,7 @@ def add_common_args(ap):
     ap.add_argument("--sram", default=os.path.join(HERE, "unlock_all.sram"),
                     help="starting SRAM image, or 'blank'. The default is a formatted save with Item Switch "
                          "unlocked, which the recorded sessions' menu inputs need (savedata.py)")
+    ap.add_argument("--seedtrace", help="log (callback, pc, ra) of every seed write here (json); needs a DEBUGGER core and --cpu 0")
     ap.add_argument("--trace", help="write a per-callback trace of the stage timers (json) here")
     ap.add_argument("--verbose", action="store_true")
 

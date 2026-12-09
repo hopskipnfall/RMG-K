@@ -105,6 +105,37 @@ class Emu:
         self.core.CoreDoCommand(4, C.sizeof(s), C.byref(s))  # M64CMD_ROM_GET_SETTINGS
         return {f[0]: getattr(s, f[0]) for f in S._fields_}
 
+    def enable_seed_trace(self, rows, tick, addr=0x0003BD50):
+        """Needs a DEBUGGER=1 core and the pure interpreter (--cpu 0). Appends
+        (tick(), pc, ra) for every game write to the RNG seed."""
+        class BP(C.Structure):
+            _fields_ = [("address", C.c_uint32), ("endaddr", C.c_uint32), ("flags", C.c_uint)]
+        c = self.core
+        h = C.c_void_p()
+        c.ConfigOpenSection(b"Core", C.byref(h))
+        self._set(h, "EnableDebugger", True)
+        c.DebugGetCPUDataPtr.restype = C.c_void_p
+        c.DebugBreakpointCommand.argtypes = [C.c_int, C.c_uint, C.c_void_p]
+
+        def init():
+            print("debugger init", flush=True)
+            bp = BP(addr, addr + 3, 0x01 | 0x04)  # ENABLED | WRITE
+            self._bp = bp
+            c.DebugBreakpointCommand(2, 0, C.byref(bp))  # M64P_BKP_CMD_ADD_STRUCT
+            c.DebugSetRunState(2)  # RUNNING
+
+        def update(pc):
+            regs = c.DebugGetCPUDataPtr(2)  # M64P_CPU_REG_REG: 32 x int64
+            ra = C.c_int64.from_address(regs + 31 * 8).value & 0xFFFFFFFF
+            rows.append((tick(), pc, ra))
+            c.DebugSetRunState(2)
+
+        self._dbg_init = C.CFUNCTYPE(None)(init)
+        self._dbg_upd = C.CFUNCTYPE(None, C.c_uint)(update)
+        self._dbg_vi = C.CFUNCTYPE(None)(lambda: None)
+        r = c.DebugSetCallbacks(self._dbg_init, self._dbg_upd, self._dbg_vi)
+        assert r == 0, "DebugSetCallbacks %d" % r
+
     class _SaveData(C.Structure):
         _fields_ = [("data", C.c_void_p * 3), ("size", C.c_int * 3), ("generation", C.c_uint)]
 

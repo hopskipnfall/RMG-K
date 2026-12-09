@@ -97,9 +97,15 @@ def main():
         if st["n"] >= args.max_frames or rr.rr_finished and C.c_int.in_dll(rr, "rr_finished").value:
             e.stop()
 
+    seed_rows = []
+    if args.seedtrace:
+        e.enable_seed_trace(seed_rows, lambda: st["n"])
     e.set_frame_callback(cb)
     e.unlimited_speed()
     print("exec", e.execute(), flush=True)
+    if args.seedtrace:
+        import json as _j
+        _j.dump(seed_rows, open(args.seedtrace, "w"))
     if args.trace:
         import json
         json.dump(st.get("trace", {}), open(args.trace, "w"))
