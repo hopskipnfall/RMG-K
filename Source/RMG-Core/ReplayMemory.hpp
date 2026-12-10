@@ -257,6 +257,26 @@ PortMatchInfo ReadPortMatchInfo(uint32_t matchInfoPtr, int port);
 // currently seated in a live match.
 PortPlayerState ReadPortPlayerState(uint32_t matchInfoPtr, int port);
 
+// Raw device controller state read from gSYControllerDevices[port]
+// (SYController: button_hold, stick_range.x, stick_range.y). Unlike
+// PortPlayerState's FTStruct->input.pl, this is updated every frame even
+// while fighters are control-locked (countdown and frame 0) or paused
+// (game_status 2 and 3), and has no R->A|Z expansion or +-80 stick clamp.
+struct ControllerInput
+{
+    uint16_t buttons;
+    int8_t   stickX;
+    int8_t   stickY;
+};
+
+// Reads gSYControllerDevices[port] (raw device state consumed on this frame)
+// for any port 0-3 (seated or unseated, human or CPU).
+ControllerInput ReadControllerDevice(int port);
+
+// Reads sIFCommonBattlePausePlayer (0-3): the controller port that initiated
+// and controls the active pause.
+uint8_t ReadPausingPort(void);
+
 // Walks the Item list (gGCCommonLinks[4]) and the Weapon list
 // (gGCCommonLinks[5]) - two separate fixed-address GObj linked lists,
 // independent of MatchInfo - and returns every live, non-held entry found

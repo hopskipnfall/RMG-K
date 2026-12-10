@@ -55,10 +55,10 @@ A file *additionally* contains a **game-family extension** event set when `FileH
 | Byte order | Big-endian | Little-endian | Matches the host platforms; structs are written as-is |
 | Scope | Melee only | Any N64 title: core events always, game-family extension events when the game is recognized | One format across N64 games |
 | Versioning | One major.minor.build version in Game Start covers every field | A container version, a version per game family's extension spec, and the writer's name and version | The container, a family's game data and the writer change independently, so each gets its own field |
-| Event codes | 0x35–0x41; Event Payloads begins with its own byte size (3n+1) | 0x01–0x0C; Event Payloads begins with an entry count | Arbitrary; no practical difference. A count byte allows up to 255 event types; a 3n+1 size byte caps the list at 84 |
-| Per-frame events | Frame Start, Pre-Frame, Post-Frame, Item Update, Frame Bookend | InputFrame (core); StateFrame, ItemUpdate, StageHazardUpdate (smash64); no frame start or end markers | Inputs are game-agnostic; state belongs to the game family |
+| Event codes | 0x35–0x41; Event Payloads begins with its own byte size (3n+1) | 0x01–0x0D; Event Payloads begins with an entry count | Arbitrary; no practical difference. A count byte allows up to 255 event types; a 3n+1 size byte caps the list at 84 |
+| Per-frame events | Frame Start, Pre-Frame, Post-Frame, Item Update, Frame Bookend | InputFrame (core); StateFrame, ItemUpdate, StageHazardUpdate, PauseFrame (smash64); no frame start or end markers | Inputs are game-agnostic; state and pause frames belong to the game family |
 | RNG seed | In Game Start, every Frame Start and every Pre-Frame | `sceneSeed` once in MatchSettings (taken at the switch to the battle scene), plus an `RngSeed` event (§5.6) on the first frame and on every frame where the seed changed | Writing it only when it changes keeps the size small, since the seed changes on a minority of frames. A reader recovers the draw count by stepping the LCG |
-| Inputs | Processed sticks and triggers (floats), processed and physical buttons, physical triggers, raw stick bytes | Processed buttons (u16) and stick X/Y (i8) only | Processed values are the only form available for both human and CPU ports |
+| Inputs | Processed sticks and triggers (floats), processed and physical buttons, physical triggers, raw stick bytes | Processed buttons (u16) and stick X/Y (i8) on ongoing frames (`frame >= 1`); raw device state on `frame <= 0` and `PauseFrame` | Processed values cover both human and CPU ports during play; raw device state preserves pause and pre-GO button holds |
 | Player identity | Nametag, display name, connect code, Slippi UID | A 32-byte name per port, from netplay room data | Names come from netplay room metadata, which carries no stable player ID |
 | Game end | Method (TIME!, GAME!, No Contest), LRAS initiator, placements | MatchEnd: aborted or normal; MatchResult: stocks remaining per port | Results are game-specific, so they live in the extension layer |
 | Items | Spawn ID, owner, velocity, damage, expiration timer; up to 15 per frame | GObj address (can be reused), kind, position, scale | The other fields are not yet mapped in memory |
@@ -86,7 +86,7 @@ There is no footer, no trailing metadata block, and no UBJSON/JSON wrapper of an
 | --: | --: | --- | --- | --- |
 | 0x00 | 4 | `char[4]` | `magic` | Always the ASCII bytes `R`, `M`, `G`, `R` (no NUL). |
 | 0x04 | 1 | `u8` | `version` | Container format version. `6` for everything described here. |
-| 0x05 | 2 | `u16` | `familyVersion` | Version of the `gameFamily` extension spec this file follows, e.g. `3` for the `smash64` events in §5. `0` when `gameFamily` is empty. See §3.2. |
+| 0x05 | 2 | `u16` | `familyVersion` | Version of the `gameFamily` extension spec this file follows, e.g. `4` for the `smash64` events in §5. `0` when `gameFamily` is empty. See §3.2. |
 | 0x07 | 1 | `u8` | `reserved` | Always zero. Reserved for future header fields. |
 | 0x08 | 16 | `char[16]` | `gameFamily` | NUL-padded ASCII identifier for which game-family extension event set (§5) applies, e.g. `"smash64"`. **All-zero** (empty) if the loaded ROM's game family isn't recognized by this recorder — the file is still a fully valid core-only recording in that case, just with no extension events. Truncated if longer than 16 bytes (no defined family name is expected to need that much room). |
 | 0x18 | 64 | `char[64]` | `goodName` | The recorded ROM's `GoodName` (mupen64plus-core's ROM database identity string), UTF-8, NUL-padded — not necessarily NUL-terminated if it fills the field. Truncated (at a character boundary, §7) if longer than 64 bytes. All-zero if the ROM database has no identity for the loaded ROM. |
@@ -104,7 +104,7 @@ Four header fields describe what produced a file. Each answers a different quest
 - **`goodName`** says *which exact ROM build* produced the file. `SmashRemix2.0.1` and a hypothetical `SmashRemix2.0.2` are different `goodName`s under the same `gameFamily`, because their memory layouts can differ. It never changes for a given ROM.
 - **`clientName`** says *which program and version wrote the file*, such as `RMG-K v0.9.16`. When a writer bug is fixed (for example, a field read from the wrong memory offset), readers can use `clientName` to tell affected files from fixed ones. A fix like that changes no event definition, so it doesn't bump `familyVersion`.
 
-A reader should check `gameFamily` and `familyVersion` before trusting an extension event's meaning, and can use `goodName` and `clientName` to apply build-specific rules or work around known writer bugs. Core events need none of this: they're valid to read regardless of these fields.
+A reader should check `gameFamily` and `familyVersion` before trusting an extension event's meaning — including not only appended fields and new event codes, but also domain changes to existing events such as `smash64` `familyVersion` 4's negative countdown frames (§4.2, §6) — and can use `goodName` and `clientName` to apply build-specific rules or work around known writer bugs. Core events in core-only files (`gameFamily` empty) need none of this: they're valid to read regardless of these fields.
 
 ### 3.3 Filename convention
 
@@ -143,7 +143,7 @@ Game-family-specific match settings (stage, character, stock count, damage ratio
 
 ### 4.2 Input Frame — code `0x03`
 
-Input-side data, captured **before** the game processes that frame's inputs. One event per seated port per frame. Uses the game's already-processed button/stick values, which is the one input representation available uniformly for **both** human and CPU-controlled ports.
+Input-side data for one simulated frame, one event per seated port per frame.
 
 Named `InputFrame` rather than "Pre-Frame" since this event has no game-family-specific counterpart to be "pre-" relative to — it's the entire core per-frame input record, full stop.
 
@@ -151,11 +151,17 @@ Payload size: **9 bytes.**
 
 | Offset | Size | Type | Field | Notes |
 | --: | --: | --- | --- | --- |
-| 0x00 | 4 | `i32` | `frame` | Frame counter, `0` at the first frame this match's recording enters the "ongoing" game state. Monotonically increasing, one recorded frame per real emulated frame. |
+| 0x00 | 4 | `i32` | `frame` | Signed frame counter, monotonically increasing, one recorded frame per emulated frame in which the simulation ran. `0` is the first frame the match enters the "ongoing" game state ("GO"). Core-only files (empty `gameFamily`) and `smash64` `familyVersion` 3 or earlier start at `0`. From `smash64` `familyVersion` 4, pre-match countdown frames before "GO" are recorded with negative indices `-N`..`-1`, counting back from `0` (paused frames do not advance this counter — see §5.7). |
 | 0x04 | 1 | `u8` | `port` | `0`-`3`. |
-| 0x05 | 2 | `u16` | `buttons` | Processed button bitmask. See §8.4. |
-| 0x07 | 1 | `i8` | `stickX` | Processed stick X, signed. |
-| 0x08 | 1 | `i8` | `stickY` | Processed stick Y, signed. |
+| 0x05 | 2 | `u16` | `buttons` | Button bitmask. See §8.4 and the source distinction below. |
+| 0x07 | 1 | `i8` | `stickX` | Stick X, signed. |
+| 0x08 | 1 | `i8` | `stickY` | Stick Y, signed. |
+
+**Countdown frame numbering (`smash64` `familyVersion` 4).** `N` is not a fixed constant: a full vanilla VS countdown is roughly 390 frames (90 entry frames plus 300 countdown frames), while Smash Remix, Sudden Death, or mid-countdown recording starts produce different counts. Recording begins at the first `game_status == 0` frame the recorder sees (once seated fighters exist); **readers must not assume any particular value of `N`**. Because the recorder only learns `N` when `game_status` transitions to `1` ("GO"), it buffers countdown frames in memory and renumbers them `-N`..`-1` at GO. If a match aborts before GO ever arrives, the `M` recorded countdown frames are numbered `-M`..`-1` and `MatchEnd.finalFrame` is `-1` (§4.3).
+
+**Raw device state vs. processed fighter inputs (`smash64`).** Ongoing frames (`frame >= 1`, and `frame == 0` in `familyVersion` 3 and earlier) read `FTStruct->input.pl`, the game's processed fighter input struct — the one representation available uniformly for both human and CPU ports. For human ports (`ftMainProcUpdateInterrupt`, `src/ft/ftmain.c`), `input.pl` differs from raw controller state (`gSYControllerDevices[port]`): holding `R` (`0x0010`) also sets `A|Z` (`0x8000 | 0x2000`), and `stickX`/`stickY` are clamped to `[-80, +80]` (and halved if the anti-piracy `LBBACKUP_ERROR_HALFSTICKRANGE` flag is set). For CPU ports, `input.pl` carries the AI's synthesized inputs (`ftComputerProcessAll`).
+
+Through the entire pre-match countdown (`frame < 0`) **and on frame `0` itself**, however, every fighter is control-locked (`fp->is_control_disable == TRUE` from `ftParamLockPlayerControl`, `src/ft/ftmanager.c`), so `FTStruct->input.pl` is never updated and reads all zeros. On frame `0` ("GO"), `ftMainProcUpdateInterrupt` (GObj link `3`, priority `5`) executes *before* `ifCommonCountdownThread` (link `11`, priority `5`, ordered after link `3` by `gcLinkGObjProcess`) calls `ifCommonAnnounceGoSetStatus()` to unlock control and set `game_status = 1`. Consequently, in `smash64` `familyVersion` 4, `InputFrame` for `frame <= 0` (countdown `-N`..`-1` and GO frame `0`) records raw device state from `gSYControllerDevices[port]` (`button_hold`, `stick_range.x`, `stick_range.y` — the same source and timing as `PauseFrame`, §5.7, without `R`→`A|Z` expansion or `±80` clamping) so that button holds across GO (notably START held through frames `-1` and `0` into frame `1`, which must not trigger a pause on frame `1`) preserve exact edge detection during re-simulation. **Transition warning (`0`→`1`):** because frame `0` is raw device state and frame `1` is processed `FTStruct->input.pl`, press-edge analysis across `0`→`1` can observe a synthetic `A`/`Z` press (raw `R` on frame `0` becoming processed `R|A|Z` on frame `1`) and a stick step down to `±80` if the stick exceeded `±80` on frame `0`.
 
 ### 4.3 Match End — code `0x05`
 
@@ -165,8 +171,8 @@ Payload size: **5 bytes.**
 
 | Offset | Size | Type | Field | Notes |
 | --: | --: | --- | --- | --- |
-| 0x00 | 4 | `i32` | `finalFrame` | The last `frame` value seen in any `InputFrame` event this match — total recorded match length. |
-| 0x04 | 1 | `u8` | `endReason` | `0` aborted (match reset, or the emulator/process stopped mid-match — these two causes are not currently distinguished), `1` normal end. |
+| 0x00 | 4 | `i32` | `finalFrame` | The last ongoing `frame` (`>= 0`) recorded for this match (the ongoing-frame count minus 1, even if no `InputFrame` was written on that frame), or `-1` if the match ended/aborted before reaching frame `0` ("GO") — unaffected by negative countdown frames or `PauseFrame` events. (Writers before `smash64` `familyVersion` 4 wrote `0` when zero frames were recorded.) |
+| 0x04 | 1 | `u8` | `endReason` | `0` aborted (match reset, screen exit, or the emulator/process stopped mid-match — these causes are not currently distinguished), `1` normal end. |
 
 Final per-port results (e.g. Smash's stocks-remaining placements) are not a universal concept across N64 titles and are **not** part of this event — see `MatchResult` (§5.5) for the `smash64` extension equivalent.
 
@@ -203,7 +209,7 @@ Payload size: **14 bytes.**
 | 0x06 | 4 | `u32` | `address` | The code's address word as handed to the core, with the GameShark code type in the top byte. |
 | 0x0A | 4 | `u32` | `value` | The code's value word as handed to the core. For a cheat with a user-selected option, the option is already combined into the value, so a reader doesn't need the option tables. |
 
-**Reconstructing the active list.** Group the `CheatCode` events by `frame`. The list in effect at frame `F` is the group with the greatest `frame` that is less than or equal to `F`, replacing any earlier group completely, rather than adding to it. Within a group, apply the codes in stream order (conditional GameShark codes act on the code after them, so order matters), and use `cheatIndex` to tell where one cheat ends and the next begins. A group that consists of one event with `cheatIndex == 0xFFFF` (`address` and `value` zero) means *no cheats from this frame on*.
+**Reconstructing the active list.** Group the `CheatCode` events by `frame`. The list in effect at frame `F` is the group with the greatest `frame` that is less than or equal to `F` — or, if `F` precedes every group (for example, negative countdown frames when the earliest group has `frame == 0`), the earliest group — replacing any earlier group completely, rather than adding to it. Within a group, apply the codes in stream order (conditional GameShark codes act on the code after them, so order matters), and use `cheatIndex` to tell where one cheat ends and the next begins. A group that consists of one event with `cheatIndex == 0xFFFF` (`address` and `value` zero) means *no cheats from this frame on*.
 
 - **No cheats:** no `CheatCode` events at all, in a file whose `EventPayloads` declares code `0x0B`. Every file from a writer that supports this event declares it, with or without cheats.
 - **Unknown:** a file that doesn't declare code `0x0B` predates cheat recording. Its cheats are unknown.
@@ -213,7 +219,7 @@ Cheats are recorded as applied to the core, not as the player's cheat list: a ch
 
 ## 5. `smash64` game-family extension events
 
-Present only when `FileHeader.gameFamily == "smash64"`. The events below are `smash64` family version `3` (`FileHeader.familyVersion == 3`).
+Present only when `FileHeader.gameFamily == "smash64"`. The events below are `smash64` family version `4` (`FileHeader.familyVersion == 4`). Readers must also accept earlier versions (including `familyVersion` 3, which has no negative countdown frames and no `PauseFrame` events); see §6.
 
 **Recognized builds.** All recognized builds are matched by mupen64plus-core's ROM database `GoodName` (`mupen64plus.ini`, written verbatim to `FileHeader.goodName` per §3.1):
 
@@ -250,7 +256,7 @@ Each entry:
 | +0x00 | 1 | `u8` | `code` | The event command code this entry describes. |
 | +0x01 | 2 | `u16` | `size` | That event's payload size, in bytes. |
 
-A file with `gameFamily` empty declares only the five core codes (`MatchStart`, `InputFrame`, `MatchEnd`, `SessionSettings`, `CheatCode`). A `smash64` file declares those five plus the six below (`StateFrame`, `ItemUpdate`, `StageHazardUpdate`, `MatchSettings`, `MatchResult`, and from `familyVersion` 3 `RngSeed`). **A parser must always read an event's size from that file's own `EventPayloads` event, never hardcode it, and must always read `count` itself rather than assuming a fixed number of entries** — this is exactly why a reader that doesn't recognize a `gameFamily` (or an older reader facing a newer family version's appended fields) can still parse the rest of a file correctly.
+A file with `gameFamily` empty declares only the five core codes (`MatchStart`, `InputFrame`, `MatchEnd`, `SessionSettings`, `CheatCode`). A `smash64` file declares those five plus the seven below (`StateFrame`, `ItemUpdate`, `StageHazardUpdate`, `MatchSettings`, `MatchResult`, from `familyVersion` 3 `RngSeed`, and from `familyVersion` 4 `PauseFrame`). Every `familyVersion` 4 `smash64` file declares `PauseFrame` (`0x0D`) even when no pauses occurred during the match, so a reader can distinguish "no pauses" (code `0x0D` declared, zero `PauseFrame` events) from "pauses unknown" (`familyVersion` 3 or earlier, code `0x0D` not declared). **A parser must always read an event's size from that file's own `EventPayloads` event, never hardcode it, and must always read `count` itself rather than assuming a fixed number of entries** — this is exactly why a reader that doesn't recognize a `gameFamily` (or an older reader facing a newer family version's appended fields) can still parse the rest of a file correctly.
 
 ### 5.1 Match Settings — code `0x08`
 
@@ -324,7 +330,14 @@ Payload size: **87 bytes** (76 in `familyVersion` 2, which lacks the four `scene
 
 `rngSeed` is the value at the moment the recorder opened the file, which is **not enough to re-simulate a match**. When the battle scene loads, stage setup draws from the RNG before the recorder can look. On Dream Land these draws include Whispy's wind wait, Whispy's blink wait (`grPupupuInitAll`) and the background-actor spawner's wait (`efGroundMakeAppearActor`). The recorder opens the file once `game_status` reads `0` or `1`, so whether `rngSeed` was captured before or after those draws depends on what the game was doing beforehand, and the same match can record different values. Seeding a replay with `rngSeed` therefore drifts the stage's RNG-driven events and everything downstream. The field keeps its original meaning so existing files stay interpretable.
 
-`sceneSeed` is the fix. The recorder watches the current-screen id on every frame callback (`0x800A4AD0` on US/Remix, `0x800A2A90` on JP). On the callback where it changes from any other value to the VS battle screen (`0x16`), it reads the seed. Stage setup has not run yet, the value equals the seed on the last frame of stage select, and the next draws are the stage's own initialization. To re-simulate a match, a replayer sets `sSYUtilsRandomSeed = sceneSeed` at the switch to the battle screen, then lets the game run its own stage init and feeds `InputFrame` events, plus the `SessionSettings`, `CheatCode` and `MatchSettings` configuration. It must not write the seed any later, and it must not use `rngSeed`. Verified on a real session: injecting only this seed, the recorded inputs and settings reproduced all 11681 frames of a Dream Land match exactly.
+`sceneSeed` is the fix. The recorder watches the current-screen id on every frame callback (`0x800A4AD0` on US/Remix, `0x800A2A90` on JP). On the callback where it changes from any other value to the VS battle screen (`0x16`), it reads the seed. Stage setup has not run yet, the value equals the seed on the last frame of stage select, and the next draws are the stage's own initialization. To re-simulate a match, a replayer sets `sSYUtilsRandomSeed = sceneSeed` at the switch to the battle screen, applies `SessionSettings`, `CheatCode`, and `MatchSettings`, lets the game run its own stage init, and feeds the recorded inputs in the following order:
+
+1. Feed neutral (`buttons = 0`, `stickX = 0`, `stickY = 0`) on any emulated frames before the first recorded countdown frame, then feed the countdown `InputFrame` events (`-N`..`-1`) in frame order, one emulated frame per `frame`.
+2. For each ongoing frame `F = 0, 1, ...`, feed `F`'s `InputFrame` events as one emulated frame, immediately followed by any `PauseFrame` events with `frame == F` in ascending `pauseIndex` order (`0`..`k`), each `pauseIndex` as a separate emulated frame.
+3. For any port with no record on a given frame (unseated ports on `InputFrame` frames, or a seated port missing a record), feed neutral (`buttons = 0`, `stickX = 0`, `stickY = 0`). `PauseFrame` carries records for all four ports (`0`-`3`).
+4. Note the input representation (§4.2): `InputFrame`s for `frame <= 0` and all `PauseFrame`s hold raw device state (`gSYControllerDevices[port]`), while ongoing `InputFrame`s (`frame >= 1`) hold processed `FTStruct->input.pl` values (for human ports, `R` has `A|Z` expanded alongside it and sticks are clamped to `±80`). For CPU ports on ongoing frames (`frame >= 1`), feed the controller pad as neutral (`0, 0, 0`), **not** the AI output that `InputFrame` holds — the game runs `ftComputerProcessAll` internally for fighter control and reads the pad only for pause START checks.
+
+It must not write the seed any later, and it must not use `rngSeed`. Verified on a real session: injecting only this seed, the recorded inputs and settings reproduced all 11681 frames of a Dream Land match exactly.
 
 Self-check. When the file is opened, the recorder steps `sceneSeed` through the LCG up to 256 times looking for the live seed. If it finds it, the step count is stored as `sceneSeedDraws`. If not, the capture was stale or wrong and the recorder writes `sceneSeedValid = 0` instead of a bad value. Because `rngSeed` is read at the same moment, `sceneSeedDraws` also relates an old-style `rngSeed` to `sceneSeed`: the stage-setup draws already happened by the time it was read.
 
@@ -518,7 +531,7 @@ Payload size: **4 bytes.**
 
 ### 5.6 RNG Seed — code `0x0C`
 
-Added in `familyVersion` 3. Records the game's RNG seed (`sSYUtilsRandomSeed`, §5.1) during the match, read at the same point in each frame as that frame's `StateFrame`. Written once on the match's first recorded frame, then on every frame where the seed differs from the value in the previous `RngSeed` event; frames where it did not change have no event. Written after all of a frame's `InputFrame`/`StateFrame` pairs and before its `ItemUpdate` events.
+Added in `familyVersion` 3. Records the game's RNG seed (`sSYUtilsRandomSeed`, §5.1) during the match, read at the same point in each frame as that frame's `StateFrame`. Written once on the match's first recorded frame — in `familyVersion` 4, the first countdown frame (`-N`, or `0` if recording began after the countdown); in `familyVersion` 3, frame `0` — then on every countdown or ongoing frame where the seed differs from the value in the previous `RngSeed` event; frames where it did not change have no event. Written after all of a frame's `InputFrame`/`StateFrame` pairs and before its `ItemUpdate` events. Paused frames (§5.7) neither emit `RngSeed` events nor reset the comparison baseline: the first ongoing frame after a pause compares against the last recorded `RngSeed` before the pause.
 
 Payload size: **8 bytes.**
 
@@ -531,6 +544,37 @@ The seed advances once per draw (`seed = seed * 214013 + 2531011`, mod 2^32), so
 
 Purpose: exact desync detection when re-simulating a match. The seed is a fingerprint of everything that consumed randomness, and it often diverges thousands of frames before any gameplay field does (for example the background flyers on Dream Land draw without affecting play). A replayer compares its own seed history against these events and finds the first frame where the simulation departed, rather than waiting for a visible difference.
 
+### 5.7 Pause Frame — code `0x0D`
+
+Added in `familyVersion` 4. Records controller inputs on frames while the match is paused, keeping `InputFrame.frame` strictly on match time so pauses do not shift ongoing frame indices. Old readers that do not recognize code `0x0D` skip it using the payload size declared in `EventPayloads` (§6).
+
+Payload size: **14 bytes.**
+
+| Offset | Size | Type | Field | Notes |
+| --: | --: | --- | --- | --- |
+| 0x00 | 4 | `i32` | `frame` | The last ongoing `frame` (`>= 0`) before the pause began. |
+| 0x04 | 4 | `u32` | `pauseIndex` | 0-based frame counter within this pause (`0, 1, 2, ...`), incrementing once per paused emulated frame and resetting to `0` on the next pause. |
+| 0x08 | 1 | `u8` | `port` | Controller port `0`-`3`. Written for **all 4 ports** (`0`-`3`, seated or unseated, human or CPU). |
+| 0x09 | 2 | `u16` | `buttons` | Raw device button bitmask (`gSYControllerDevices[port].button_hold`), same bit definitions as `InputFrame.buttons` (§8.4). |
+| 0x0B | 1 | `i8` | `stickX` | Raw device stick X (`gSYControllerDevices[port].stick_range.x`), signed. |
+| 0x0C | 1 | `i8` | `stickY` | Raw device stick Y (`gSYControllerDevices[port].stick_range.y`), signed. |
+| 0x0D | 1 | `u8` | `pausingPort` | Port (`0`-`3`) that initiated and controls this pause (`sIFCommonBattlePausePlayer`). Only this port can pan the pause camera, unpause, or trigger a pause-menu reset. |
+
+**All 4 ports and `pausingPort`.** Any of the 4 N64 controllers can pause a VS match — including a controller on an unseated port (`pkind == nFTPlayerKindNot`, which enters `nIFPauseKindPlayerNA`) or a pad plugged into a CPU port (`ifCommonBattleGoUpdateInterface`, `src/if/ifcommon.c`, checks `START_BUTTON` on all 4 devices). Once paused, `ifCommonBattlePauseUpdateInterface()` reads only `gSYControllerDevices[sIFCommonBattlePausePlayer]` to pan the camera, unpause, or reset. Accordingly, `PauseFrame` is emitted for **all 4 ports** (`0`-`3`) on every paused frame, in poll order (`pauseIndex` ascending; ports `0`-`3` in order within each `pauseIndex`), and carries `pausingPort` directly from `sIFCommonBattlePausePlayer` so readers do not have to infer it from button edges (which is ambiguous if another port was already holding START or was in a pause-ignoring `Sleep` state). Events are placed in the stream immediately after all events for `frame` (`InputFrame`, `StateFrame`, `RngSeed`, `ItemUpdate`, `StageHazardUpdate`) and before `frame + 1` (or `MatchEnd` if the match ends while paused).
+
+**Which frames count as paused (status edges).** Membership is defined by the `game_status` value read **after** the frame runs (when the recorder's per-frame callback fires):
+
+- **Pause entry (`pauseIndex == 0`):** The frame on which a controller taps START during `game_status == 1` (`Go`) skips `gcRunAll()` and transitions `game_status` to `2` (`Pause`) before the callback fires, so it reads back as `2` and is recorded as `pauseIndex == 0`.
+- **Paused body:** Subsequent frames while paused read back as `2` (`pauseIndex == 1, 2, ...`).
+- **Unpause START frame:** The frame on which `pausingPort` taps START during `game_status == 2` transitions `game_status` to `3` (`Unpause`) before the callback fires, so it reads back as `3` and is recorded as the next `pauseIndex`.
+- **Camera restore & resume:** For a normal pause (`nIFPauseKindDefault` / `nIFPauseKindBonus`), `sIFCommonBattlePauseCameraRestoreWait` starts at `20`, so the next 20 frames also read back as `3` and are recorded with incrementing `pauseIndex`. For `nIFPauseKindPlayerNA` (pause kind `0`: an unseated port, an out-of-bounds fighter, or other `is_menu_ignore` / `Sleep` / Bonus-CPU fall-through cases), the restore wait is `0`, so status `3` lasts **only** the unpause START frame. On the final restore frame (`wait == 0`), `ifCommonBattlePauseRestoreInterfaceAll()` sets `game_status = 1` (`Go`) and calls `gcRunAll()`, so it reads back as `1` and is recorded as ongoing frame `frame + 1` (not a `PauseFrame`).
+
+Pauses cannot occur during the pre-match countdown (`game_status == 0` runs `gcRunAll()` directly with no START check), and a pause cannot span a normal match end. A pause ends either by resuming at `frame + 1`, or prematurely via a pause-menu reset (`A+B+R+Z`, `game_status == 7`, §8.5), an emulator stop, or leaving the VS battle screen (all three finalizing the recording with `MatchEnd.endReason == 0`). Because resuming executes at least one ongoing frame before START can pause again, `(frame, pauseIndex, port)` is unique within a match.
+
+**Controller-state source and read timing.** While paused (`game_status` `2` or `3`), the engine does not call `gcRunAll()`, so fighter input structs (`FTStruct->input.pl`) remain frozen at their pre-pause values. `PauseFrame` therefore reads directly from `gSYControllerDevices[port]` (`SYController`: `button_hold`, `stick_range.x`, `stick_range.y`), which uses the same button bitmask (§8.4) and signed stick axes as `InputFrame` without fighter-level `R`→`A|Z` expansion or `±80` stick clamping. The recorder must read `gSYControllerDevices` at the value **the game consumed on that frame** (after `syControllerFuncRead()` and `ifCommonBattleUpdateInterfaceAll()` have run for that frame, and before the next frame's `syControllerUpdateGlobalData()` overwrites it); reading at the wrong phase shifts `PauseFrame` by one frame relative to `InputFrame` and breaks re-simulation.
+
+**No `StateFrame` or `RngSeed`.** Paused frames do not emit `StateFrame`, `ItemUpdate`, `StageHazardUpdate`, or `RngSeed` events. Verified against the **vanilla SSB64 decompilation** (`ssb-decomp-re`): while `game_status` is `2` (`Pause`) or `3` (`Unpause`), `ifCommonBattleUpdateInterfaceAll()` (`src/if/ifcommon.c`) skips `gcRunAll()` entirely — halting all fighter, CPU AI, item, weapon, stage-hazard, particle, and HUD update processes — and executes only `ifCommonBattlePauseUpdateInterface()` / `ifCommonBattlePauseRestoreInterfaceAll()`, `gmCameraRunFuncCamera()` (`src/gm/gmcamera.c`), `grWallpaperRunProcessAll()` (`src/gr/grwallpaper.c`), and `ifCommonSetMaxNumGObj()`, plus `syControllerFuncRead()` and `gcDrawAll()`. None of these functions, nor any display callback, calls `syUtilsRand*` or modifies `sSYUtilsRandomSeed`. Smash Remix and 19XXTE pause hooks have not been audited; if a modded build did draw from `sSYUtilsRandomSeed` while paused, those draws would show up on the next ongoing frame's `RngSeed` event (since pauses never reset the `RngSeed` comparison baseline, §5.6).
+
 ## 6. Versioning and forward compatibility
 
 Two independent mechanisms:
@@ -540,7 +584,14 @@ Two independent mechanisms:
 
 `FileHeader.version` (currently `6`) is reserved for a breaking change to the header or the overall framing itself (e.g. the header layout, or the buffered/compressed structure) — not for anything the two mechanisms above already cover, and not for tracking which game/ROM produced a file or how that recorder's understanding of it has evolved either — that's `familyVersion`, `goodName` and `clientName` (§3.2).
 
-Within a game family, every change to the event definitions, whether a new event type or a new trailing field, bumps `familyVersion`. Fields added after a family's version `1` are marked in the layout tables with the version that added them.
+Within a game family, every change to the event definitions, whether a new event type or a new trailing field, bumps `familyVersion`. Fields added after a family's version `1` are marked in the layout tables with the version that added them. Readers must remain backward-compatible with older `familyVersion` values within container version `6` (for example, a `familyVersion` 4 reader must still accept `familyVersion` 3 and earlier files).
+
+`smash64` `familyVersion` history, all within container version `6`:
+
+- **Version 1:** initial `smash64` extension events (`MatchSettings` 75 bytes; see §5.1.3 for `teamColor`/`portTeam` caveats).
+- **Version 2:** appended `teamAttack` to `MatchSettings` (76 bytes) and fixed `teamColor`/`portTeam`.
+- **Version 3:** appended `sceneSeed`, `sceneSeedValid`, `sceneSeedDraws`, and `sceneSeedPrev` to `MatchSettings` (87 bytes) and added `RngSeed` (`0x0C`, §5.6).
+- **Version 4:** added negative pre-match countdown frames (`-N`..`-1`, §4.2, §8.5; `RngSeed`'s first-recorded-frame rule moves to the first countdown frame, `InputFrame` for `frame <= 0` records raw `gSYControllerDevices`, and `MatchEnd.finalFrame` is `-1` on a pre-GO abort) and `PauseFrame` (`0x0D`, §5.7). When recording starts mid-match directly at `game_status == 1` (status `0` never seen, e.g. loading a savestate into an active match), v4 now records that first observed ongoing frame as frame `0` (whereas v3 dropped it on the open transition), shifting frame indices by 1 on that path. Readers must continue accepting version 3 (and earlier) files, which have only `frame >= 0` and no `PauseFrame` events. **Forward-compatibility caveat:** while old readers skip `PauseFrame` (`0x0D`) automatically via `EventPayloads`, negative countdown frames reuse existing event codes (`InputFrame`, `StateFrame`, `RngSeed`, `ItemUpdate`, `StageHazardUpdate`) and change their `frame` domain — old readers that assume `frame >= 0` cannot simply skip them by size and will break or shift indices. Parsers and libraries (such as `rmgr-ts`) should keep their primary `frames` array restricted to ongoing frames (`frame >= 0`) and expose countdown frames separately so `frames.length`, frame-indexed analysis modules, and derived match IDs remain unchanged across version 3 and version 4 exports.
 
 The core events follow the same two rules, but have no version number of their own: core events are not part of any game family, so `familyVersion` (which is `0` for a file with no `gameFamily`) doesn't track them, and adding one is not a breaking header or framing change, so `FileHeader.version` stays `6`. A reader tells which core events a file has from that file's `EventPayloads` event.
 
@@ -939,7 +990,15 @@ No Japanese names exist for any of the states below — like `ItemUpdate`'s `kin
 
 ### 8.5 `game_status` (internal, not directly exposed as an event field)
 
-Governs the recorder's own state machine (not written to the file directly, but explains the `frame` counter's start point and `MatchEnd.endReason`): `0` pre-match countdown, `1` ongoing (this is the only state that produces `InputFrame`/`StateFrame` events, and `frame == 0` is the first frame this state is observed), `2` paused, `5` ended.
+Governs the recorder's own state machine (not written to the file directly, but explains the `frame` counter's range, `PauseFrame` emission, and `MatchEnd.endReason`):
+
+- `0` (`nSCBattleGameStatusWait`): pre-match countdown. From `smash64` `familyVersion` 4, recording begins at the first `game_status == 0` frame the recorder sees (once seated fighters exist); these frames produce normal `InputFrame`/`StateFrame`/`RngSeed`/`ItemUpdate`/`StageHazardUpdate` events, buffered and renumbered `-N`..`-1` at GO (`-M`..`-1` if aborted before GO). `N` varies (~390 frames for a full vanilla countdown, ~90 entry + 300 countdown; loading a savestate to rewind during the countdown inflates `N` because previously buffered frames remain); readers must not assume a fixed `N`. (In `familyVersion` 3 and earlier, `game_status == 0` frames were not recorded.)
+- `1` (`nSCBattleGameStatusGo`): ongoing match. `frame == 0` is the first frame this state is observed ("GO"), and each ongoing frame advances `frame` by `1` (`0, 1, 2, ...`).
+- `2` (`nSCBattleGameStatusPause`): paused. From `smash64` `familyVersion` 4, produces `PauseFrame` events for all 4 ports (§5.7) without advancing `frame` and without `StateFrame`/`RngSeed`/`ItemUpdate`/`StageHazardUpdate`. (Skipped in `familyVersion` 3 and earlier.)
+- `3` (`nSCBattleGameStatusUnpause`): unpausing (the unpause START frame plus 20 camera-restore frames for a normal pause, or 0 extra restore frames for `nIFPauseKindPlayerNA`, while `gcRunAll()` remains halted). From `smash64` `familyVersion` 4, continues emitting `PauseFrame` events (§5.7) with `pauseIndex` incrementing until `game_status` returns to `1`.
+- `5` (`nSCBattleGameStatusEnd`): normal match end. Finalizes the recording as normal end (`MatchEnd.endReason == 1`).
+- `6` (`nSCBattleGameStatusBossDefeat`): post-end sequence following status `5` on every normal VS match end (transitions to status `7` via `ifCommonBattleBossDefeatUpdateInterface()`). Not recorded.
+- `7` (`nSCBattleGameStatusSet`): final exit transition (3 frames running `gcRunAll()` — advancing unpaused processes and potentially drawing RNG — before leaving the VS battle screen). Reached both after every normal VS match end (`5`→`6`→`7`) and directly from a pause-menu `A+B+R+Z` reset (`2`→`7`, which sets `gSCManagerSceneData.is_reset = TRUE`; the `A+B+R+Z` frame itself reads back as `7`). Neither the `A+B+R+Z` frame nor the trailing status-`7` frames are recorded; `MatchEnd.endReason` (`0` aborted vs `1` normal) is determined by `is_reset` (or screen exit / emulator stop), not by status `7` alone.
 
 ### 8.6 `ItemUpdate.linkId` and `.kind` (`smash64` family)
 
@@ -1014,5 +1073,7 @@ All other bits are currently always `0`, reserved for hazards not yet tracked (Z
 - **Seed capture can be missed.** `sceneSeed` (§5.1) needs the recorder to observe the switch to the battle screen. Matches that begin without one (recording enabled mid-session, Salty Runback) carry `sceneSeedValid == 0`, and a savestate loaded straight into the battle scene can capture a post-setup value. `rngSeed` is route-dependent and not a substitute. `.slp` avoids this by recording the seed at the start of every frame.
 - **No attacker attribution.** `StateFrame` (§5.2) does not record who last hit a fighter or with which move, so damage and KOs can't be credited to an attacker. `.slp` records both (Last Hit By, Last Hitting Attack ID).
 - **No stable player identity.** `playerNames` (§4.1) holds a display name only (UTF-8, §7), with no persistent ID like Slippi's connect code.
-- **Only processed inputs are recorded.** `InputFrame` (§4.2) carries the processed buttons and stick position; physical button state and raw stick values, which `.slp` also records, are not captured.
-- **Netplay lag and rollback corrections are not recorded.** Each frame reflects the game's final, canonical state, not necessarily what a player experienced.
+- **Only processed inputs are recorded on ongoing frames (`frame >= 1`).** For ongoing frames (`frame >= 1`), `InputFrame` (§4.2) carries the processed buttons and stick position; physical button state and raw stick values, which `.slp` also records, are not captured separately (countdown/frame-`0` `InputFrame`s and `PauseFrame`s record raw device state instead).
+- **Netplay lag and unconfirmed rollback tail.** In delay-based netplay each frame reflects the final canonical state, not local lag. In GekkoNet rollback netplay, the recorder checkpoints its state and append-only event buffer on every frame (both visible and hidden re-simulation frames), rewinding and re-recording on rollback loads and holding speculatively finished matches in memory until GekkoNet confirms their frame; however, on an abrupt emulation stop or rollback session reset, up to ~10 unconfirmed trailing frames (GekkoNet's maximum prediction window) and any speculatively finished match not yet confirmed may still be flushed to disk.
+- **Unbounded in-memory buffer while paused.** Because all events are buffered in memory until match end and each paused frame emits four `PauseFrame` events (60 bytes/frame at 60 fps, roughly 13 MB/hour), leaving a match paused indefinitely grows the replay buffer without bound.
+- **Savestate loads across countdown boundaries.** Rewinding via savestate during the pre-match countdown inflates `N` because previously buffered countdown frames remain (§8.5). Loading a savestate from mid-match (`game_status == 1`) back into the countdown (`game_status == 0`) drops the replayed countdown frames (the countdown buffer is not reopened after GO), and when GO arrives again it is recorded as an ongoing frame with zeroed fighter input (`input.pl` is control-locked on frame `0` and raw `gSYControllerDevices` is only read for `frame <= 0`).

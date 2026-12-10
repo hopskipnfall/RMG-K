@@ -56,6 +56,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <climits>
 #include <ctime>
@@ -82,9 +83,8 @@ namespace
 // RDRAM. A state that doesn't fit fails its save, which ends the session.
 constexpr unsigned int kGekkoFullStateCapacity = 9u * 1024u * 1024u;
 constexpr unsigned int kGekkoDeltaStateCapacity = 256u * 1024u;
-// The largest prediction window a session can have. GekkoNet keeps window + 2
-// states, so a load goes back at most window + 1 frames before its newest save.
-constexpr int kGekkoMaxPredictionWindow = 10;
+// kGekkoMaxPredictionWindow is declared in rmgk_gekko.hpp so Replay.cpp can
+// statically verify its rollback checkpoint ring covers the full window.
 constexpr int kGekkoMaxLoggedFrames = 600;
 constexpr int kGekkoWaitSleepUs = 100;
 // Lobby matches leave player drops to the lobby (MATCH_PEER_LEFT). GekkoNet's
@@ -3936,6 +3936,11 @@ bool run_held_events(GekkoGameEvent** events, int count)
                 return false;
             }
 #ifdef RMGK_GAME_STATS
+            // Runahead is currently forced to 0 (gekko_set_runahead(..., 0));
+            // running_ahead frames are skipped. Enabling runahead in the future
+            // would require carefully separating visible runahead steps from
+            // the canonical rollback timeline before recording them.
+            assert(!event->data.adv.running_ahead);
             if (!event->data.adv.running_ahead)
             {
                 Replay::OnRollbackFrame(event->data.adv.frame);
@@ -4589,6 +4594,9 @@ int rollback_execute_begin_frame(void* userData)
                         return 0;
                     }
 #ifdef RMGK_GAME_STATS
+                    // Runahead is forced to 0; skip running_ahead frames (see
+                    // note in run_held_events).
+                    assert(!event->data.adv.running_ahead);
                     if (event->data.adv.rolling_back && !event->data.adv.running_ahead)
                     {
                         Replay::OnRollbackFrame(event->data.adv.frame);
@@ -4852,6 +4860,10 @@ int rollback_execute_end_frame(void* userData)
         const int confirmedFrame = gekko_confirmed_frame(g_GekkoSession);
         CoreNetplaySaveTrackEndFrame(confirmedFrame);
 #ifdef RMGK_GAME_STATS
+        // Runahead is currently forced to 0 (gekko_set_runahead(..., 0));
+        // running_ahead frames are skipped, and enabling runahead later would
+        // require dedicated handling for visible-frame recording.
+        assert(!g_GekkoLatchedRunningAhead);
         if (g_GekkoHasLatchedInput && g_GekkoLatchedFrame >= 0 && !g_GekkoLatchedRunningAhead)
         {
             Replay::OnRollbackFrame(g_GekkoLatchedFrame);

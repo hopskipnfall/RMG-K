@@ -9,6 +9,7 @@
  */
 #include "Replay.hpp"
 #include "ReplayMemory.hpp"
+#include "rmgk_gekko.hpp"
 #include "Settings.hpp"
 #include "Callback.hpp"
 #include "File.hpp"
@@ -103,6 +104,7 @@ enum class EventCode : uint8_t
     MatchSettings     = 0x08,
     MatchResult       = 0x09,
     RngSeed           = 0x0C,
+    PauseFrame        = 0x0D,
 };
 
 // Core event, code 0x02. Written exactly once, immediately after
@@ -364,14 +366,40 @@ static_assert(sizeof(StageHazardUpdateEvent) == 5, "StageHazardUpdateEvent must 
 // smash64 extension event, code 0x0C (added in familyVersion 3). The
 // game's RNG seed (sSYUtilsRandomSeed) as of that frame's state read, written
 // only on frames where it differs from the previous frame's value, plus
-// always on the match's first recorded frame. The number of draws between
-// two events can be recovered by stepping the LCG (docs/RMGR_SPEC.md 5.6).
+// always on the match's first recorded frame (first countdown frame in
+// familyVersion 4, or frame 0 if recording began after the countdown).
+// Paused frames neither emit RngSeed nor reset the comparison baseline.
+// docs/RMGR_SPEC.md section 5.6.
 struct RngSeedEvent
 {
     int32_t frame;
     int32_t seed;
 };
 static_assert(sizeof(RngSeedEvent) == 8, "RngSeedEvent must be 8 bytes");
+
+// smash64 extension event, code 0x0D (added in familyVersion 4). Raw device
+// controller inputs (gSYControllerDevices[port]) during paused frames
+// (game_status 2 and 3), keeping InputFrame.frame strictly on match time.
+// Written for all 4 ports (0-3) per paused frame, plus pausingPort
+// (sIFCommonBattlePausePlayer). docs/RMGR_SPEC.md section 5.7.
+struct PauseFrameEvent
+{
+    int32_t  frame;       // last ongoing frame (>= 0) before the pause began
+    uint32_t pauseIndex;  // 0-based frame counter within this pause
+    uint8_t  port;        // 0-3 (written for all 4 ports)
+    uint16_t buttons;     // raw device button_hold (gSYControllerDevices[port])
+    int8_t   stickX;      // raw device stick_range.x
+    int8_t   stickY;      // raw device stick_range.y
+    uint8_t  pausingPort; // port 0-3 that initiated this pause (sIFCommonBattlePausePlayer)
+};
+static_assert(sizeof(PauseFrameEvent) == 14, "PauseFrameEvent must be 14 bytes");
+static_assert(offsetof(PauseFrameEvent, frame) == 0x00, "PauseFrameEvent::frame must be at 0x00");
+static_assert(offsetof(PauseFrameEvent, pauseIndex) == 0x04, "PauseFrameEvent::pauseIndex must be at 0x04");
+static_assert(offsetof(PauseFrameEvent, port) == 0x08, "PauseFrameEvent::port must be at 0x08");
+static_assert(offsetof(PauseFrameEvent, buttons) == 0x09, "PauseFrameEvent::buttons must be at 0x09");
+static_assert(offsetof(PauseFrameEvent, stickX) == 0x0B, "PauseFrameEvent::stickX must be at 0x0B");
+static_assert(offsetof(PauseFrameEvent, stickY) == 0x0C, "PauseFrameEvent::stickY must be at 0x0C");
+static_assert(offsetof(PauseFrameEvent, pausingPort) == 0x0D, "PauseFrameEvent::pausingPort must be at 0x0D");
 
 constexpr uint8_t kHazardFlagWhispyBlowing      = 0x01;
 constexpr uint8_t kHazardFlagWhispyBlowingRight = 0x02;
@@ -390,16 +418,27 @@ static_assert(sizeof(MatchResultEvent) == 4, "MatchResultEvent must be 4 bytes")
 
 enum class State
 {
-    Idle,            // feature disabled for this emulation session
-    WaitingForMatch, // enabled, no match currently being recorded, watching for one to start
-    Recording,       // buffering Input/StateFrame events every frame for the in-progress match
+    Idle,               // feature disabled for this emulation session
+    WaitingForMatch,    // enabled, no match currently being recorded, watching for one to start
+    Recording,          // buffering Input/StateFrame events every frame for the in-progress match
+    WaitingForNextMatch // current match was discarded (e.g. rollback checkpoint miss); wait until it ends
 };
 
 State                s_State = State::Idle;
-int32_t              s_FrameNumber = 0;
-int32_t              s_LastRngSeed = 0;      // last RngSeed event's value; valid once s_FrameNumber > 0
+int32_t              s_FrameNumber = 0;      // count of ongoing (game_status == 1) frames recorded so far
+int32_t              s_CountdownCount = 0;   // count of countdown (game_status == 0) frames recorded before GO
+bool                 s_CountdownEnded = false;
+// Byte offsets inside s_EventBuffer of the leading `int32_t frame` field of
+// every buffered countdown event. Written with placeholder 0..N-1 during
+// game_status == 0 while s_EventBuffer remains strictly append-only; patched
+// to -N..-1 only when the match is dispatched to CompressAndWriteFile() so
+// rollback across GO never double-renumbers or mutates live buffer bytes.
+std::vector<size_t>  s_CountdownFrameOffsets;
+bool                 s_HasRecordedAnyFrame = false; // true after first countdown or ongoing frame
+int32_t              s_LastRngSeed = 0;      // last RngSeed event's value; valid once s_HasRecordedAnyFrame
+uint32_t             s_PauseIndex = 0;       // 0-based frame counter within the active pause (game_status 2 -> 3)
 // Previous frame's ReplayMemory::IsSaltyRunbackActive() reading, while
-// s_State == Recording - see OnFrame()'s own doc comment on why this is
+// s_State == Recording - see StepFrame()'s own doc comment on why this is
 // edge-detected (0->1 transition) rather than a level check, and why it's
 // re-baselined to the current value every time a new recording starts
 // rather than reset to false.
@@ -408,42 +447,49 @@ bool                 s_PrevSaltyRunbackActive = false;
 // streamed to disk incrementally - see docs/RMGR_SPEC.md section 2 for the
 // buffered/compressed-once rationale and its accepted crash-safety
 // trade-off. Cleared in OpenNewFile(); written out (compressed, once) in
-// FinalizeFile().
+// FinalizeFile() / DispatchPendingFinalized().
 std::vector<uint8_t> s_EventBuffer;
 bool                 s_HasPendingRecording = false; // true between a successful OpenNewFile() and the matching FinalizeFile()
 std::filesystem::path s_PendingOutputPath;
 // Whether the loaded ROM's game family is recognized for THIS pending
 // recording - gates every smash64 extension event (StateFrame/ItemUpdate/
-// StageHazardUpdate/MatchSettings/MatchResult); the core events (MatchStart/
-// InputFrame/MatchEnd) are written unconditionally. Cached at OpenNewFile()
-// time rather than re-checked every frame, since the loaded ROM can't change
-// mid-session.
+// StageHazardUpdate/MatchSettings/MatchResult/RngSeed/PauseFrame); the core
+// events (MatchStart/InputFrame/MatchEnd) are written unconditionally. Cached
+// at OpenNewFile() time rather than re-checked every frame, since the loaded
+// ROM can't change mid-session.
 bool                 s_FamilyRecognized = false;
 FileHeader           s_PendingHeader{};
 
 // Rollback checkpointing (driven by rmgk_gekko during GekkoNet rollback netplay).
-// s_EventBuffer is strictly append-only during a match, so rolling back to any
-// saved GekkoNet frame only requires restoring scalar state and truncating
-// s_EventBuffer back to the checkpoint's size. Matches finalized speculatively
-// are held in s_PendingFinalized until GekkoNet confirms their frame, so a
-// rollback across match end can seamlessly restore the open match buffer.
+// Both s_EventBuffer and s_CountdownFrameOffsets are strictly append-only during
+// a match (countdown frame numbers are patched only when a finalized match is
+// dispatched for compression), so rolling back to any saved GekkoNet frame only
+// requires restoring scalar state and truncating both vectors back to the
+// checkpoint's sizes. Matches finalized speculatively are held in
+// s_PendingFinalized until GekkoNet confirms their frame, so a rollback across
+// match end can seamlessly restore the open match buffer.
 struct ReplayCheckpoint
 {
-    int     gekkoFrame = -1;
-    State   state = State::Idle;
-    int32_t frameNumber = 0;
-    int32_t lastRngSeed = 0;
-    bool    prevSaltyRunbackActive = false;
-    size_t  eventBufferSize = 0;
-    bool    hasPendingRecording = false;
-    int     openedGekkoFrame = -1;
-    bool    familyRecognized = false;
-    int     overrideMatchNumber = 0;
-    int     prevScreen = -1;
-    bool    hasPendingSceneSeed = false;
-    int32_t pendingSceneSeed = 0;
-    int32_t pendingSceneSeedPrev = 0;
-    int32_t prevCallbackSeed = 0;
+    int      gekkoFrame = -1;
+    State    state = State::Idle;
+    int32_t  frameNumber = 0;
+    int32_t  countdownCount = 0;
+    bool     countdownEnded = false;
+    size_t   countdownFrameOffsetsSize = 0;
+    bool     hasRecordedAnyFrame = false;
+    int32_t  lastRngSeed = 0;
+    uint32_t pauseIndex = 0;
+    bool     prevSaltyRunbackActive = false;
+    size_t   eventBufferSize = 0;
+    bool     hasPendingRecording = false;
+    int      openedGekkoFrame = -1;
+    bool     familyRecognized = false;
+    int      overrideMatchNumber = 0;
+    int      prevScreen = -1;
+    bool     hasPendingSceneSeed = false;
+    int32_t  pendingSceneSeed = 0;
+    int32_t  pendingSceneSeedPrev = 0;
+    int32_t  prevCallbackSeed = 0;
 };
 
 struct PendingFinalizedMatch
@@ -451,6 +497,8 @@ struct PendingFinalizedMatch
     int                   gekkoFrame = -1;
     int                   openedGekkoFrame = -1;
     std::vector<uint8_t>  eventBuffer;
+    std::vector<size_t>   countdownFrameOffsets;
+    int32_t               countdownCount = 0;
     FileHeader            header{};
     std::filesystem::path outputPath;
     bool                  familyRecognized = false;
@@ -461,12 +509,14 @@ std::vector<ReplayCheckpoint>      s_Checkpoints;
 std::vector<PendingFinalizedMatch> s_PendingFinalized;
 
 // Guards all of the above (and, transitively, everything the helpers below
-// touch). OnFrame() runs on the emulation thread while OnEmulationStop() is
-// always called from the UI thread (via CoreStopEmulation() and, for paths
-// that don't reach that, MainWindow::on_Emulation_Finished), so without this
-// a quit-mid-match can have both threads touching shared state at once.
-// Locked at the top of each of the 3 public entry points; every static
-// helper here is only ever reached through one of those.
+// touch). OnFrame() / OnRollback*() run on the emulation thread while
+// OnEmulationStop() is called from the UI thread (via CoreStopEmulation() and,
+// for paths that don't reach that, MainWindow::on_Emulation_Finished), so
+// without this a quit-mid-match can have both threads touching shared state at
+// once. Locked at the top of every public entry point (OnEmulationStart,
+// OnEmulationStop, OnFrame, OnRollbackFrame, OnRollbackLoad,
+// OnRollbackConfirmed, OnRollbackSessionReset, and the Set*Override setters);
+// every static helper here is only ever reached through one of those.
 std::mutex s_Mutex;
 
 // Per-launch override for OnEmulationStart(), set via Replay::SetEnabledOverride().
@@ -530,7 +580,7 @@ constexpr const char* kSmash64Family      = "smash64";
 // change to those definitions, including a new trailing field - see
 // docs/RMGR_SPEC.md sections 3.2 and 6. A writer bugfix that changes no
 // event definition doesn't bump it; clientName identifies those files.
-constexpr uint16_t kSmash64FamilyVersion = 3;
+constexpr uint16_t kSmash64FamilyVersion = 4;
 
 // FileHeader::clientName prefix; CoreGetVersion() is appended.
 constexpr const char* kClientNamePrefix = "RMG-K ";
@@ -707,20 +757,25 @@ void AppendValue(const T& value)
     AppendBytes(&value, sizeof(value));
 }
 
-// Appends one event (code byte + payload) to the buffer.
+// Appends one event (code byte + payload) to the buffer. Returns the byte
+// offset of the event's payload inside s_EventBuffer (used to patch
+// placeholder countdown frame numbers in place once N is known at GO).
 template <typename T>
-void WriteEvent(EventCode code, const T& payload)
+size_t WriteEvent(EventCode code, const T& payload)
 {
     AppendValue(static_cast<uint8_t>(code));
+    const size_t payloadOffset = s_EventBuffer.size();
     AppendValue(payload);
+    return payloadOffset;
 }
 
 // The Event Payloads event (0x01) is always first: it declares the exact
 // payload size of every other event code THIS file uses, so a parser
 // reading an unfamiliar/old-version file can skip unknown or resized events
 // instead of breaking. Declares only the 5 core codes for a core-only
-// (unrecognized game) recording; declares all 11 for a smash64 recording -
-// see docs/RMGR_SPEC.md section 5.0.
+// (unrecognized game) recording; declares all 12 for a smash64 recording
+// (including PauseFrame even when no pauses occur) - see docs/RMGR_SPEC.md
+// section 5.0.
 void WriteEventPayloadsEvent(bool familyRecognized)
 {
     struct EventSize
@@ -745,6 +800,10 @@ void WriteEventPayloadsEvent(bool familyRecognized)
         {EventCode::MatchSettings,     static_cast<uint16_t>(sizeof(MatchSettingsEvent))},
         {EventCode::MatchResult,       static_cast<uint16_t>(sizeof(MatchResultEvent))},
         {EventCode::RngSeed,           static_cast<uint16_t>(sizeof(RngSeedEvent))},
+        // Always declared in every familyVersion 4 smash64 file even when
+        // zero pauses occurred, so a reader can distinguish "no pauses"
+        // from "unknown (v3 or earlier)".
+        {EventCode::PauseFrame,        static_cast<uint16_t>(sizeof(PauseFrameEvent))},
     };
     constexpr size_t kCoreCount    = sizeof(kCoreSizes) / sizeof(kCoreSizes[0]);
     constexpr size_t kSmash64Count = sizeof(kSmash64Sizes) / sizeof(kSmash64Sizes[0]);
@@ -915,6 +974,12 @@ std::string BuildFileName(time_t now, const std::array<std::string, 4>& playerNa
 bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFrame = -1)
 {
     s_FrameNumber = 0;
+    s_CountdownCount = 0;
+    s_CountdownEnded = false;
+    s_CountdownFrameOffsets.clear();
+    s_HasRecordedAnyFrame = false;
+    s_LastRngSeed = 0;
+    s_PauseIndex = 0;
     s_EventBuffer.clear();
     // A rough head start on capacity so the first ~1000 frames' worth of
     // events (well past a typical short stock) don't force repeated
@@ -1231,6 +1296,32 @@ void CompressAndWriteFile(std::vector<uint8_t> eventBuffer, FileHeader header, s
         std::to_string(eventBuffer.size()) + " bytes uncompressed)");
 }
 
+// Patches all buffered countdown per-frame events from placeholder indices
+// 0..N-1 to -N..-1 on an owned finalized buffer right before handing it to
+// CompressAndWriteFile(). Never called on the live s_EventBuffer during
+// recording so rolling back across GO never double-renumbers or mutates live
+// buffer bytes. Every per-frame event has `int32_t frame` at payload offset 0.
+void ApplyCountdownRenumbering(std::vector<uint8_t>& eventBuffer,
+                               const std::vector<size_t>& countdownFrameOffsets,
+                               int32_t countdownCount)
+{
+    if (countdownCount <= 0)
+    {
+        return;
+    }
+    for (size_t offset : countdownFrameOffsets)
+    {
+        if (offset + sizeof(int32_t) > eventBuffer.size())
+        {
+            continue;
+        }
+        int32_t placeholder = 0;
+        std::memcpy(&placeholder, eventBuffer.data() + offset, sizeof(placeholder));
+        const int32_t renumbered = placeholder - countdownCount;
+        std::memcpy(eventBuffer.data() + offset, &renumbered, sizeof(renumbered));
+    }
+}
+
 void DiscardSpeculativeOpen(void)
 {
     if (!s_PendingOutputPath.empty())
@@ -1240,6 +1331,12 @@ void DiscardSpeculativeOpen(void)
         s_PendingOutputPath.clear();
     }
     s_EventBuffer.clear();
+    s_CountdownFrameOffsets.clear();
+    s_CountdownCount = 0;
+    s_CountdownEnded = false;
+    s_HasRecordedAnyFrame = false;
+    s_LastRngSeed = 0;
+    s_PauseIndex = 0;
     s_HasPendingRecording = false;
     s_OpenedGekkoFrame = -1;
 }
@@ -1252,6 +1349,7 @@ void DispatchPendingFinalized(int upToGekkoFrame)
         PendingFinalizedMatch& pm = s_PendingFinalized[i];
         if (upToGekkoFrame < 0 || pm.gekkoFrame <= upToGekkoFrame)
         {
+            ApplyCountdownRenumbering(pm.eventBuffer, pm.countdownFrameOffsets, pm.countdownCount);
             std::thread(CompressAndWriteFile, std::move(pm.eventBuffer), pm.header, std::move(pm.outputPath)).detach();
         }
         else
@@ -1267,6 +1365,8 @@ void DispatchPendingFinalized(int upToGekkoFrame)
 }
 
 constexpr size_t kMaxRollbackCheckpoints = 64;
+static_assert(kMaxRollbackCheckpoints >= static_cast<size_t>(kGekkoMaxPredictionWindow) + 16,
+    "kMaxRollbackCheckpoints must comfortably exceed GekkoNet's maximum prediction window");
 
 void SaveRollbackCheckpoint(int gekkoFrame)
 {
@@ -1275,27 +1375,57 @@ void SaveRollbackCheckpoint(int gekkoFrame)
         s_Checkpoints.pop_back();
     }
     ReplayCheckpoint cp{};
-    cp.gekkoFrame             = gekkoFrame;
-    cp.state                  = s_State;
-    cp.frameNumber            = s_FrameNumber;
-    cp.lastRngSeed            = s_LastRngSeed;
-    cp.prevSaltyRunbackActive = s_PrevSaltyRunbackActive;
-    cp.eventBufferSize        = s_EventBuffer.size();
-    cp.hasPendingRecording    = s_HasPendingRecording;
-    cp.openedGekkoFrame       = s_OpenedGekkoFrame;
-    cp.familyRecognized       = s_FamilyRecognized;
-    cp.overrideMatchNumber    = s_OverrideMatchNumber;
-    cp.prevScreen             = s_PrevScreen;
-    cp.hasPendingSceneSeed    = s_HasPendingSceneSeed;
-    cp.pendingSceneSeed       = s_PendingSceneSeed;
-    cp.pendingSceneSeedPrev   = s_PendingSceneSeedPrev;
-    cp.prevCallbackSeed       = s_PrevCallbackSeed;
+    cp.gekkoFrame                = gekkoFrame;
+    cp.state                     = s_State;
+    cp.frameNumber               = s_FrameNumber;
+    cp.countdownCount            = s_CountdownCount;
+    cp.countdownEnded            = s_CountdownEnded;
+    cp.countdownFrameOffsetsSize = s_CountdownFrameOffsets.size();
+    cp.hasRecordedAnyFrame       = s_HasRecordedAnyFrame;
+    cp.lastRngSeed               = s_LastRngSeed;
+    cp.pauseIndex                = s_PauseIndex;
+    cp.prevSaltyRunbackActive    = s_PrevSaltyRunbackActive;
+    cp.eventBufferSize           = s_EventBuffer.size();
+    cp.hasPendingRecording       = s_HasPendingRecording;
+    cp.openedGekkoFrame          = s_OpenedGekkoFrame;
+    cp.familyRecognized          = s_FamilyRecognized;
+    cp.overrideMatchNumber       = s_OverrideMatchNumber;
+    cp.prevScreen                = s_PrevScreen;
+    cp.hasPendingSceneSeed       = s_HasPendingSceneSeed;
+    cp.pendingSceneSeed          = s_PendingSceneSeed;
+    cp.pendingSceneSeedPrev      = s_PendingSceneSeedPrev;
+    cp.prevCallbackSeed          = s_PrevCallbackSeed;
     s_Checkpoints.push_back(cp);
     if (s_Checkpoints.size() > kMaxRollbackCheckpoints)
     {
         s_Checkpoints.erase(s_Checkpoints.begin(),
             s_Checkpoints.begin() + static_cast<std::ptrdiff_t>(s_Checkpoints.size() - kMaxRollbackCheckpoints));
     }
+}
+
+// Returns true once at least one seated port exists and every seated port's
+// fighter struct is live. On the first match after boot, game_status starts at
+// 0 in BSS while scVSBattleStartBattle() is still DMA-loading fighter files
+// one port at a time; waiting until all seated fighters exist skips those
+// mid-init callbacks so countdown recording starts cleanly with all ports.
+bool HasAllValidSeatedFighters(const ReplayMemory::MatchInfo& matchInfo)
+{
+    bool anySeated = false;
+    for (int port = 0; port < 4; port++)
+    {
+        ReplayMemory::PortMatchInfo portInfo = ReplayMemory::ReadPortMatchInfo(matchInfo.matchInfoPtr, port);
+        if (!portInfo.seated)
+        {
+            continue;
+        }
+        anySeated = true;
+        ReplayMemory::PortPlayerState state = ReplayMemory::ReadPortPlayerState(matchInfo.matchInfoPtr, port);
+        if (!state.valid)
+        {
+            return false;
+        }
+    }
+    return anySeated;
 }
 
 void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFrame = -1)
@@ -1308,7 +1438,8 @@ void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo, i
     }
 
     MatchEndEvent endEvent{};
-    endEvent.finalFrame = s_FrameNumber > 0 ? (s_FrameNumber - 1) : 0;
+    // Last ongoing frame (>= 0), or -1 if the match ended/aborted before GO.
+    endEvent.finalFrame = s_FrameNumber > 0 ? (s_FrameNumber - 1) : -1;
     endEvent.endReason  = endReason;
     WriteEvent(EventCode::MatchEnd, endEvent);
 
@@ -1325,19 +1456,23 @@ void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo, i
 
     if (rollbackGekkoFrame >= 0)
     {
-        // Hold the finished match in memory until GekkoNet confirms this frame,
-        // so a rollback across match end can restore the active buffer cleanly.
+        // Hold the finished match (with unmutated countdown placeholders and
+        // offset table) in memory until GekkoNet confirms this frame, so a
+        // rollback across match end can restore the active buffer cleanly.
         PendingFinalizedMatch pm{};
-        pm.gekkoFrame       = rollbackGekkoFrame;
-        pm.openedGekkoFrame = s_OpenedGekkoFrame;
-        pm.eventBuffer      = std::move(s_EventBuffer);
-        pm.header           = s_PendingHeader;
-        pm.outputPath       = std::move(s_PendingOutputPath);
-        pm.familyRecognized = s_FamilyRecognized;
+        pm.gekkoFrame            = rollbackGekkoFrame;
+        pm.openedGekkoFrame      = s_OpenedGekkoFrame;
+        pm.eventBuffer           = std::move(s_EventBuffer);
+        pm.countdownFrameOffsets = std::move(s_CountdownFrameOffsets);
+        pm.countdownCount        = s_CountdownCount;
+        pm.header                = s_PendingHeader;
+        pm.outputPath            = std::move(s_PendingOutputPath);
+        pm.familyRecognized      = s_FamilyRecognized;
         s_PendingFinalized.push_back(std::move(pm));
     }
     else
     {
+        ApplyCountdownRenumbering(s_EventBuffer, s_CountdownFrameOffsets, s_CountdownCount);
         // Hand the buffer off to a detached worker thread for compression +
         // writing (see CompressAndWriteFile()'s doc comment) and reset our own
         // state immediately - the caller (often the UI thread) doesn't wait for
@@ -1349,10 +1484,41 @@ void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo, i
     s_OpenedGekkoFrame = -1;
     s_PendingOutputPath.clear();
     s_EventBuffer.clear();
+    s_CountdownFrameOffsets.clear();
+    s_CountdownCount = 0;
+    s_CountdownEnded = false;
+    s_HasRecordedAnyFrame = false;
+    s_LastRngSeed = 0;
+    s_PauseIndex = 0;
 }
 
-void RecordFrame(const ReplayMemory::MatchInfo& matchInfo)
+void RecordFrame(const ReplayMemory::MatchInfo& matchInfo, bool isCountdown)
 {
+    if (!isCountdown)
+    {
+        // Mark countdown ended without mutating s_EventBuffer or clearing
+        // s_CountdownFrameOffsets, so rollback across GO restores cleanly.
+        s_CountdownEnded = true;
+        s_PauseIndex = 0;
+    }
+
+    const int32_t frameNumber = isCountdown ? s_CountdownCount : s_FrameNumber;
+    // Countdown frames (frame < 0) and GO frame 0 have FTStruct->input.pl
+    // control-locked to zero (ftMainProcUpdateInterrupt on link 3 runs before
+    // ifCommonCountdownThread on link 11 unlocks control at GO), so record raw
+    // device state from gSYControllerDevices[port] for frame <= 0.
+    // docs/RMGR_SPEC.md section 4.2.
+    const bool useRawDeviceInput = s_FamilyRecognized && (isCountdown || s_FrameNumber == 0);
+
+    auto writeFrameEvent = [isCountdown](EventCode code, const auto& payload)
+    {
+        const size_t offset = WriteEvent(code, payload);
+        if (isCountdown)
+        {
+            s_CountdownFrameOffsets.push_back(offset);
+        }
+    };
+
     // Read at the same point as the StateFrame data below.
     const int32_t rngSeedNow = ReplayMemory::ReadRngSeed();
     for (int port = 0; port < 4; port++)
@@ -1370,17 +1536,27 @@ void RecordFrame(const ReplayMemory::MatchInfo& matchInfo)
         }
 
         InputFrameEvent input{};
-        input.frame   = s_FrameNumber;
-        input.port    = static_cast<uint8_t>(port);
-        input.buttons = state.processedButtons;
-        input.stickX  = state.stickX;
-        input.stickY  = state.stickY;
-        WriteEvent(EventCode::InputFrame, input);
+        input.frame = frameNumber;
+        input.port  = static_cast<uint8_t>(port);
+        if (useRawDeviceInput)
+        {
+            const ReplayMemory::ControllerInput raw = ReplayMemory::ReadControllerDevice(port);
+            input.buttons = raw.buttons;
+            input.stickX  = raw.stickX;
+            input.stickY  = raw.stickY;
+        }
+        else
+        {
+            input.buttons = state.processedButtons;
+            input.stickX  = state.stickX;
+            input.stickY  = state.stickY;
+        }
+        writeFrameEvent(EventCode::InputFrame, input);
 
         if (s_FamilyRecognized)
         {
             StateFrameEvent stateFrame{};
-            stateFrame.frame             = s_FrameNumber;
+            stateFrame.frame             = frameNumber;
             stateFrame.port              = static_cast<uint8_t>(port);
             stateFrame.characterId       = portInfo.characterId;
             stateFrame.actionStateId     = state.actionStateId;
@@ -1409,18 +1585,18 @@ void RecordFrame(const ReplayMemory::MatchInfo& matchInfo)
             stateFrame.shieldHealth      = state.shieldHealth;
             stateFrame.specialHitStatus  = state.specialHitStatus;
             stateFrame.knockbackResist   = state.knockbackResist;
-            WriteEvent(EventCode::StateFrame, stateFrame);
+            writeFrameEvent(EventCode::StateFrame, stateFrame);
         }
     }
 
     if (s_FamilyRecognized)
     {
-        if (s_FrameNumber == 0 || rngSeedNow != s_LastRngSeed)
+        if (!s_HasRecordedAnyFrame || rngSeedNow != s_LastRngSeed)
         {
             RngSeedEvent seedEvent{};
-            seedEvent.frame = s_FrameNumber;
+            seedEvent.frame = frameNumber;
             seedEvent.seed  = rngSeedNow;
-            WriteEvent(EventCode::RngSeed, seedEvent);
+            writeFrameEvent(EventCode::RngSeed, seedEvent);
             s_LastRngSeed = rngSeedNow;
         }
 
@@ -1432,7 +1608,7 @@ void RecordFrame(const ReplayMemory::MatchInfo& matchInfo)
         for (const ReplayMemory::ItemObject& item : ReplayMemory::ReadItemObjects())
         {
             ItemUpdateEvent itemEvent{};
-            itemEvent.frame         = s_FrameNumber;
+            itemEvent.frame         = frameNumber;
             itemEvent.objectAddress = item.objectAddress;
             itemEvent.linkId        = item.linkId;
             itemEvent.kind          = item.kind;
@@ -1441,7 +1617,7 @@ void RecordFrame(const ReplayMemory::MatchInfo& matchInfo)
             itemEvent.positionZ     = item.positionZ;
             itemEvent.scaleX        = item.scaleX;
             itemEvent.scaleY        = item.scaleY;
-            WriteEvent(EventCode::ItemUpdate, itemEvent);
+            writeFrameEvent(EventCode::ItemUpdate, itemEvent);
         }
 
         // StageHazardUpdate - only written when at least one tracked hazard
@@ -1459,13 +1635,46 @@ void RecordFrame(const ReplayMemory::MatchInfo& matchInfo)
         if (hazardFlags != 0)
         {
             StageHazardUpdateEvent hazardEvent{};
-            hazardEvent.frame       = s_FrameNumber;
+            hazardEvent.frame       = frameNumber;
             hazardEvent.hazardFlags = hazardFlags;
-            WriteEvent(EventCode::StageHazardUpdate, hazardEvent);
+            writeFrameEvent(EventCode::StageHazardUpdate, hazardEvent);
         }
     }
 
-    s_FrameNumber++;
+    s_HasRecordedAnyFrame = true;
+    if (isCountdown)
+    {
+        s_CountdownCount++;
+    }
+    else
+    {
+        s_FrameNumber++;
+    }
+}
+
+void RecordPauseFrame(void)
+{
+    if (!s_FamilyRecognized || s_FrameNumber <= 0)
+    {
+        return;
+    }
+
+    const int32_t lastOngoingFrame = s_FrameNumber - 1;
+    const uint8_t pausingPort = ReplayMemory::ReadPausingPort();
+    for (int port = 0; port < 4; port++)
+    {
+        const ReplayMemory::ControllerInput raw = ReplayMemory::ReadControllerDevice(port);
+        PauseFrameEvent pauseEvent{};
+        pauseEvent.frame       = lastOngoingFrame;
+        pauseEvent.pauseIndex  = s_PauseIndex;
+        pauseEvent.port        = static_cast<uint8_t>(port);
+        pauseEvent.buttons     = raw.buttons;
+        pauseEvent.stickX      = raw.stickX;
+        pauseEvent.stickY      = raw.stickY;
+        pauseEvent.pausingPort = pausingPort;
+        WriteEvent(EventCode::PauseFrame, pauseEvent);
+    }
+    s_PauseIndex++;
 }
 
 void StepFrame(int rollbackGekkoFrame)
@@ -1509,26 +1718,38 @@ void StepFrame(int rollbackGekkoFrame)
         return;
     }
 
-    if (s_State == State::WaitingForMatch)
+    if (s_State == State::WaitingForNextMatch)
     {
-        if (matchInfo.gameStatus == 0 || matchInfo.gameStatus == 1)
+        if (matchInfo.gameStatus == 5 || matchInfo.gameStatus == 6 || matchInfo.gameStatus == 7)
         {
-            if (OpenNewFile(matchInfo, rollbackGekkoFrame))
-            {
-                s_State = State::Recording;
-                // Re-baseline to whatever the flag currently reads, not
-                // false - see IsSaltyRunbackActive()'s doc comment: if this
-                // very match was itself opened by a runback (or two
-                // runbacks happened back-to-back with the flag never
-                // dropping to 0 in between), the flag may already be
-                // non-zero right now. Starting from false here would
-                // immediately misfire a spurious 0->1 "edge" on this
-                // match's very first frame.
-                s_PrevSaltyRunbackActive = ReplayMemory::IsSaltyRunbackActive();
-            }
-            // else: stay in WaitingForMatch and retry next frame.
+            s_State = State::WaitingForMatch;
         }
         return;
+    }
+
+    if (s_State == State::WaitingForMatch)
+    {
+        if (matchInfo.gameStatus != 0 && matchInfo.gameStatus != 1)
+        {
+            return;
+        }
+        if (!OpenNewFile(matchInfo, rollbackGekkoFrame))
+        {
+            // stay in WaitingForMatch and retry next frame.
+            return;
+        }
+        s_State = State::Recording;
+        // Re-baseline to whatever the flag currently reads, not
+        // false - see IsSaltyRunbackActive()'s doc comment: if this
+        // very match was itself opened by a runback (or two
+        // runbacks happened back-to-back with the flag never
+        // dropping to 0 in between), the flag may already be
+        // non-zero right now. Starting from false here would
+        // immediately misfire a spurious 0->1 "edge" on this
+        // match's very first frame.
+        s_PrevSaltyRunbackActive = ReplayMemory::IsSaltyRunbackActive();
+        // Fall through so the very first game_status == 0 (or 1) frame
+        // with spawned fighters is recorded instead of dropped.
     }
 
     // s_State == State::Recording
@@ -1551,23 +1772,31 @@ void StepFrame(int rollbackGekkoFrame)
     const bool saltyRunbackTriggered = saltyRunbackActive && !s_PrevSaltyRunbackActive;
     s_PrevSaltyRunbackActive = saltyRunbackActive;
 
-    if (matchInfo.gameStatus == 5 || saltyRunbackTriggered)
+    // Normal match end (5), pause-menu A+B+R+Z reset (2 -> 7 with is_reset),
+    // or Smash Remix Salty Runback. Status 6 (BossDefeat) and trailing
+    // status 7 (Set) frames are not recorded (docs/RMGR_SPEC.md section 8.5).
+    if (matchInfo.gameStatus == 5 || (matchInfo.gameStatus == 7 && matchInfo.matchWasReset) || saltyRunbackTriggered)
     {
-        // matchWasReset is unrelated to Salty Runback (it's the pause-menu
-        // abort combo - see ReplayMemory.cpp) and correctly reads false
-        // here, so a runback-triggered close reports as a normal end (1) -
-        // the match genuinely concluded, just via "no contest" rather than
-        // a win/loss, a distinction MatchResult can't represent yet
-        // regardless (see Known Limitations).
         uint8_t endReason = matchInfo.matchWasReset ? 0 : 1;
         FinalizeFile(endReason, matchInfo, rollbackGekkoFrame);
         s_State = State::WaitingForMatch;
         return;
     }
 
-    if (matchInfo.gameStatus == 1)
+    if (matchInfo.gameStatus == 0 && !s_CountdownEnded)
     {
-        RecordFrame(matchInfo);
+        if (s_CountdownCount > 0 || HasAllValidSeatedFighters(matchInfo))
+        {
+            RecordFrame(matchInfo, /*isCountdown=*/true);
+        }
+    }
+    else if (matchInfo.gameStatus == 1)
+    {
+        RecordFrame(matchInfo, /*isCountdown=*/false);
+    }
+    else if (matchInfo.gameStatus == 2 || matchInfo.gameStatus == 3)
+    {
+        RecordPauseFrame();
     }
 }
 } // namespace
@@ -1660,6 +1889,12 @@ CORE_EXPORT void OnEmulationStart(void)
             "Replay: enabled, watching for a match to start");
     }
     s_FrameNumber = 0;
+    s_CountdownCount = 0;
+    s_CountdownEnded = false;
+    s_CountdownFrameOffsets.clear();
+    s_HasRecordedAnyFrame = false;
+    s_LastRngSeed = 0;
+    s_PauseIndex = 0;
 }
 
 CORE_EXPORT void SetEnabledOverride(bool enabled)
@@ -1739,6 +1974,11 @@ CORE_EXPORT void OnFrame(void)
     StepFrame(-1);
 }
 
+// Called by rmgk_gekko for every canonical rollback-timeline frame (both
+// visible frames and hidden rollback re-simulation frames). Runahead is
+// currently forced to 0 (gekko_set_runahead(..., 0)), so running_ahead frames
+// are skipped by the caller; enabling runahead in the future would require
+// keeping visible runahead steps separate from the recorded rollback timeline.
 CORE_EXPORT void OnRollbackFrame(int gekkoFrame)
 {
     std::lock_guard<std::mutex> lock(s_Mutex);
@@ -1753,8 +1993,47 @@ CORE_EXPORT void OnRollbackFrame(int gekkoFrame)
 CORE_EXPORT void OnRollbackLoad(int loadFrame)
 {
     std::lock_guard<std::mutex> lock(s_Mutex);
-    if (s_State == State::Idle || s_Checkpoints.empty())
+    if (s_State == State::Idle)
     {
+        return;
+    }
+
+    auto abortActiveOnMissingCheckpoint = [loadFrame]()
+    {
+        // Discard any speculatively finalized matches after loadFrame that can
+        // no longer be rewound cleanly, and abort any active recording so we
+        // never append duplicate/corrupted frames after speculative ones.
+        while (!s_PendingFinalized.empty() && s_PendingFinalized.back().gekkoFrame > loadFrame)
+        {
+            PendingFinalizedMatch pm = std::move(s_PendingFinalized.back());
+            s_PendingFinalized.pop_back();
+            if (!pm.outputPath.empty())
+            {
+                std::error_code removeError;
+                std::filesystem::remove(pm.outputPath, removeError);
+            }
+        }
+        if (s_HasPendingRecording || s_State == State::Recording)
+        {
+            DiscardSpeculativeOpen();
+            s_State = State::WaitingForNextMatch;
+            s_FrameNumber = 0;
+            s_HasPendingSceneSeed = false;
+        }
+        s_Checkpoints.clear();
+    };
+
+    if (s_Checkpoints.empty())
+    {
+        const bool hasSpeculativeFinalized =
+            !s_PendingFinalized.empty() && s_PendingFinalized.back().gekkoFrame > loadFrame;
+        if (s_HasPendingRecording || s_State == State::Recording || hasSpeculativeFinalized)
+        {
+            CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+                "Replay: rollback load frame " + std::to_string(loadFrame) +
+                " has no checkpoint history; discarding active recording to avoid corrupted frames");
+            abortActiveOnMissingCheckpoint();
+        }
         return;
     }
 
@@ -1763,8 +2042,9 @@ CORE_EXPORT void OnRollbackLoad(int loadFrame)
     if (it == s_Checkpoints.end())
     {
         CoreAddCallbackMessage(CoreDebugMessageType::Warning,
-            "Replay: rollback load frame " + std::to_string(loadFrame) + " has no checkpoint; clearing rollback history");
-        s_Checkpoints.clear();
+            "Replay: rollback load frame " + std::to_string(loadFrame) +
+            " has no checkpoint; discarding active recording to avoid corrupted frames");
+        abortActiveOnMissingCheckpoint();
         return;
     }
 
@@ -1793,18 +2073,24 @@ CORE_EXPORT void OnRollbackLoad(int loadFrame)
         }
         else
         {
-            s_EventBuffer         = std::move(pm.eventBuffer);
-            s_PendingHeader       = pm.header;
-            s_PendingOutputPath   = std::move(pm.outputPath);
-            s_FamilyRecognized    = pm.familyRecognized;
-            s_HasPendingRecording = true;
-            s_OpenedGekkoFrame    = pm.openedGekkoFrame;
+            s_EventBuffer           = std::move(pm.eventBuffer);
+            s_CountdownFrameOffsets = std::move(pm.countdownFrameOffsets);
+            s_CountdownCount        = pm.countdownCount;
+            s_PendingHeader         = pm.header;
+            s_PendingOutputPath     = std::move(pm.outputPath);
+            s_FamilyRecognized      = pm.familyRecognized;
+            s_HasPendingRecording   = true;
+            s_OpenedGekkoFrame      = pm.openedGekkoFrame;
         }
     }
 
     s_State                  = cp.state;
     s_FrameNumber            = cp.frameNumber;
+    s_CountdownCount         = cp.countdownCount;
+    s_CountdownEnded         = cp.countdownEnded;
+    s_HasRecordedAnyFrame    = cp.hasRecordedAnyFrame;
     s_LastRngSeed            = cp.lastRngSeed;
+    s_PauseIndex             = cp.pauseIndex;
     s_PrevSaltyRunbackActive = cp.prevSaltyRunbackActive;
     s_FamilyRecognized       = cp.familyRecognized;
     s_OverrideMatchNumber    = cp.overrideMatchNumber;
@@ -1816,10 +2102,21 @@ CORE_EXPORT void OnRollbackLoad(int loadFrame)
 
     if (cp.hasPendingRecording)
     {
-        if (s_HasPendingRecording && cp.eventBufferSize <= s_EventBuffer.size())
+        if (s_HasPendingRecording &&
+            cp.eventBufferSize <= s_EventBuffer.size() &&
+            cp.countdownFrameOffsetsSize <= s_CountdownFrameOffsets.size())
         {
             s_EventBuffer.resize(cp.eventBufferSize);
+            s_CountdownFrameOffsets.resize(cp.countdownFrameOffsetsSize);
             s_OpenedGekkoFrame = cp.openedGekkoFrame;
+        }
+        else
+        {
+            CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+                "Replay: rollback checkpoint buffer mismatch at frame " + std::to_string(loadFrame) +
+                "; discarding active recording");
+            abortActiveOnMissingCheckpoint();
+            return;
         }
     }
     else if (s_HasPendingRecording)
