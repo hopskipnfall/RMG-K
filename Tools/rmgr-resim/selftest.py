@@ -578,7 +578,7 @@ def main():
     ap.add_argument("--stages", default="0,1,2,3,4,5,6,7,8",
                     help="comma-separated vanilla stage IDs (0..8) to test on JP/US; Remix defaults to Dream Land + Saffron")
     ap.add_argument("--cpu", type=int, default=1, choices=(0, 1, 2))
-    ap.add_argument("--route-delay", type=int, default=37, help="Route B Title idle delay (default 37, not %64==0)")
+    ap.add_argument("--route-delay", type=int, default=37, help="Route B Title idle delay (default 37, not %%64==0)")
     ap.add_argument("--pause-at", type=int, default=180, help="ongoing frame to trigger mid-match pause (0 disables)")
     ap.add_argument("--end-at", type=int, default=750, help="ongoing frame to begin SD / match end")
     ap.add_argument("--end-mode", choices=("sd", "pause-quit", "countdown-abort"), default="sd")

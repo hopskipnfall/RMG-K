@@ -117,7 +117,7 @@ REMIX_SCALAR_GLOBALS = (
     (0x80504760, 4),  # 18: TugOfWar.stocks
     (0x80504764, 4),  # 19: TugOfWar.teams
     (0x80504788, 4),  # 20: TugOfWar.is_1v1
-    (0x80477554, 4),  # 21: GameEnd.is_salty_runback
+    (0x8048B174, 4),  # 21: GameEnd.is_salty_runback
 )
 REMIX_TOGGLE_ADDRS = (
     # 31 Gameplay Settings (Toggles.asm, MatchSettings 0x24..0x42)
