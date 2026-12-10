@@ -108,6 +108,7 @@ enum class EventCode : uint8_t
     MatchResult       = 0x09,
     RngSeed           = 0x0C,
     PauseFrame        = 0x0D,
+    RemixSettings     = 0x0F,
 };
 
 // Core event, code 0x02. Written exactly once, immediately after
@@ -296,14 +297,42 @@ struct MatchSettingsEvent
     // last callback on the previous screen). Equal to sceneSeed whenever no
     // draw fell between the two callbacks; kept as a cross-check.
     int32_t sceneSeedPrev;
+    // Added in smash64 familyVersion 5. Smash Remix Global.frame_counter
+    // (0x8003CB30) read at the exact 0x16 screen-switch callback together with
+    // sceneSeed. Zero when no switch was observed or on non-Remix builds.
+    uint32_t sceneFrameCounter;
 };
-static_assert(sizeof(MatchSettingsEvent) == 87, "MatchSettingsEvent must be 87 bytes");
+static_assert(sizeof(MatchSettingsEvent) == 91, "MatchSettingsEvent must be 91 bytes");
 static_assert(offsetof(MatchSettingsEvent, rngSeed) == 0x20, "MatchSettingsEvent::rngSeed must be at 0x20");
 static_assert(offsetof(MatchSettingsEvent, teamAttack) == 0x4B, "MatchSettingsEvent::teamAttack must be at 0x4B");
 static_assert(offsetof(MatchSettingsEvent, sceneSeed) == 0x4C, "MatchSettingsEvent::sceneSeed must be at 0x4C");
 static_assert(offsetof(MatchSettingsEvent, sceneSeedValid) == 0x50, "MatchSettingsEvent::sceneSeedValid must be at 0x50");
 static_assert(offsetof(MatchSettingsEvent, sceneSeedDraws) == 0x51, "MatchSettingsEvent::sceneSeedDraws must be at 0x51");
 static_assert(offsetof(MatchSettingsEvent, sceneSeedPrev) == 0x53, "MatchSettingsEvent::sceneSeedPrev must be at 0x53");
+static_assert(offsetof(MatchSettingsEvent, sceneFrameCounter) == 0x57, "MatchSettingsEvent::sceneFrameCounter must be at 0x57");
+
+constexpr size_t kRemixSettingsChunkElements = 64;
+
+// smash64 extension event, code 0x0F (added in familyVersion 5). Chunked
+// Smash Remix live Toggles.asm values (kind 0), CSS Panel Menu per-port
+// overrides (kind 1), and scalar mode/match globals (kind 2), written once
+// immediately after MatchSettings on Remix builds. Always declared in
+// EventPayloads for smash64 files; non-Remix builds write zero events.
+// docs/RMGR_SPEC.md section 5.8.
+struct RemixSettingsEvent
+{
+    uint8_t  kind;                               // 0x00: 0 = Toggles.asm, 1 = CSS Panel Menu, 2 = scalar mode globals
+    uint8_t  reserved[3];                        // 0x01: always zero
+    uint32_t totalCount;                         // 0x04: total u32 elements in this kind
+    uint32_t offset;                             // 0x08: first element index in this chunk (multiple of 64)
+    uint32_t data[kRemixSettingsChunkElements];  // 0x0C: chunk values; elements past totalCount are zero
+};
+static_assert(sizeof(RemixSettingsEvent) == 268, "RemixSettingsEvent must be 268 bytes");
+static_assert(offsetof(RemixSettingsEvent, kind) == 0x00, "RemixSettingsEvent::kind must be at 0x00");
+static_assert(offsetof(RemixSettingsEvent, reserved) == 0x01, "RemixSettingsEvent::reserved must be at 0x01");
+static_assert(offsetof(RemixSettingsEvent, totalCount) == 0x04, "RemixSettingsEvent::totalCount must be at 0x04");
+static_assert(offsetof(RemixSettingsEvent, offset) == 0x08, "RemixSettingsEvent::offset must be at 0x08");
+static_assert(offsetof(RemixSettingsEvent, data) == 0x0C, "RemixSettingsEvent::data must be at 0x0C");
 
 // smash64 extension event, code 0x04. State-side data, captured after that
 // frame's physics/collision resolution - the resulting state. One event per
@@ -521,6 +550,7 @@ struct ReplayCheckpoint
     bool     hasPendingSceneSeed = false;
     int32_t  pendingSceneSeed = 0;
     int32_t  pendingSceneSeedPrev = 0;
+    uint32_t pendingSceneFrameCounter = 0;
     int32_t  prevCallbackSeed = 0;
 };
 
@@ -619,7 +649,7 @@ constexpr const char* kSmash64Family      = "smash64";
 // change to those definitions, including a new trailing field - see
 // docs/RMGR_SPEC.md sections 3.2 and 6. A writer bugfix that changes no
 // event definition doesn't bump it; clientName identifies those files.
-constexpr uint16_t kSmash64FamilyVersion = 4;
+constexpr uint16_t kSmash64FamilyVersion = 5;
 
 // FileHeader::clientName prefix; CoreGetVersion() is appended.
 constexpr const char* kClientNamePrefix = "RMG-K ";
@@ -637,11 +667,12 @@ ReplayMemory::RomVariant s_RomVariant = ReplayMemory::RomVariant::Unknown;
 // match that begins without a fresh switch gets "unknown": recording enabled
 // mid-session, or Smash Remix's Salty Runback, which rewrites the screen
 // byte from 0x16 to 0x16 and so never shows a change.
-int  s_PrevScreen = -1;
-bool s_HasPendingSceneSeed = false;
-int32_t s_PendingSceneSeed = 0;
-int32_t s_PendingSceneSeedPrev = 0; // seed at the last callback before the switch
-int32_t s_PrevCallbackSeed = 0;     // seed read on the previous callback
+int      s_PrevScreen = -1;
+bool     s_HasPendingSceneSeed = false;
+int32_t  s_PendingSceneSeed = 0;
+int32_t  s_PendingSceneSeedPrev = 0;    // seed at the last callback before the switch
+uint32_t s_PendingSceneFrameCounter = 0; // Remix Global.frame_counter at the 0x16 switch (0 on non-Remix)
+int32_t  s_PrevCallbackSeed = 0;        // seed read on the previous callback
 
 // SSB64's RNG step (sySetRandomSeed/syUtilsRandom: seed = seed * 214013 + 2531011, mod 2^32).
 // Smash Remix draws ~970 times per fighter during battle load (~3900 for 4 players),
@@ -852,10 +883,14 @@ void WriteEventPayloadsEvent(bool familyRecognized)
         {EventCode::MatchSettings,     static_cast<uint16_t>(sizeof(MatchSettingsEvent))},
         {EventCode::MatchResult,       static_cast<uint16_t>(sizeof(MatchResultEvent))},
         {EventCode::RngSeed,           static_cast<uint16_t>(sizeof(RngSeedEvent))},
-        // Always declared in every familyVersion 4 smash64 file even when
+        // Always declared in every familyVersion 4+ smash64 file even when
         // zero pauses occurred, so a reader can distinguish "no pauses"
         // from "unknown (v3 or earlier)".
         {EventCode::PauseFrame,        static_cast<uint16_t>(sizeof(PauseFrameEvent))},
+        // Always declared in every familyVersion 5+ smash64 file; Remix builds
+        // write kinds 0/1/2 immediately after MatchSettings, non-Remix builds
+        // write zero RemixSettings events.
+        {EventCode::RemixSettings,     static_cast<uint16_t>(sizeof(RemixSettingsEvent))},
     };
     constexpr size_t kCoreCount    = sizeof(kCoreSizes) / sizeof(kCoreSizes[0]);
     constexpr size_t kSmash64Count = sizeof(kSmash64Sizes) / sizeof(kSmash64Sizes[0]);
@@ -1036,6 +1071,33 @@ std::string BuildFileName(time_t now, const std::array<std::string, 4>& playerNa
 
     filename += ".rmgr";
     return filename;
+}
+
+// Writes one chunked RemixSettings (0x0F) group for `kind`, 64 u32 elements
+// per chunk in ascending offset order (or one all-zero chunk if count == 0).
+void WriteRemixSettingsKind(uint8_t kind, const uint32_t* values, size_t count)
+{
+    if (count == 0)
+    {
+        RemixSettingsEvent emptyEvent{};
+        emptyEvent.kind       = kind;
+        emptyEvent.totalCount = 0;
+        emptyEvent.offset     = 0;
+        WriteEvent(EventCode::RemixSettings, emptyEvent);
+        return;
+    }
+
+    const uint32_t totalCount = static_cast<uint32_t>(count);
+    for (size_t offset = 0; offset < count; offset += kRemixSettingsChunkElements)
+    {
+        RemixSettingsEvent chunkEvent{};
+        chunkEvent.kind       = kind;
+        chunkEvent.totalCount = totalCount;
+        chunkEvent.offset     = static_cast<uint32_t>(offset);
+        const size_t chunkLen = std::min<size_t>(kRemixSettingsChunkElements, count - offset);
+        std::memcpy(chunkEvent.data, values + offset, chunkLen * sizeof(uint32_t));
+        WriteEvent(EventCode::RemixSettings, chunkEvent);
+    }
 }
 
 // Resets per-match state and buffers the header/MatchStart(/MatchSettings)
@@ -1286,11 +1348,13 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
         settingsEvent.rngSeed           = matchInfo.rngSeed;
         if (s_HasPendingSceneSeed)
         {
-            // Always record the captured screen-switch seed so an unverified
-            // seed is not discarded; sceneSeedValid indicates whether the
-            // self-check confirmed rngSeed is reachable from sceneSeed.
-            settingsEvent.sceneSeed     = s_PendingSceneSeed;
-            settingsEvent.sceneSeedPrev = s_PendingSceneSeedPrev;
+            // Always record the captured screen-switch seed (and Remix
+            // Global.frame_counter) so an unverified seed is not discarded;
+            // sceneSeedValid indicates whether the self-check confirmed
+            // rngSeed is reachable from sceneSeed.
+            settingsEvent.sceneSeed         = s_PendingSceneSeed;
+            settingsEvent.sceneSeedPrev     = s_PendingSceneSeedPrev;
+            settingsEvent.sceneFrameCounter = s_PendingSceneFrameCounter;
             const int draws = StepsToReachSeed(s_PendingSceneSeed, matchInfo.rngSeed);
             if (draws >= 0)
             {
@@ -1310,6 +1374,7 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
             }
         }
         s_HasPendingSceneSeed = false; // one match per screen switch
+        s_PendingSceneFrameCounter = 0;
 
         ReplayMemory::RemixSettings remixSettings = ReplayMemory::ReadRemixSettings();
         settingsEvent.hitstun               = remixSettings.hitstun;
@@ -1372,6 +1437,20 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
         }
 
         WriteEvent(EventCode::MatchSettings, settingsEvent);
+
+        if (s_RomVariant == ReplayMemory::RomVariant::Remix)
+        {
+            const std::vector<uint32_t> toggles = ReplayMemory::ReadRemixTogglesList();
+            WriteRemixSettingsKind(0, toggles.data(), toggles.size());
+
+            const std::array<uint32_t, ReplayMemory::kRemixCssPanelElementCount> cssPanel =
+                ReplayMemory::ReadRemixCssPanelSettings();
+            WriteRemixSettingsKind(1, cssPanel.data(), cssPanel.size());
+
+            const std::array<uint32_t, ReplayMemory::kRemixModeGlobalCount> modeGlobals =
+                ReplayMemory::ReadRemixModeGlobals();
+            WriteRemixSettingsKind(2, modeGlobals.data(), modeGlobals.size());
+        }
     }
 
     s_HasPendingRecording = true;
@@ -1572,6 +1651,7 @@ void SaveRollbackCheckpoint(int gekkoFrame)
     cp.hasPendingSceneSeed       = s_HasPendingSceneSeed;
     cp.pendingSceneSeed          = s_PendingSceneSeed;
     cp.pendingSceneSeedPrev      = s_PendingSceneSeedPrev;
+    cp.pendingSceneFrameCounter  = s_PendingSceneFrameCounter;
     cp.prevCallbackSeed          = s_PrevCallbackSeed;
     s_Checkpoints.push_back(cp);
     if (s_Checkpoints.size() > kMaxRollbackCheckpoints)
@@ -1610,6 +1690,7 @@ void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo, i
 {
     // Whatever comes next (a Salty Runback, say) did not pass through a screen switch.
     s_HasPendingSceneSeed = false;
+    s_PendingSceneFrameCounter = 0;
     if (!s_HasPendingRecording)
     {
         return;
@@ -1882,11 +1963,13 @@ void StepFrame(int rollbackGekkoFrame)
     {
         s_PendingSceneSeed = ReplayMemory::ReadRngSeed();
         s_PendingSceneSeedPrev = s_PrevCallbackSeed;
+        s_PendingSceneFrameCounter = ReplayMemory::ReadGlobalFrameCounter();
         s_HasPendingSceneSeed = true;
     }
     else if (screen != ReplayMemory::kVsBattleScreenId)
     {
         s_HasPendingSceneSeed = false;
+        s_PendingSceneFrameCounter = 0;
     }
     s_PrevScreen = screen;
     s_PrevCallbackSeed = ReplayMemory::ReadRngSeed();
@@ -2096,6 +2179,7 @@ CORE_EXPORT void OnEmulationStart(void)
 
     s_PrevScreen = -1;
     s_HasPendingSceneSeed = false;
+    s_PendingSceneFrameCounter = 0;
 
     s_State = enabled ? State::WaitingForMatch : State::Idle;
     if (enabled)
@@ -2250,6 +2334,7 @@ CORE_EXPORT void OnRollbackLoad(int loadFrame)
         s_InvalidatedSawNonCountdown = false;
         s_FrameNumber = 0;
         s_HasPendingSceneSeed = false;
+        s_PendingSceneFrameCounter = 0;
         s_PrevSaltyRunbackActive = ReplayMemory::IsSaltyRunbackActive();
         s_Checkpoints.clear();
     };
@@ -2330,6 +2415,7 @@ CORE_EXPORT void OnRollbackLoad(int loadFrame)
     s_HasPendingSceneSeed    = cp.hasPendingSceneSeed;
     s_PendingSceneSeed       = cp.pendingSceneSeed;
     s_PendingSceneSeedPrev   = cp.pendingSceneSeedPrev;
+    s_PendingSceneFrameCounter = cp.pendingSceneFrameCounter;
     s_PrevCallbackSeed       = cp.prevCallbackSeed;
 
     if (cp.hasPendingRecording)

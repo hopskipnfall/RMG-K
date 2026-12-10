@@ -10,6 +10,7 @@
 #ifndef REPLAY_MEMORY_HPP
 #define REPLAY_MEMORY_HPP
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -313,6 +314,33 @@ StageHazards ReadStageHazards(uint8_t stageId);
 // ReadMatchInfo() - see RemixSettings's own doc comment. All zeros unless
 // the variant is Remix (the addresses lie outside a 4 MB RDRAM elsewhere).
 RemixSettings ReadRemixSettings(void);
+
+// Smash Remix Global.frame_counter (0x8003CB30, monotonic VI-rate counter used
+// by Global.get_random_int_safe_ and Rage smoke). Returns 0 on non-Remix
+// builds (vanilla NA/JP and 19XXTE do not read it for gameplay or RNG).
+uint32_t ReadGlobalFrameCounter(void);
+
+// Walks Smash Remix's Toggles.block_head_table[0..4] (0x80469DEC on Remix
+// 2.0.1) in list order, skipping TITLE (0) and INPUT (11) entries, and returns
+// every live entry+0x04 value word (531 u32s on Remix 2.0.1). Empty on
+// non-Remix builds. Bounded and pointer-validated against corrupt/cyclic lists.
+std::vector<uint32_t> ReadRemixTogglesList(void);
+
+// Number of u32 elements in RemixSettings kind 1 (19 VS CharacterSelectDebugMenu
+// per-port arrays x 4 ports, item-major) and kind 2 (22 scalar Remix mode/match
+// globals, starting with SRAM.REVISION).
+constexpr size_t kRemixCssPanelElementCount = 19 * 4;
+constexpr size_t kRemixModeGlobalCount      = 22;
+
+// Reads the 19 VS CharacterSelectDebugMenu per-port u32[4] override arrays in
+// item-major order (item * 4 + port). All zeros on non-Remix builds.
+std::array<uint32_t, kRemixCssPanelElementCount> ReadRemixCssPanelSettings(void);
+
+// Reads the 22 scalar Remix mode/match globals (sramRevision, vsModeFlag,
+// twelveCbFlag, KOTH, Stamina, StockMode byte tables zero-extended to u32,
+// TagTeam, Smashketball, TugOfWar, isSaltyRunback). All zeros on non-Remix
+// builds.
+std::array<uint32_t, kRemixModeGlobalCount> ReadRemixModeGlobals(void);
 } // namespace ReplayMemory
 
 #endif // REPLAY_MEMORY_HPP

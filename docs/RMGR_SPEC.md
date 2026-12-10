@@ -55,7 +55,7 @@ A file *additionally* contains a **game-family extension** event set when `FileH
 | Byte order | Big-endian | Little-endian | Matches the host platforms; structs are written as-is |
 | Scope | Melee only | Any N64 title: core events always, game-family extension events when the game is recognized | One format across N64 games |
 | Versioning | One major.minor.build version in Game Start covers every field | A container version, a version per game family's extension spec, and the writer's name and version | The container, a family's game data and the writer change independently, so each gets its own field |
-| Event codes | 0x35–0x41; Event Payloads begins with its own byte size (3n+1) | 0x01–0x0E; Event Payloads begins with an entry count | Arbitrary; no practical difference. A count byte allows up to 255 event types; a 3n+1 size byte caps the list at 84 |
+| Event codes | 0x35–0x41; Event Payloads begins with its own byte size (3n+1) | 0x01–0x0F; Event Payloads begins with an entry count | Arbitrary; no practical difference. A count byte allows up to 255 event types; a 3n+1 size byte caps the list at 84 |
 | Per-frame events | Frame Start, Pre-Frame, Post-Frame, Item Update, Frame Bookend | InputFrame (core); StateFrame, ItemUpdate, StageHazardUpdate, PauseFrame (smash64); no frame start or end markers | Inputs are game-agnostic; state and pause frames belong to the game family |
 | RNG seed | In Game Start, every Frame Start and every Pre-Frame | `sceneSeed` once in MatchSettings (taken at the switch to the battle scene), plus an `RngSeed` event (§5.6) on the first frame and on every frame where the seed changed | Writing it only when it changes keeps the size small, since the seed changes on a minority of frames. A reader recovers the draw count by stepping the LCG |
 | Inputs | Processed sticks and triggers (floats), processed and physical buttons, physical triggers, raw stick bytes | Processed buttons (u16) and stick X/Y (i8) on ongoing frames (`frame >= 1`); raw device state on `frame <= 0` and `PauseFrame` | Processed values cover both human and CPU ports during play; raw device state preserves pause and pre-GO button holds |
@@ -86,7 +86,7 @@ There is no footer, no trailing metadata block, and no UBJSON/JSON wrapper of an
 | --: | --: | --- | --- | --- |
 | 0x00 | 4 | `char[4]` | `magic` | Always the ASCII bytes `R`, `M`, `G`, `R` (no NUL). |
 | 0x04 | 1 | `u8` | `version` | Container format version. `6` for everything described here. |
-| 0x05 | 2 | `u16` | `familyVersion` | Version of the `gameFamily` extension spec this file follows, e.g. `4` for the `smash64` events in §5. `0` when `gameFamily` is empty. See §3.2. |
+| 0x05 | 2 | `u16` | `familyVersion` | Version of the `gameFamily` extension spec this file follows, e.g. `5` for the `smash64` events in §5. `0` when `gameFamily` is empty. See §3.2. |
 | 0x07 | 1 | `u8` | `reserved` | Always zero. Reserved for future header fields. |
 | 0x08 | 16 | `char[16]` | `gameFamily` | NUL-padded ASCII identifier for which game-family extension event set (§5) applies, e.g. `"smash64"`. **All-zero** (empty) if the loaded ROM's game family isn't recognized by this recorder — the file is still a fully valid core-only recording in that case, just with no extension events. Truncated if longer than 16 bytes (no defined family name is expected to need that much room). |
 | 0x18 | 64 | `char[64]` | `goodName` | The recorded ROM's `GoodName` (mupen64plus-core's ROM database identity string), UTF-8, NUL-padded — not necessarily NUL-terminated if it fills the field. Truncated (at a character boundary, §7) if longer than 64 bytes. All-zero if the ROM database has no identity for the loaded ROM. |
@@ -245,7 +245,7 @@ The contents are the emulated save memory when the recorder opened the file, whi
 
 ## 5. `smash64` game-family extension events
 
-Present only when `FileHeader.gameFamily == "smash64"`, except `EventPayloads` (§5.0), which every file has. The events below are `smash64` family version `4` (`FileHeader.familyVersion == 4`). Readers must also accept earlier versions (including `familyVersion` 3, which has no negative countdown frames and no `PauseFrame` events); see §6.
+Present only when `FileHeader.gameFamily == "smash64"`, except `EventPayloads` (§5.0), which every file has. The events below are `smash64` family version `5` (`FileHeader.familyVersion == 5`). Readers must also accept earlier versions (including `familyVersion` 4, which lacks `RemixSettings` and `sceneFrameCounter`, and `familyVersion` 3, which also lacks negative countdown frames and `PauseFrame` events); see §6.
 
 **Recognized builds.** All recognized builds are matched by mupen64plus-core's ROM database `GoodName` (`mupen64plus.ini`, written verbatim to `FileHeader.goodName` per §3.1):
 
@@ -257,7 +257,8 @@ Present only when `FileHeader.gameFamily == "smash64"`, except `EventPayloads` (
 
 All five builds share the same `familyVersion` and the exact same event layouts (§3.2), with these differences for vanilla and 19XXTE:
 
-- `MatchSettings` is the same size (87 bytes), but the 39 Remix `Toggles.asm` fields are always `0` (not applicable; see §3.2).
+- `MatchSettings` is the same size (91 bytes), but the 39 Remix `Toggles.asm` fields and `sceneFrameCounter` are always `0` (not applicable; see §3.2), and `RemixSettings` (`0x0F`) is declared in `EventPayloads` with zero events written.
+- **Hold-to-pause:** vanilla NA and vanilla JP pause immediately on a 1-frame START tap (`button_tap & 0x1000`); 19XXTE 1.6 has a hardcoded 30-frame hold-to-pause (triggering on the 31st consecutive frame START is held, with no toggle); Smash Remix uses its live `Hold To Pause` toggle (`RemixSettings` `kind 0`, index `1` on `SmashRemix2.0.1`, §5.8).
 - Salty Runback does not exist, so a match only ends via `game_status == 5` (or abort/reset).
 - `gameType` is the raw byte (vanilla stock-only is `2`, not Remix's forced `3`); don't infer stock mode from it.
 - Combo fields keep the same addresses but use vanilla combo rules (no Remix `Combo.asm` chain extension). Playable character IDs are `0x00`-`0x0B` (vanilla range `0x00`-`0x1C` in §8.1), stage IDs `0x00`-`0x10`. On 19XXTE, stage `0x0E` is labeled "Battlefield" (Duel Zone in vanilla).
@@ -282,13 +283,13 @@ Each entry:
 | +0x00 | 1 | `u8` | `code` | The event command code this entry describes. |
 | +0x01 | 2 | `u16` | `size` | That event's payload size, in bytes. |
 
-A current writer's file with `gameFamily` empty declares only the six core codes (`MatchStart`, `InputFrame`, `MatchEnd`, `SessionSettings`, `CheatCode`, `SaveData`). A `smash64` file declares those six plus the seven below (`StateFrame`, `ItemUpdate`, `StageHazardUpdate`, `MatchSettings`, `MatchResult`, from `familyVersion` 3 `RngSeed`, and from `familyVersion` 4 `PauseFrame`). Every `familyVersion` 4 `smash64` file declares `PauseFrame` (`0x0D`) even when no pauses occurred during the match, so a reader can distinguish "no pauses" (code `0x0D` declared, zero `PauseFrame` events) from "pauses unknown" (`familyVersion` 3 or earlier, code `0x0D` not declared). **A parser must always read an event's size from that file's own `EventPayloads` event, never hardcode it, and must always read `count` itself rather than assuming a fixed number of entries** — this is exactly why a reader that doesn't recognize a `gameFamily` (or an older reader facing a newer family version's appended fields) can still parse the rest of a file correctly.
+A current writer's file with `gameFamily` empty declares only the six core codes (`MatchStart`, `InputFrame`, `MatchEnd`, `SessionSettings`, `CheatCode`, `SaveData`). A `smash64` file declares those six plus the eight below (`StateFrame`, `ItemUpdate`, `StageHazardUpdate`, `MatchSettings`, `MatchResult`, from `familyVersion` 3 `RngSeed`, from `familyVersion` 4 `PauseFrame`, and from `familyVersion` 5 `RemixSettings`). Every `familyVersion` 4+ `smash64` file declares `PauseFrame` (`0x0D`) even when no pauses occurred during the match, so a reader can distinguish "no pauses" (code `0x0D` declared, zero `PauseFrame` events) from "pauses unknown" (`familyVersion` 3 or earlier, code `0x0D` not declared). Every `familyVersion` 5+ `smash64` file declares `RemixSettings` (`0x0F`, 268 bytes), including non-Remix builds (which write zero `RemixSettings` events). **A parser must always read an event's size from that file's own `EventPayloads` event, never hardcode it, and must always read `count` itself rather than assuming a fixed number of entries** — this is exactly why a reader that doesn't recognize a `gameFamily` (or an older reader facing a newer family version's appended fields) can still parse the rest of a file correctly.
 
 ### 5.1 Match Settings — code `0x08`
 
-Written exactly once, after `MatchStart` and its `SessionSettings`, `CheatCode` and `SaveData` events (§4.4–§4.6), before any per-frame event. Everything Smash-specific and static for the whole match. `characterId`, `costumeId`, `teamColor`, `portTeam`, `portHandicap` and `portCpuLevel` all come from the per-port `SCPlayerData` slot struct the character-select screen fills in before the match, so they are valid even when this event is written during the pre-match countdown before fighters spawn (unseated ports leave `portHandicap` and `portCpuLevel` at `0`). Some early writers read `portHandicap` and `portCpuLevel` from the spawned fighter instead, so their files can hold `0` for seated ports on the first match after the game booted; only `clientName` tells them apart. Smash Remix CSS debug-menu overrides (per-port handicap, damage, knockback, shield, size, and similar) are not captured.
+Written exactly once, after `MatchStart` and its `SessionSettings`, `CheatCode` and `SaveData` events (§4.4–§4.6), before any `RemixSettings` (§5.8) or per-frame event. Everything Smash-specific and static for the whole match. `characterId`, `costumeId`, `teamColor`, `portTeam`, `portHandicap` and `portCpuLevel` all come from the per-port `SCPlayerData` slot struct the character-select screen fills in before the match, so they are valid even when this event is written during the pre-match countdown before fighters spawn (unseated ports leave `portHandicap` and `portCpuLevel` at `0`). Some early writers read `portHandicap` and `portCpuLevel` from the spawned fighter instead, so their files can hold `0` for seated ports on the first match after the game booted; only `clientName` tells them apart. From `familyVersion` 5, Smash Remix CSS Panel Menu per-port overrides and mode globals are captured in `RemixSettings` (§5.8).
 
-Payload size: **87 bytes** (76 in `familyVersion` 2, which lacks the four `scene*` fields; 75 in `familyVersion` 1, which also lacks `teamAttack`).
+Payload size: **91 bytes** (87 in `familyVersion` 3–4, which lack `sceneFrameCounter`; 76 in `familyVersion` 2, which also lacks the four `scene*` fields; 75 in `familyVersion` 1, which also lacks `teamAttack`).
 
 | Offset | Size | Type | Field | Notes |
 | --: | --: | --- | --- | --- |
@@ -351,12 +352,13 @@ Payload size: **87 bytes** (76 in `familyVersion` 2, which lacks the four `scene
 | 0x50 | 1 | `u8` | `sceneSeedValid` | `1` if `sceneSeed` was captured at the screen switch and passed the recorder's self-check; `0` if no switch was seen (in which case `sceneSeed`, `sceneSeedDraws` and `sceneSeedPrev` are `0`) or if the self-check did not verify reachability (`sceneSeed` and `sceneSeedPrev` are still written, `sceneSeedDraws` is `0`). Added in `familyVersion` 3. |
 | 0x51 | 2 | `u16` | `sceneSeedDraws` | Exact number of RNG draws from `sceneSeed` to `rngSeed` (`0`..`65535`): stepping `sceneSeed` through the LCG this many times gives `rngSeed`. `0` when `sceneSeedValid` is `0`. These are the stage-setup and fighter-spawn draws plus any before the recorder opened the file. Added in `familyVersion` 3. |
 | 0x53 | 4 | `i32` | `sceneSeedPrev` | The seed on the last frame callback before the switch (the last callback on the previous screen). Added in `familyVersion` 3. |
+| 0x57 | 4 | `u32` | `sceneFrameCounter` | Smash Remix `Global.frame_counter` (`0x8003CB30`), read on the exact `0x16` VS battle screen switch callback together with `sceneSeed`. `0` when no switch was observed and `0` on non-Remix builds (vanilla NA/JP, 19XXTE). Added in `familyVersion` 5. |
 
 **RNG seed and determinism.** The game has one RNG: `sSYUtilsRandomSeed` (`0x8003B940` on NA/Remix, `0x8003BD50` on JP; big-endian `s32`), a classic LCG. Every "random" draw anywhere — item spawns, CPU decisions, hit-effect variance, damage rolls, Whispy Woods' timing, and more — advances it via `seed = (seed * 214013 + 2531011) mod 2^32`. There's no per-mechanic seed, and any 32-bit value is valid state. It is never reset; it keeps advancing from power-on, including on menus.
 
 `rngSeed` is the value at the moment the recorder opened the file, which is **not enough to re-simulate a match**. When the battle scene loads, stage setup draws from the RNG before the recorder can look. On Dream Land these draws include Whispy's wind wait, Whispy's blink wait (`grPupupuInitAll`) and the background-actor spawner's wait (`efGroundMakeAppearActor`). The recorder opens the file once `game_status` reads `0` or `1`, so whether `rngSeed` was captured before or after those draws depends on what the game was doing beforehand, and the same match can record different values. Seeding a replay with `rngSeed` therefore drifts the stage's RNG-driven events and everything downstream. The field keeps its original meaning so existing files stay interpretable.
 
-`sceneSeed` is the fix. The recorder watches the current-screen id on every frame callback (`0x800A4AD0` on NA/Remix, `0x800A2A90` on JP). On the callback where it changes from any other value to the VS battle screen (`0x16`), it reads the seed. Stage setup has not run yet, the value equals the seed on the last frame of stage select, and the next draws are the stage's own initialization. To re-simulate a match, a replayer boots the game with the `SessionSettings`, the `CheatCode` cheats and, when present, the `SaveData` save loaded as the cartridge's save; reaches the battle with the `MatchSettings`; sets `sSYUtilsRandomSeed = sceneSeed` at the switch to the battle screen; lets the game run its own stage init; and feeds the recorded inputs in the following order:
+`sceneSeed` is the fix. The recorder watches the current-screen id on every frame callback (`0x800A4AD0` on NA/Remix, `0x800A2A90` on JP). On the callback where it changes from any other value to the VS battle screen (`0x16`), it reads the seed — and, on Smash Remix builds, `Global.frame_counter` (`0x8003CB30`, stored as `sceneFrameCounter`). Stage setup has not run yet, the value equals the seed on the last frame of stage select, and the next draws are the stage's own initialization. To re-simulate a match, a replayer boots the game with the `SessionSettings`, the `CheatCode` cheats and, when present, the `SaveData` save loaded as the cartridge's save; reaches the battle with the `MatchSettings`; at the switch to the battle screen (`0x16`), sets `sSYUtilsRandomSeed = sceneSeed` and — on Smash Remix builds — writes `Global.frame_counter = sceneFrameCounter` and injects the recorded `RemixSettings` `kind 0`, `kind 1`, and `kind 2` values (§5.8); lets the game run its own stage init; and feeds the recorded inputs in the following order:
 
 1. Feed neutral (`buttons = 0`, `stickX = 0`, `stickY = 0`) on any emulated frames before the first recorded countdown frame, then feed the countdown `InputFrame` events (`-N`..`-1`) in frame order, one emulated frame per `frame`.
 2. For each ongoing frame `F = 0, 1, ...`, feed `F`'s `InputFrame` events as one emulated frame, immediately followed by any `PauseFrame` events with `frame == F` in ascending `pauseIndex` order (`0`..`k`), each `pauseIndex` as a separate emulated frame.
@@ -373,7 +375,7 @@ Self-check. When the file is opened, the recorder always stores the captured `sc
 
 Seeding does not make already-recorded state fields independently derivable: a replayer still has to run the simulation.
 
-**Gameplay/stage settings.** The 39 fields from `hitstun` through `yoshiIslandCloudAnims` are Smash Remix's own `Toggles.asm` menu-configured mutators — **match properties, captured once alongside the rest of `MatchSettings`, not per-frame data**: they reflect the setting in effect for the whole match, not anything that can change frame to frame. Every value is a raw `u8` read from a 4-byte, big-endian memory word (the *live value* at a `Toggles.asm` entry's `+0x4` offset, not the entry's own base address) — see §5.1.1/§5.1.2 for what each value means. Out of Remix's full settings surface, this intentionally covers only the "Gameplay Settings" and core "Stage Settings" categories — the ~18 named plus ~170 auto-generated per-stage/per-track random-pool toggles (stage selection weighting, music selection weighting, and similar), and the Player Tags/other cosmetic-only settings, are not captured. Any of those can be added later the same way, via an ordinary field-append, if a concrete need comes up.
+**Gameplay/stage settings.** The 39 fields from `hitstun` through `yoshiIslandCloudAnims` are Smash Remix's own `Toggles.asm` menu-configured mutators — **match properties, captured once alongside the rest of `MatchSettings`, not per-frame data**: they reflect the setting in effect for the whole match, not anything that can change frame to frame. Every value is a raw `u8` read from a 4-byte, big-endian memory word (the *live value* at a `Toggles.asm` entry's `+0x4` offset, not the entry's own base address) — see §5.1.1/§5.1.2 for what each value means. In `familyVersion` 5+, these 39 bytes remain populated for backward compatibility with older readers while the complete Smash Remix settings surface (all `Toggles.asm` values, CSS Panel Menu per-port overrides, and scalar mode globals) is recorded in `RemixSettings` (§5.8).
 
 #### 5.1.1 Gameplay settings — value meanings
 
@@ -473,7 +475,7 @@ Payload size: **71 bytes**.
 | 0x21 | 1 | `u8` | `jumpsRemaining` | `jumpsMax` (per-character) minus `jumps_used`, which resets to `0` on landing. `0` through most of a grounded match is normal. |
 | 0x22 | 1 | `u8` | `groundedState` | `0` grounded, `1` airborne. |
 | 0x23 | 1 | `u8` | `hurtboxState` | The motion-script hit status (`GMHitStatus`, low byte of `hitstatus`, `FTStruct+0x5B8`): `0` hurtboxes off, `1` normal, `2` invincible (can be hit, takes no damage/knockback), `3` intangible (can't be hit). Dodges, rolls and ledge-grab intangibility show here; respawn invincibility doesn't (see `specialHitStatus`), and Super Star item invincibility isn't recorded. |
-| 0x24 | 2 | `u16` | `hitstunCounter` | Non-zero while in hitstun. |
+| 0x24 | 2 | `u16` | `hitstunCounter` | Remaining hitstun frames (`FTStruct+0xB1A`). From `familyVersion` 5, masked to `0` on all builds unless the fighter is in hitstun (`(FTStruct+0x18C & 1) != 0` or `FTStruct+0x7EC != 0`). See note below. |
 | 0x26 | 4 | `u32` | `actionFrameCounter` | Frame counter of the current action state (resets when the action state changes). |
 | 0x2A | 4 | `u32` | `comboHitCount` | Belongs to the *victim* (this port), not the attacker: hits taken in the current unbroken chain. `0` = no active chain, `1` = a single hit, `2+` = an actual combo. |
 | 0x2E | 4 | `u32` | `comboDamage` | Running damage dealt within the same chain as `comboHitCount`; zeroes at the same instant. |
@@ -498,6 +500,11 @@ The game treats `hurtboxState` and `specialHitStatus` as independent layers acti
 | Everyone else | Not meaningful | — |
 
 These values appear to **persist through losing a stock**. In the decompilation, every reset of Samus's/DK's `charge_level` and Kirby's `copy_id` is tied to a gameplay event (firing the charge, losing the copy ability, the 1-in-12 roll when hit), and the respawn path (`ftcommonrebirth.c`, `ftcommondead.c`, `ftcommonentry.c`) doesn't clear them. This comes from reading the code, not from testing in a live game — treat them as persisting until a recording shows otherwise.
+
+**Union aliasing in `hitstunCounter` and `characterSpecific`.** Two `StateFrame` fields read from per-status or per-character unions in `FTStruct`:
+
+- `hitstunCounter` (`FTStruct+0xB1A`) is the low 16 bits of `fp->status_vars` (`+0xB18`), which `ftMainSetStatus()` does not zero on action changes. From `familyVersion` 5, writers read `+0xB1A` only when `(FTStruct+0x18C & 1) != 0` (`fp->is_hitstun`) or `FTStruct+0x7EC != 0` (`fp->knockback`, set during wall-bounce hitstun where `is_hitstun` is cleared), and write `0` otherwise on all `smash64` builds. In `familyVersion` 4 and earlier, `+0xB1A` was read unconditionally, so outside hitstun it can contain aliased `status_vars` bits including stale `GObj*` heap-pointer low halfwords (for example Pikachu's Down-B `thunder_gobj`, Yoshi's egg, Ness/Lucas's PK Thunder, or Sonic's Homing Attack) that differ between identical runs.
+- `characterSpecific` (`FTStruct+0xADC`) is the first 32-bit word of `fp->passive_vars`. For some characters and items — notably Link and Young Link's active boomerang (`boomerang_gobj`), King Dedede's minion, and any fighter's Flashbang — this word holds a `GObj*` heap pointer whose RDRAM address can differ between runs even when gameplay is identical. Re-simulation comparators should ignore `characterSpecific` for characters other than those in the table above.
 
 ### 5.3 Item Update — code `0x06`
 
@@ -601,6 +608,77 @@ Pauses cannot occur during the pre-match countdown (`game_status == 0` runs `gcR
 
 **No `StateFrame` or `RngSeed`.** Paused frames do not emit `StateFrame`, `ItemUpdate`, `StageHazardUpdate`, or `RngSeed` events. Verified against the **vanilla SSB64 decompilation** (`ssb-decomp-re`): while `game_status` is `2` (`Pause`) or `3` (`Unpause`), `ifCommonBattleUpdateInterfaceAll()` (`src/if/ifcommon.c`) skips `gcRunAll()` entirely — halting all fighter, CPU AI, item, weapon, stage-hazard, particle, and HUD update processes — and executes only `ifCommonBattlePauseUpdateInterface()` / `ifCommonBattlePauseRestoreInterfaceAll()`, `gmCameraRunFuncCamera()` (`src/gm/gmcamera.c`), `grWallpaperRunProcessAll()` (`src/gr/grwallpaper.c`), and `ifCommonSetMaxNumGObj()`, plus `syControllerFuncRead()` and `gcDrawAll()`. None of these functions, nor any display callback, calls `syUtilsRand*` or modifies `sSYUtilsRandomSeed`. Smash Remix and 19XXTE pause hooks have not been audited; if a modded build did draw from `sSYUtilsRandomSeed` while paused, those draws would show up on the next ongoing frame's `RngSeed` event (since pauses never reset the `RngSeed` comparison baseline, §5.6).
 
+### 5.8 Remix Settings — code `0x0F`
+
+Added in `familyVersion` 5. Captures Smash Remix's live settings surface — all `Toggles.asm` menu toggles (`kind 0`), all 19 VS Character Select Panel Menu per-port overrides (`kind 1`), and scalar Remix mode/match globals (`kind 2`) — in fixed-size chunks of 64 `u32` elements. Written once immediately after `MatchSettings` (`0x08`) and before any per-frame event on Smash Remix builds. Always declared in `EventPayloads` (`0x01`) for every `familyVersion` 5+ `smash64` file; non-Remix builds (vanilla NA/JP, 19XXTE) write zero `RemixSettings` events.
+
+Payload size: **268 bytes.**
+
+| Offset | Size | Type | Field | Notes |
+| --: | --: | --- | --- | --- |
+| 0x00 | 1 | `u8` | `kind` | Which setting table: `0` = `Toggles.asm` live values, `1` = CSS Panel Menu per-port arrays, `2` = scalar mode/match globals. Skip unknown `kind` values. |
+| 0x01 | 3 | `u8[3]` | `reserved` | Always zero. |
+| 0x04 | 4 | `u32` | `totalCount` | Total number of `u32` elements in this `kind`. `0` is written as exactly one chunk with `offset == 0` and `data` all zero. |
+| 0x08 | 4 | `u32` | `offset` | Element index (not byte offset) of `data[0]`, a multiple of `64`. |
+| 0x0C | 256 | `u32[64]` | `data` | Little-endian `u32` element values for indices `offset`..`offset + 63`. Elements at index `>= totalCount` are zero. |
+
+**Reconstructing each kind.** Group events by `kind`. A valid group consists of `ceil(totalCount / 64)` consecutive chunks (or `1` chunk when `totalCount == 0`) in ascending `offset` (`0, 64, 128, ...`) with no gaps or repeats and identical `totalCount`. If a group breaks any of these rules, treat that `kind` as unknown. Skip any `kind` value you do not recognize.
+
+**`kind = 0`: `Toggles.asm` live values.** Captures every live toggle value (`entry + 0x04`) across Smash Remix's five saved toggle submenus by walking `Toggles.block_head_table[0..4]` (`0x80469DEC` on `SmashRemix2.0.1`: `block_remix`, `block_gameplay`, `block_music`, `block_stage`, `block_pokemon`, five consecutive big-endian `u32` head pointers):
+
+1. For each list `i = 0..4`, start at `node = ReadU32(block_head_table + i * 4)`.
+2. While `node != 0`: verify `node` is a 4-byte-aligned KSEG0 RDRAM address (`0x80000000 <= node <= 0x807FFFE0` and `(node & 3) == 0`; stop walking the list if invalid) and enforce a total walked-node cap (`4096`) to guard against corrupt cycles.
+3. Read `type = ReadU32(node + 0x00)`, `val = ReadU32(node + 0x04)`, and `next = ReadU32(node + 0x1C)`.
+4. If `type != 0` (`Menu.type.TITLE`) and `type != 11` (`Menu.type.INPUT`), append `val`.
+5. Advance `node = next`.
+
+On `SmashRemix2.0.1`, this walk yields **531** elements across 9 chunks (`0..530`). Element indices are **per `goodName`** (and cross-checked by `kind 2` element `0`, `sramRevision`); a replayer does not need a name table — it performs the exact same walk on the matching ROM at the `0x16` screen switch, verifies the walked entry count equals `totalCount`, and writes `values[i]` back into each entry's `+0x04` word. See §8.8 for the `SmashRemix2.0.1` index-to-name reference.
+
+**`kind = 1`: CSS Panel Menu per-port overrides.** Always emitted on Smash Remix builds. Contains the 19 VS-applicable `CharacterSelectDebugMenu` per-port `u32[4]` override arrays in **item-major** order (`index = item * 4 + port`, `port = 0..3`; **76** `u32` elements across 2 chunks). Every array is zero-initialized at boot and never saved to SRAM. Values are read as big-endian `u32` words (`Initial Damage` spans `0..999`):
+
+| Item | Name | RDRAM (`u32[4]`) | Range / Notes |
+| --: | --- | --- | --- |
+| 0 | `Shield` | `0x804E0808` | `0..17` (shield bubble color) |
+| 1 | `PlayerTag` | `0x8050ECCC` | `0..20` (overhead tag slot) |
+| 2 | `Visibility` | `0x80506904` | `0..3` (Default, Cloaked, None, Dark) |
+| 3 | `Skeleton` | `0x804EA154` | `0..1` |
+| 4 | `ModelDisplay` | `0x80528334` | `0..2` (Default, Hi Poly, Lo Poly) |
+| 5 | `InputDisplay` | `0x8050BEAC` | `0..2` (Disabled, Top, Bottom) |
+| 6 | `Size` | `0x80504F74` | `0..2` (Default, Giant, Tiny) |
+| 7 | `StockMode` | `0x8050CD40` | `0..2` (Default, Last, Manual) |
+| 8 | `Knockback` | `0x8050AB20` | `0..1` (Default, Random) |
+| 9 | `InputDelay` | `0x8050BE9C` | `0..12` (frames of per-port delay) |
+| 10 | `Handicap` | `0x8048B178` | `0..40` (CPU handicap/preset override) |
+| 11 | `StartWith` | `0x80453A48` | `0..19` (starting held item / Random) |
+| 12 | `TauntItem` | `0x80453CA8` | `0..19` (taunt-spawned item / Random) |
+| 13 | `TauntButton` | `0x80443424` | `0..8` (remapped taunt button) |
+| 14 | `KirbyHat` | `0x8058EF10` | `0..42` (starting Kirby copy ability) |
+| 15 | `DpadFunctions` | `0x80526D0C` | `0..3` (D-pad macro mapping) |
+| 16 | `DpadControl` | `0x80527410` | `0..4` (D-pad stick remap) |
+| 17 | `Damage` | `0x80527438` | `0..999` (initial damage % per stock) |
+| 18 | `PoisonDmg` | `0x805275D4` | `0..4` (None, Low, Medium, High, Heal) |
+
+**`kind = 2`: scalar Remix mode and match globals.** Always emitted on Smash Remix builds (**22** `u32` elements in 1 chunk). Addresses are for `SmashRemix2.0.1`:
+
+| Index | Name | RDRAM | Source type | Notes |
+| --: | --- | --- | --- | --- |
+| 0 | `sramRevision` | `0x80444970` | `u32` | `SRAM.REVISION` ROM constant (`0x00F7` on `SmashRemix2.0.1`); schema check alongside `goodName`. |
+| 1 | `vsModeFlag` | `0x804F7568` | `u32` | `VsRemixMenu.vs_mode_flag` (`0` Default, `1` 12CB, `2` Tag Team, `3` KOTH, `4` Smashketball, `5` Tug of War). |
+| 2 | `twelveCbFlag` | `0x804F7F58` | `u32` | `TwelveCharBattle.twelve_cb_flag`. |
+| 3 | `kothTime` | `0x80502304` | `u32` | `KingOfTheHill.time` (seconds, default `30`). |
+| 4 | `kothTeams` | `0x80502308` | `u32` | `KingOfTheHill.teams`. |
+| 5 | `staminaTotalHp` | `0x8050CE6C` | `u32` | `Stamina.TOTAL_HP` (default `0xC7` = 200 HP). |
+| 6–9 | `stockModeStockCount[0..3]` | `0x8050CD50 + p` | `u8` → `u32` | `StockMode.stock_count_table[p]` zero-extended (`0xFF` = default). |
+| 10–13 | `stockModePreviousStockCount[0..3]` | `0x8050CD54 + p` | `u8` → `u32` | `StockMode.previous_stock_count_table[p]` zero-extended (`0xFF` = default). |
+| 14 | `tagTeamStocks` | `0x804FD228` | `u32` | `TagTeam.stocks` (default `3`). |
+| 15 | `smashketballType` | `0x80503804` | `u32` | `Smashketball.type` (`0` Basketball, `1` Soccer). |
+| 16 | `smashketballSpawnGolden` | `0x80503808` | `u32` | `Smashketball.spawn_golden`. |
+| 17 | `smashketballWinningScore` | `0x8050380C` | `u32` | `Smashketball.winning_score` (default `10`). |
+| 18 | `tugOfWarStocks` | `0x80504760` | `u32` | `TugOfWar.stocks` (default `3`). |
+| 19 | `tugOfWarTeams` | `0x80504764` | `u32` | `TugOfWar.teams`. |
+| 20 | `tugOfWarIs1v1` | `0x80504788` | `u32` | `TugOfWar.is_1v1`. |
+| 21 | `isSaltyRunback` | `0x8048B174` | `u32` | `GameEnd.is_salty_runback` (read by `BGM.asm` when `preserve_salty_song` is enabled). |
+
 ## 6. Versioning and forward compatibility
 
 Two independent mechanisms:
@@ -618,6 +696,7 @@ Within a game family, every change to the event definitions, whether a new event
 - **Version 2:** appended `teamAttack` to `MatchSettings` (76 bytes) and fixed `teamColor`/`portTeam`.
 - **Version 3:** appended `sceneSeed`, `sceneSeedValid`, `sceneSeedDraws`, and `sceneSeedPrev` to `MatchSettings` (87 bytes) and added `RngSeed` (`0x0C`, §5.6).
 - **Version 4:** added negative pre-match countdown frames (`-N`..`-1`, §4.2, §8.5; `RngSeed`'s first-recorded-frame rule moves to the first countdown frame, `InputFrame` for `frame <= 0` records raw `gSYControllerDevices`, and `MatchEnd.finalFrame` is `-1` on a pre-GO abort) and `PauseFrame` (`0x0D`, §5.7). When recording starts mid-match directly at `game_status == 1` (status `0` never seen, e.g. loading a savestate into an active match), v4 records that first observed ongoing frame as frame `0` (whereas v3 dropped it on the open transition), shifting frame indices by 1 on that path. Readers must continue accepting version 3 (and earlier) files, which have only `frame >= 0` and no `PauseFrame` events. **Forward-compatibility caveat:** while old readers skip `PauseFrame` (`0x0D`) automatically via `EventPayloads`, negative countdown frames reuse existing event codes (`InputFrame`, `StateFrame`, `RngSeed`, `ItemUpdate`, `StageHazardUpdate`) and change their `frame` domain — old readers that assume `frame >= 0` cannot simply skip them by size and will break or shift indices. Parsers and libraries should keep their primary list of frames restricted to ongoing frames (`frame >= 0`) and expose countdown frames separately, so frame counts and frame-indexed analysis stay the same for a match whether it was written as version 3 or version 4.
+- **Version 5:** appended `sceneFrameCounter` to `MatchSettings` (91 bytes, §5.1), added `RemixSettings` (`0x0F`, 268 bytes, §5.8) covering all `Toggles.asm` live values, CSS Panel Menu per-port overrides, and scalar Remix mode globals (always declared in `EventPayloads`; zero events written on non-Remix builds), masked `StateFrame.hitstunCounter` to `0` outside hitstun on all builds (§5.2), and documented `StateFrame.characterSpecific` heap-pointer aliasing (§5.2). Readers must continue accepting version 4 and earlier files (which have no `RemixSettings` or `sceneFrameCounter` and may carry unmasked `hitstunCounter` values outside hitstun).
 
 The core events follow the same two rules, but have no version number of their own: core events are not part of any game family, so `familyVersion` (which is `0` for a file with no `gameFamily`) doesn't track them (a family may still define how core events behave in its files, as `smash64` version 4 does for `InputFrame` and `MatchEnd`, and such changes bump that family's `familyVersion`), and adding one is not a breaking header or framing change, so `FileHeader.version` stays `6`. A reader tells which core events a file has from that file's `EventPayloads` event.
 
@@ -1085,14 +1164,76 @@ Two entries repeat a name at a different value (`Bumper` at both `0x10` and `0x1
 
 All other bits are currently always `0`, reserved for hazards not yet tracked (Zebes' rising acid, Duel Zone's disappearing platforms, …).
 
+### 8.8 `RemixSettings` `kind 0` indices (`SmashRemix2.0.1`)
+
+Dense 0-based index (`0..530`, `totalCount == 531`, `sramRevision == 0x00F7`) produced by walking `Toggles.block_head_table[0..4]` (`0x80469DEC`) on `SmashRemix2.0.1` (§5.8). A replayer does not need this table; it is for analysis tools inspecting `kind 0` values by name.
+
+**Remix Settings (`0..31`):**
+
+| Idx | Setting | Range / Values |  | Idx | Setting | Range / Values |
+| --: | --- | --- | --- | --: | --- | --- |
+| 0 | Skip Results Screen | `0` Off, `1` On, `2` On Reset |  | 16 | Salty Runback | `0` Off, `1` A+B+Z+R+Start, `2` +Dpad-L |
+| 1 | Hold To Pause | `0` Off, `1` On (30-frame hold) |  | 17 | Widescreen | `0`–`1` |
+| 2 | CSS Panel Menu | `0`–`1` |  | 18 | Stereo Fix for Hit SFX | `0`–`1` |
+| 3 | Color Overlays | `0`–`1` |  | 19 | Random Select | `0` Default, `1` +Bonus, `2` All, `3` Vanilla |
+| 4 | Cinematic Entry | `0` Default, `1` Always, `2` Never |  | 20 | Disable HUD | `0` Off, `1` Pause, `2` All |
+| 5 | Flash On Z-Cancel | `0`–`1` |  | 21 | Disable Anti-Aliasing | `0`–`1` |
+| 6 | FPS Display | `0` Off, `1` Normal, `2` Overclocked |  | 22 | Always Show Full Results | `0`–`1` |
+| 7 | Model Display | `0` Default, `1` Hi Poly, `2` Lo Poly |  | 23 | Skip Start Cheer | `0` Off, `1` Training, `2` +Bonus |
+| 8 | Special Model Display | `0` Off, `1` Hitbox, `2` Hitbox+, `3` ECB |  | 24 | Default CPU Level (VS) | `0` Default, `1`–`10` |
+| 9 | Advanced Hurtbox Display | `0`–`1` |  | 25 | Jigglypuff Sing GFX Anims | `0`–`1` |
+| 10 | Hold To Exit Training | `0`–`1` |  | 26 | 'L' Selects Random Character | `0`–`1` |
+| 11 | Improved Combo Meter | `0`–`1` |  | 27 | Dpad CSS Cursor Control | `0`–`1` |
+| 12 | Tech Chase Combo Meter | `0`–`1` |  | 28 | PK Thunder Reflect Crash Fix | `0`–`1` |
+| 13 | Combo Meter | `0`–`1` |  | 29 | Flash Guard | `0`–`1` |
+| 14 | 1v1 Combo Meter Swap | `0`–`1` |  | 30 | Screenshake | `0` Default, `1` Light, `2` Off |
+| 15 | Neutral Spawns | `0`–`1` |  | 31 | BlastZone GFX | `0` Default, `1` Off, `2` Reduced |
+
+**Gameplay Settings (`32..62`):** same 31 fields and value tables as `MatchSettings` `0x24..0x42` (§5.1.1), in identical order (`32` = `hitstun` through `62` = `stopwatchItem`).
+
+**Music Settings (`63..363`):**
+
+| Idx | Setting | Range / Values |
+| --: | --- | --- |
+| 63 | Play Music | `0` Off, `1` On |
+| 64 | Random Music | `0` Off, `1` On |
+| 65 | Salty Runback Preserves Song | `0` Off, `1` On |
+| 66 | Menu Music | `0`–`22` |
+| 67 | Music Title at Match Start | `0`–`1` |
+| 68 | BGM Volume | `0`–`10` |
+| 69 | SFX Volume | `0`–`10` |
+| 70 | Load Profile (Music) | `0`–`7` |
+| 71–86 | Random Music Pool (16 vanilla tracks) | `0`–`1` each (alphabetical: `Bonus` through `Yoshi's Island`) |
+| 87–363 | Random Music Pool (277 custom tracks) | `0`–`1` each (alphabetical: `7AM` through `Yoshi's Tropical Island`) |
+
+**Stage Settings (`364..516`):**
+
+| Idx | Setting | Range / Values |
+| --: | --- | --- |
+| 364–371 | Core Stage Settings (8) | Same 8 fields and value tables as `MatchSettings` `0x43..0x4A` (§5.1.2), in identical order (`364` = `stageSelectLayout` through `371` = `yoshiIslandCloudAnims`). |
+| 372 | Load Profile (Stage) | `0`–`8` |
+| 373–388 | Random Stage Pool (16 vanilla stages) | `0`–`1` each (alphabetical: `Congo Jungle` through `Yoshi's Island`) |
+| 389–516 | Random Stage Pool (128 custom stages) | `0`–`1` each (alphabetical: `Acorn Plains` through `Yoshi's Story`) |
+
+**Pokémon Settings (`517..530`):**
+
+| Idx | Setting | Range / Values |  | Idx | Setting | Range / Values |
+| --: | --- | --- | --- | --: | --- | --- |
+| 517 | Pokémon SFX | `0` Default, `1` Japanese, `2` Random |  | 524 | Blastoise | `0`–`1` |
+| 518 | Onix | `0`–`1` |  | 525 | Chansey | `0`–`1` |
+| 519 | Snorlax | `0`–`1` |  | 526 | Starmie | `0`–`1` |
+| 520 | Goldeen | `0`–`1` |  | 527 | Hitmonlee | `0`–`1` |
+| 521 | Meowth | `0`–`1` |  | 528 | Koffing | `0`–`1` |
+| 522 | Charizard | `0`–`1` |  | 529 | Clefairy | `0`–`1` |
+| 523 | Beedrill | `0`–`1` |  | 530 | Mew | `0`–`1` |
+
 ## 9. Known limitations / not yet implemented
 
 - **Hitbox/hurtbox tracking is deliberately not included.** Per-frame hitbox and hurtbox geometry is not recorded. It can be added later as a new event type if there's a concrete need.
 - **Item/weapon tracking has no velocity, damage, owner/attacker port, or expiration data.** `ItemUpdate` (§5.3) records a named `kind`, position and render scale for every live, non-held Item/Weapon object, but none of those additional fields have been mapped in memory yet.
 - **Stage hazard tracking covers exactly one hazard.** `StageHazardUpdate` (§5.4) currently only tracks Whispy Woods' wind on Dream Land.
 - **The Item Switch is not recorded.** `MatchSettings.itemFrequency` (§5.1) records how often items appear, but not which individual items are switched on. A match played with some items switched off only re-simulates if the replayer sets the same switches. Matches with every item on, the default, are unaffected.
-- **Smash Remix's global frame counter is not recorded.** Some Remix features (the Stopwatch item, Wario, Rage, King of the Hill and others) draw from the RNG a variable number of times (1 to 64) depending on the low bits of a frame counter that has been running since power-on. Its value at the start of a match depends on how the game reached that match, so a re-simulation that uses one of these features can diverge from the recording. Vanilla SSB64 and 19XXTE do not have this.
-- **Most of Smash Remix's settings surface beyond Gameplay/Stage Settings still isn't captured.** `MatchSettings` (§5.1) records `rngSeed` plus all 31 Gameplay Settings and 8 (core) Stage Settings, but Remix also has Music Settings, Player Tags, and ~18 named plus ~170 auto-generated per-stage/per-track random-pool toggles that are deliberately out of scope for now — none of those are mapped to memory or captured here yet. This is a mapping gap to close via ordinary field-appends as/if a concrete need for them comes up, not a structural limitation of `MatchSettings` itself.
+- **Smash Remix Tag Team and 12-Character Battle per-port character roster queues are not recorded.** `RemixSettings` `kind 2` (§5.8) records the mode flags and scalar settings (`vsModeFlag`, `twelveCbFlag`, `tagTeamStocks`), and `MatchSettings` records each port's starting character, but the queued replacement fighters in `TagTeam.character_queues` and `TwelveCharBattle` are not captured.
 - **No aggregate damage-dealt/taken breakdown or incoming-damage-this-hit field**, even though the emulator exposes them.
 - **`MatchEnd.endReason` cannot currently distinguish time-out from stock-out, or either from a "no contest"/Salty Runback-triggered end** — all three collapse to `1` ("normal end"). Salty Runback (holding Start on the no-contest/results screen to instantly restart, bypassing the normal win/loss flow) is at least correctly recognized as its own match boundary (a runback match has no `sceneSeed`, §5.1). **Known gap**: two runbacks triggered back-to-back, with no non-runback match end between them, may not be recorded as separate matches.
 - **Character-specific action states (`>= 0x0DC`) are only documented for the original 12 characters** (§8.3.1). This is a gap in this document, not in the format: the values are recorded for every character, but Remix-added characters (Bowser, Marth, Sonic, Ganondorf, Wolf, Mewtwo, Dr. Mario/Luigi, Dark Samus, and so on) don't have a named table here yet, so a reader should show a generic label (e.g. `Special 0x0DC`).
