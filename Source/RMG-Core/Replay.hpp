@@ -11,6 +11,7 @@
 #define REPLAY_HPP
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -169,6 +170,18 @@ void OnRollbackFrame(int gekkoFrame);
 void OnRollbackLoad(int loadFrame);
 void OnRollbackConfirmed(int confirmedFrame);
 void OnRollbackSessionReset(void);
+
+// Blocks until all background compression/write worker threads spawned by
+// FinalizeFile() or DispatchPendingFinalized() have finished writing and
+// closing their .rmgr files. Intended for headless CLI export so the process
+// never exits while a detached writer is still flushing to disk; normal GUI
+// play stays non-blocking. Safe to call when no writes are in flight.
+void FlushPendingWrites(void);
+
+// Bounded variant for interactive shutdown: waits up to `timeout` for all
+// in-flight writes to finish. Returns true if all writes completed, false on
+// timeout.
+bool FlushPendingWrites(std::chrono::milliseconds timeout);
 } // namespace Replay
 
 #endif // REPLAY_HPP

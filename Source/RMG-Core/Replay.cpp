@@ -28,6 +28,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1275,16 +1276,39 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
     return true;
 }
 
+// Tracks in-flight CompressAndWriteFile() worker threads so headless export
+// and process shutdown can wait for every file to finish flushing via
+// Replay::FlushPendingWrites(). Separate from s_Mutex so FlushPendingWrites()
+// never contends with frame recording or callbacks.
+std::mutex              s_WriteTrackMutex;
+std::condition_variable s_WriteTrackCv;
+int                     s_ActiveWriteCount = 0;
+
+struct ActiveWriteGuard
+{
+    ~ActiveWriteGuard(void)
+    {
+        std::lock_guard<std::mutex> lock(s_WriteTrackMutex);
+        s_ActiveWriteCount--;
+        if (s_ActiveWriteCount == 0)
+        {
+            s_WriteTrackCv.notify_all();
+        }
+    }
+};
+
 // Compresses `eventBuffer` and writes `header` + the compressed blob to
 // `outputPath` - the actual disk I/O for a finished match. Deliberately a
 // free function taking everything by value/move rather than touching any
-// s_* state: it runs on a detached worker thread (see FinalizeFile()) so
-// compressing a multi-MB buffer and writing it out never blocks the caller
-// of OnEmulationStop()/OnFrame() - frequently the UI thread via
-// CoreStopEmulation(). Needs no locking of its own since nothing it touches
-// is shared with any other thread.
+// recorder state: it runs on a detached worker thread (see
+// SpawnCompressAndWriteWorker()) so compressing a multi-MB buffer and writing
+// it out never blocks the caller of OnEmulationStop()/OnFrame() - frequently
+// the UI thread via CoreStopEmulation(). Only synchronizes via
+// ActiveWriteGuard on exit.
 void CompressAndWriteFile(std::vector<uint8_t> eventBuffer, FileHeader header, std::filesystem::path outputPath)
 {
+    ActiveWriteGuard writeGuard;
+
     const std::vector<uint8_t> compressed = DeflateCompress(eventBuffer);
     if (compressed.empty() && !eventBuffer.empty())
     {
@@ -1315,6 +1339,33 @@ void CompressAndWriteFile(std::vector<uint8_t> eventBuffer, FileHeader header, s
         "Replay: wrote " + outputPath.string() + " (" +
         std::to_string(compressed.size()) + " bytes compressed, " +
         std::to_string(eventBuffer.size()) + " bytes uncompressed)");
+}
+
+// Increments s_ActiveWriteCount before spawning the detached writer thread so
+// a concurrent FlushPendingWrites() can never miss the write, rolling back
+// the counter if thread creation throws.
+void SpawnCompressAndWriteWorker(std::vector<uint8_t> eventBuffer, FileHeader header, std::filesystem::path outputPath)
+{
+    {
+        std::lock_guard<std::mutex> writeLock(s_WriteTrackMutex);
+        s_ActiveWriteCount++;
+    }
+    try
+    {
+        std::thread(CompressAndWriteFile, std::move(eventBuffer), header, std::move(outputPath)).detach();
+    }
+    catch (...)
+    {
+        {
+            std::lock_guard<std::mutex> writeLock(s_WriteTrackMutex);
+            s_ActiveWriteCount--;
+            if (s_ActiveWriteCount == 0)
+            {
+                s_WriteTrackCv.notify_all();
+            }
+        }
+        throw;
+    }
 }
 
 // Patches all buffered countdown per-frame events from placeholder indices
@@ -1371,7 +1422,7 @@ void DispatchPendingFinalized(int upToGekkoFrame)
         if (upToGekkoFrame < 0 || pm.gekkoFrame <= upToGekkoFrame)
         {
             ApplyCountdownRenumbering(pm.eventBuffer, pm.countdownFrameOffsets, pm.countdownCount);
-            std::thread(CompressAndWriteFile, std::move(pm.eventBuffer), pm.header, std::move(pm.outputPath)).detach();
+            SpawnCompressAndWriteWorker(std::move(pm.eventBuffer), pm.header, std::move(pm.outputPath));
         }
         else
         {
@@ -1495,11 +1546,23 @@ void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo, i
     else
     {
         ApplyCountdownRenumbering(s_EventBuffer, s_CountdownFrameOffsets, s_CountdownCount);
-        // Hand the buffer off to a detached worker thread for compression +
-        // writing (see CompressAndWriteFile()'s doc comment) and reset our own
-        // state immediately - the caller (often the UI thread) doesn't wait for
-        // either to finish.
-        std::thread(CompressAndWriteFile, std::move(s_EventBuffer), s_PendingHeader, std::move(s_PendingOutputPath)).detach();
+        std::vector<uint8_t> eventBuffer = std::move(s_EventBuffer);
+        const FileHeader header = s_PendingHeader;
+        std::filesystem::path outputPath = std::move(s_PendingOutputPath);
+
+        s_HasPendingRecording = false;
+        s_OpenedGekkoFrame = -1;
+        s_PendingOutputPath.clear();
+        s_EventBuffer.clear();
+        s_CountdownFrameOffsets.clear();
+        s_CountdownCount = 0;
+        s_CountdownEnded = false;
+        s_HasRecordedAnyFrame = false;
+        s_LastRngSeed = 0;
+        s_PauseIndex = 0;
+
+        SpawnCompressAndWriteWorker(std::move(eventBuffer), header, std::move(outputPath));
+        return;
     }
 
     s_HasPendingRecording = false;
@@ -2218,5 +2281,17 @@ CORE_EXPORT void OnRollbackSessionReset(void)
     DispatchPendingFinalized(-1);
     s_Checkpoints.clear();
     s_OpenedGekkoFrame = -1;
+}
+
+CORE_EXPORT void FlushPendingWrites(void)
+{
+    std::unique_lock<std::mutex> lock(s_WriteTrackMutex);
+    s_WriteTrackCv.wait(lock, []() { return s_ActiveWriteCount == 0; });
+}
+
+CORE_EXPORT bool FlushPendingWrites(std::chrono::milliseconds timeout)
+{
+    std::unique_lock<std::mutex> lock(s_WriteTrackMutex);
+    return s_WriteTrackCv.wait_for(lock, timeout, []() { return s_ActiveWriteCount == 0; });
 }
 } // namespace Replay

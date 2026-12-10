@@ -451,6 +451,11 @@ static bool runReplayFileExport(ReplayFileExportOptions& options, std::string* e
     s_Emulator = nullptr;
     shutdownGuard();
 
+    // Wait for any detached .rmgr compression/write threads spawned during
+    // export or ReplayOnEmulationStop() to finish before returning to main(),
+    // so process exit never leaves the last match as a 0-byte/truncated file.
+    ReplayFlushPendingWrites();
+
     if (executeResult != M64ERR_SUCCESS)
     {
         if (errorMessage != nullptr)

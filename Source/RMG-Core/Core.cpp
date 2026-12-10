@@ -17,10 +17,14 @@
 #include "Plugins.hpp"
 #include "Error.hpp"
 #include "Core.hpp"
+#ifdef RMGK_GAME_STATS
+#include "Replay.hpp"
+#endif
 
 #include "m64p/Api.hpp"
 #include "m64p/api/version.h"
 
+#include <chrono>
 #include <filesystem>
 #include <string>
 #include <cstring>
@@ -187,6 +191,13 @@ CORE_EXPORT bool CoreUserFilesReadOnly(void)
 
 CORE_EXPORT void CoreShutdown(void)
 {
+#ifdef RMGK_GAME_STATS
+    if (!Replay::FlushPendingWrites(std::chrono::seconds(30)))
+    {
+        CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+            "Replay: timed out waiting for background replay writes during shutdown");
+    }
+#endif
     CorePluginsShutdown();
 
     // The ROM cache file belongs to the RMG-K that owns the user folders.

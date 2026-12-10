@@ -49,5 +49,6 @@ void ReplaySetRecordedAtBaseOverride(uint64_t krecBaseEpochSeconds, int (*frameI
 void ReplayOnEmulationStart();
 void ReplayOnFrame();
 void ReplayOnEmulationStop();
+void ReplayFlushPendingWrites();
 
 } // namespace KailleraExport
