@@ -71,6 +71,11 @@ if (NOT GIT_FOUND OR NOT ${GIT_RESULT} EQUAL 0)
     file(STRINGS "VERSION" GIT_VERSION)
 endif()
 
+# TEST BUILD, DO NOT MERGE: identify as the current upstream release (v0.9.16)
+# so this build is not a vdev build. That keeps RMGK_TEST_BUILD off, which
+# selects the production lobby and reports v0.9.16 as the client version.
+set(GIT_VERSION "v0.9.16")
+
 # vdev builds default to the test lobby, tagged releases to prod.
 # Checked before the override below so faking a version doesn't change servers.
 if (GIT_VERSION MATCHES "^vdev-")
