@@ -440,6 +440,7 @@ static std::vector<unsigned char> s_SpectateKeyframeLoadBuf;
 static int                 s_SpectateKeyframeFrame = -1;
 static bool                s_SpectateKeyframeStaged = false;
 static bool                s_SpectateKeyframeLoaded = false;
+static std::atomic<bool>   s_SpectateKeyframeLoadPending{false};
 
 // Spectate keyframe divergence probe (diagnostic): after loading a keyframe, hash the
 // just-restored state (= the broadcaster's S(frame)) and the state at the start of each
@@ -620,6 +621,10 @@ static void KailleraPifSyncCallback(struct pif* pif)
                 kfState.len    = static_cast<int>(s_SpectateKeyframeLoadBuf.size());
                 kfState.frame  = s_SpectateKeyframeFrame;
                 const bool deferOk = CoreRollbackLoadGameStateDeferred(kfState);
+                if (deferOk)
+                {
+                    s_SpectateKeyframeLoadPending.store(true);
+                }
 
                 // Realign the krec reader to the first record after the snapshot. ROM boot
                 // may poll controllers before the deferred load lands; seeking to zero
@@ -871,6 +876,7 @@ CORE_EXPORT void CoreStageSpectateKeyframe(const unsigned char* data, int len, i
     s_SpectateKeyframeFrame  = frame;
     s_SpectateKeyframeStaged = (data != nullptr && len > 0);
     s_SpectateKeyframeLoaded = false;
+    s_SpectateKeyframeLoadPending.store(false);
 }
 
 CORE_EXPORT bool CoreStartPlaybackSeek(int record, bool pauseOnArrival)
@@ -939,10 +945,28 @@ CORE_EXPORT void CoreClearSpectateKeyframe(void)
     s_SpectateKeyframeFrame  = -1;
     s_SpectateKeyframeStaged = false;
     s_SpectateKeyframeLoaded = false;
+    s_SpectateKeyframeLoadPending.store(false);
     // Disarm the divergence probe so a partial window can't fire into a later session.
     s_SpectateProbeSeq        = -1;
     s_SpectateProbeFrameBase  = -1;
     s_SpectateInputProbeCount = -1;
+}
+
+void CoreOnStateLoadComplete(bool succeeded)
+{
+    if (!s_SpectateKeyframeLoadPending.exchange(false))
+    {
+        return;
+    }
+
+#ifdef RMGK_GAME_STATS
+    if (succeeded)
+    {
+        Replay::MarkLoadedFromState();
+    }
+#else
+    (void)succeeded;
+#endif
 }
 
 //
@@ -1469,6 +1493,7 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
         s_CurrentFrame = 0;
         m64p::Core.DoCommand(M64CMD_SET_FRAME_CALLBACK, 0, (void*)FrameCallback);
 
+        s_SpectateKeyframeLoadPending.store(false);
 #ifdef RMGK_GAME_STATS
         Replay::OnEmulationStart();
 #endif
@@ -1688,6 +1713,7 @@ CORE_EXPORT bool CoreStopEmulation(void)
     rmgk_gekko::request_stop();
 #endif
 
+    s_SpectateKeyframeLoadPending.store(false);
 #ifdef RMGK_GAME_STATS
     // Compresses and writes out any .rmgr match still in progress
     // - covers the "user quit mid-match" case.

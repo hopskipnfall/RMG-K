@@ -7,7 +7,7 @@
  * Compiles directly against Source/RMG-Core/Replay.cpp with in-process
  * ReplayMemory and Core* stubs (zero emulator processes required):
  *
- *   g++ -std=c++17 -O2 -Wall -Wextra -DRMGK_GAME_STATS \
+ *   g++ -std=c++20 -O2 -Wall -Wextra -DRMGK_GAME_STATS \
  *     -ISource/RMG-Core \
  *     -ISource/3rdParty/mupen64plus-core/src/api \
  *     Tools/rmgr-rollback-test/test_replay_rollback.cpp \
@@ -29,6 +29,7 @@
 
 #include <zlib.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -83,9 +84,42 @@ struct MockFrameState
     ReplayMemory::PortPlayerState playerState[4]{};
     ReplayMemory::ControllerInput rawInput[4]{};
     uint8_t pausingPort = 0;
+    CoreNetplaySaveData runningSaveData{};
+    int coreSaveSource = 2;
 };
 
 MockFrameState g_Mock;
+
+std::vector<uint8_t> MakeExpectedEeprom(void)
+{
+    std::vector<uint8_t> out(512);
+    for (size_t i = 0; i < out.size(); i++)
+    {
+        out[i] = static_cast<uint8_t>((i * 7 + 1) & 0xFF);
+    }
+    return out;
+}
+
+std::vector<uint8_t> MakeExpectedSram(void)
+{
+    std::vector<uint8_t> out(32768);
+    for (size_t i = 0; i < out.size(); i++)
+    {
+        out[i] = static_cast<uint8_t>((i * 11 + 3) & 0xFF);
+    }
+    return out;
+}
+
+std::vector<uint8_t> Swizzle32(const std::vector<uint8_t>& cartBytes)
+{
+    CHECK((cartBytes.size() % 4) == 0);
+    std::vector<uint8_t> coreBytes(cartBytes.size(), 0);
+    for (size_t i = 0; i < cartBytes.size(); i++)
+    {
+        coreBytes[i ^ 3u] = cartBytes[i];
+    }
+    return coreBytes;
+}
 
 std::mutex              g_LogMutex;
 std::condition_variable g_LogCv;
@@ -121,6 +155,13 @@ void ResetMockForMatch(void)
         g_Mock.playerState[p].scaleX = 1.0f;
         g_Mock.playerState[p].scaleY = 1.0f;
     }
+
+    // Realistic non-empty cartridge saves (512B EEPROM + 32KB SRAM in core ^3 order,
+    // empty FlashRAM) so rollback checkpointing/truncation exercises SaveData too.
+    g_Mock.runningSaveData.Kinds[0] = MakeExpectedEeprom();
+    g_Mock.runningSaveData.Kinds[1] = Swizzle32(MakeExpectedSram());
+    g_Mock.runningSaveData.Kinds[2].clear();
+    g_Mock.coreSaveSource = 2;
 }
 
 void ClearLogs(void)
@@ -237,14 +278,16 @@ std::string CoreGetVersion(void)
     return "test";
 }
 
-bool CoreGetRunningSaveData(CoreNetplaySaveData&, uint32_t&)
+bool CoreGetRunningSaveData(CoreNetplaySaveData& data, uint32_t& generation)
 {
-    return false;
+    data = g_Mock.runningSaveData;
+    generation = 1;
+    return true;
 }
 
 int CoreGetRunningSaveSource(void)
 {
-    return -1;
+    return g_Mock.coreSaveSource;
 }
 
 // ReplayMemory stubs
@@ -306,6 +349,16 @@ struct ParsedRng
     int32_t seed;
 };
 
+struct ParsedSaveChunk
+{
+    int32_t frame;
+    uint8_t kind;
+    uint8_t reserved[3];
+    uint32_t totalSize;
+    uint32_t offset;
+    uint8_t data[256];
+};
+
 struct ParsedRmgr
 {
     uint8_t  version = 0;
@@ -315,6 +368,8 @@ struct ParsedRmgr
     std::vector<int32_t> stateFrames;
     std::vector<ParsedRng> rngSeeds;
     std::vector<ParsedPause> pauses;
+    uint8_t saveSource = 255;
+    std::vector<ParsedSaveChunk> saveChunks;
     int32_t finalFrame = -999;
     uint8_t endReason = 255;
 };
@@ -382,6 +437,11 @@ ParsedRmgr ParseRmgr(const std::filesystem::path& path)
             out.finalFrame = ReadLE<int32_t>(p + 0);
             out.endReason = p[4];
         }
+        else if (code == 0x0A) // SessionSettings
+        {
+            CHECK(sz == 16);
+            out.saveSource = p[0x0F];
+        }
         else if (code == 0x0C) // RngSeed
         {
             out.rngSeeds.push_back(ParsedRng{ReadLE<int32_t>(p + 0), ReadLE<int32_t>(p + 4)});
@@ -398,9 +458,62 @@ ParsedRmgr ParseRmgr(const std::filesystem::path& path)
             pf.pausingPort = p[13];
             out.pauses.push_back(pf);
         }
+        else if (code == 0x0E) // SaveData
+        {
+            CHECK(sz == 272);
+            ParsedSaveChunk c{};
+            c.frame = ReadLE<int32_t>(p + 0x00);
+            c.kind = p[0x04];
+            std::memcpy(c.reserved, p + 0x05, 3);
+            c.totalSize = ReadLE<uint32_t>(p + 0x08);
+            c.offset = ReadLE<uint32_t>(p + 0x0C);
+            std::memcpy(c.data, p + 0x10, 256);
+            out.saveChunks.push_back(c);
+        }
         pos += sz;
     }
     return out;
+}
+
+void VerifyExpectedMatchSaveData(const ParsedRmgr& rm)
+{
+    CHECK(rm.eventSizes.at(0x0E) == 272);
+    CHECK(rm.saveSource == 2);
+    const std::vector<uint8_t> expectedEeprom = MakeExpectedEeprom();
+    const std::vector<uint8_t> expectedSram = MakeExpectedSram();
+    // 2 chunks (512B EEPROM) + 128 chunks (32KB SRAM) + 1 empty FlashRAM chunk = 131
+    CHECK(rm.saveChunks.size() == (expectedEeprom.size() / 256u) + (expectedSram.size() / 256u) + 1u);
+
+    std::map<uint8_t, std::vector<uint8_t>> reconstructed;
+    std::map<uint8_t, uint32_t> chunkCount;
+    for (const auto& c : rm.saveChunks)
+    {
+        CHECK(c.frame == 0);
+        CHECK(c.reserved[0] == 0 && c.reserved[1] == 0 && c.reserved[2] == 0);
+        const uint32_t idx = chunkCount[c.kind];
+        CHECK(c.offset == idx * 256u);
+        if (idx == 0)
+        {
+            reconstructed[c.kind].resize(c.totalSize);
+        }
+        if (c.totalSize == 0)
+        {
+            CHECK(idx == 0);
+            for (size_t i = 0; i < 256; i++) CHECK(c.data[i] == 0);
+        }
+        else
+        {
+            const size_t remaining = c.totalSize - c.offset;
+            const size_t copyLen = remaining < 256 ? remaining : 256;
+            std::memcpy(reconstructed[c.kind].data() + c.offset, c.data, copyLen);
+            for (size_t i = copyLen; i < 256; i++) CHECK(c.data[i] == 0);
+        }
+        chunkCount[c.kind] = idx + 1;
+    }
+    CHECK(reconstructed.size() == 3);
+    CHECK(reconstructed.at(0) == expectedEeprom);
+    CHECK(reconstructed.at(1) == expectedSram);
+    CHECK(reconstructed.at(2).empty());
 }
 
 void StepCountdown(int gekkoFrame, uint16_t p0RawBtn, int32_t seed)
@@ -469,6 +582,10 @@ void TestRollbackAcrossGo(const std::filesystem::path& tmpDir)
     for (int f = 10; f <= 14; f++) StepCountdown(f, 0x0001, 1000 + f);
     for (int f = 15; f <= 17; f++) StepOngoing(f, 0x1000, 0x8000, 2000 + f);
 
+    // Mutate runningSaveData mid-match before rolling back across GO; rollback truncation
+    // must preserve the match-start SaveData snapshot untouched without re-emitting it.
+    std::fill(g_Mock.runningSaveData.Kinds[0].begin(), g_Mock.runningSaveData.Kinds[0].end(), 0xAA);
+
     // Rollback #1 across GO back to mid-countdown frame 12 (3 countdown frames kept: 10, 11, 12)
     Replay::OnRollbackLoad(12);
 
@@ -497,6 +614,7 @@ void TestRollbackAcrossGo(const std::filesystem::path& tmpDir)
     CHECK(rm.version == 6 && rm.familyVersion == 5);
     CHECK(rm.eventSizes.at(0x0D) == 14);
     CHECK(rm.eventSizes.at(0x0F) == 268);
+    VerifyExpectedMatchSaveData(rm);
     CHECK(rm.finalFrame == 4 && rm.endReason == 1);
     CHECK(rm.pauses.empty());
 
@@ -557,6 +675,7 @@ void TestRollbackAcrossPause(const std::filesystem::path& tmpDir)
 
     const ParsedRmgr rmA = ParseRmgr(tmpDir / "pause_vanish-1.rmgr");
     CHECK(rmA.eventSizes.at(0x0D) == 14);
+    VerifyExpectedMatchSaveData(rmA);
     CHECK(rmA.pauses.empty());
     CHECK(rmA.finalFrame == 6 && rmA.endReason == 1);
     std::vector<int32_t> p0Frames;
@@ -602,6 +721,7 @@ void TestRollbackAcrossPause(const std::filesystem::path& tmpDir)
     Replay::OnEmulationStop();
 
     const ParsedRmgr rmB = ParseRmgr(tmpDir / "pause_moved-1.rmgr");
+    VerifyExpectedMatchSaveData(rmB);
     CHECK(rmB.finalFrame == 5 && rmB.endReason == 0);
     CHECK(rmB.pauses.size() == 5u * 4u);
     for (size_t i = 0; i < rmB.pauses.size(); i++)
@@ -646,6 +766,7 @@ void TestRollbackAcrossMatchEnd(const std::filesystem::path& tmpDir)
     Replay::OnEmulationStop();
 
     const ParsedRmgr rm = ParseRmgr(tmpDir / "end_unwind-1.rmgr");
+    VerifyExpectedMatchSaveData(rm);
     CHECK(rm.finalFrame == 4 && rm.endReason == 1);
     std::vector<int32_t> p0Frames;
     for (const auto& in : rm.inputs)
@@ -753,6 +874,7 @@ void TestCheckpointMiss(const std::filesystem::path& tmpDir)
         const auto exactPath = dir / "cp_recover-2.rmgr";
         CHECK(std::filesystem::exists(exactPath));
         const ParsedRmgr rm = ParseRmgr(exactPath);
+        VerifyExpectedMatchSaveData(rm);
         CHECK(rm.finalFrame == 1 && rm.endReason == 1);
         std::vector<int32_t> p0Frames;
         for (const auto& in : rm.inputs)
@@ -836,6 +958,7 @@ void TestCheckpointMiss(const std::filesystem::path& tmpDir)
 
         // Verify match 2 (rb-2.rmgr) recorded cleanly from countdown -2..-1, ongoing 0..1
         const ParsedRmgr rm1 = ParseRmgr(dir / "rb-2.rmgr");
+        VerifyExpectedMatchSaveData(rm1);
         CHECK(rm1.finalFrame == 1 && rm1.endReason == 1);
         std::vector<int32_t> f1;
         for (const auto& in : rm1.inputs)
@@ -860,6 +983,7 @@ void TestCheckpointMiss(const std::filesystem::path& tmpDir)
 
         CHECK(CountFilesInDir(dir) == 2);
         const ParsedRmgr rm2 = ParseRmgr(dir / "rb-4.rmgr");
+        VerifyExpectedMatchSaveData(rm2);
         CHECK(rm2.finalFrame == 0 && rm2.endReason == 1);
         std::vector<int32_t> f2;
         for (const auto& in : rm2.inputs)
@@ -1000,6 +1124,7 @@ void TestByteIdentity(const std::filesystem::path& tmpDir)
         const auto a = ReadAllBytes(dirNormal / name);
         const auto b = ReadAllBytes(dirRollback / name);
         CHECK(!a.empty() && a == b);
+        VerifyExpectedMatchSaveData(ParseRmgr(dirRollback / name));
     }
     std::cout << "  PASS (all 4 matches 100% byte-for-byte identical)" << std::endl;
 }

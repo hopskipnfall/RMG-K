@@ -7,8 +7,9 @@
  * Compiles directly against Source/RMG-Core/Replay.cpp with minimal in-process
  * stubs (zero emulator processes required):
  *
- *   g++ -std=c++17 -O2 -Wall -Wextra -DRMGK_GAME_STATS \
+ *   g++ -std=c++20 -O2 -Wall -Wextra -DRMGK_GAME_STATS \
  *     -ISource/RMG-Core \
+ *     -ISource/3rdParty/mupen64plus-core/src \
  *     -ISource/3rdParty/mupen64plus-core/src/api \
  *     Tools/rmgr-savedata-test/test_replay_savedata.cpp \
  *     Source/RMG-Core/Replay.cpp \
@@ -26,6 +27,7 @@
 #include "Settings.hpp"
 #include "Version.hpp"
 #include "m64p/Api.hpp"
+#include "main/save_source.h"
 
 #include <zlib.h>
 
@@ -474,13 +476,57 @@ int main(void)
         RecordOneShortMatch(tmpDir / "src3.rmgr", true);
         CHECK(ParseRmgr(tmpDir / "src3-1.rmgr").saveSource == 3);
 
-        // Verify MarkLoadedFromState did NOT leak into the next session.
+        // Verify MarkLoadedFromState persists across TWO matches in a single session
+        // and is cleared when Replay::OnEmulationStop() ends the session.
+        ResetMock();
+        g_Mock.hasRunningSaveData = false;
+        g_Mock.coreSaveSource = 2;
+        Replay::SetEnabledOverride(true);
+        Replay::SetOutputPathOverride((tmpDir / "src3_two_matches.rmgr").string());
+        Replay::OnEmulationStart();
+        Replay::MarkLoadedFromState();
+
+        // Match 1
+        g_Mock.screen = 0x10;
+        Replay::OnFrame();
+        g_Mock.screen = ReplayMemory::kVsBattleScreenId;
+        g_Mock.matchInfo.gameStatus = 0;
+        Replay::OnFrame();
+        g_Mock.matchInfo.gameStatus = 1;
+        Replay::OnFrame();
+        g_Mock.matchInfo.gameStatus = 5;
+        Replay::OnFrame();
+
+        // Return to CSS and play Match 2 in the SAME emulation session (no second MarkLoadedFromState)
+        g_Mock.screen = 0x10;
+        Replay::OnFrame();
+        g_Mock.screen = ReplayMemory::kVsBattleScreenId;
+        g_Mock.matchInfo.gameStatus = 0;
+        Replay::OnFrame();
+        g_Mock.matchInfo.gameStatus = 1;
+        Replay::OnFrame();
+        g_Mock.matchInfo.gameStatus = 5;
+        Replay::OnFrame();
+
+        Replay::OnEmulationStop();
+        Replay::FlushPendingWrites();
+        CHECK(ParseRmgr(tmpDir / "src3_two_matches-1.rmgr").saveSource == 3);
+        CHECK(ParseRmgr(tmpDir / "src3_two_matches-2.rmgr").saveSource == 3);
+
+        // Next session after OnEmulationStop() must NOT inherit saveSource == 3.
         ResetMock();
         g_Mock.hasRunningSaveData = false;
         g_Mock.coreSaveSource = 0;
         RecordOneShortMatch(tmpDir / "src3_reset.rmgr", false);
         CHECK(ParseRmgr(tmpDir / "src3_reset-1.rmgr").saveSource == 0);
 
+        // Marking before OnEmulationStart() must also be cleared at session start.
+        ResetMock();
+        g_Mock.hasRunningSaveData = false;
+        g_Mock.coreSaveSource = 0;
+        Replay::MarkLoadedFromState();
+        RecordOneShortMatch(tmpDir / "src3_prestart_cleared.rmgr", false);
+        CHECK(ParseRmgr(tmpDir / "src3_prestart_cleared-1.rmgr").saveSource == 0);
         // Spec 4.4: saveType == 5 (none) must always write saveSource == 1.
         ResetMock();
         g_Mock.hasRunningSaveData = false;
@@ -501,7 +547,67 @@ int main(void)
         RecordOneShortMatch(tmpDir / "fallback1.rmgr", false);
         CHECK(ParseRmgr(tmpDir / "fallback1-1.rmgr").saveSource == 1);
 
-        std::cout << "[Test 3] saveSource 0/1/2/3, saveType==5 -> 1, session reset, -1 fallback: PASS" << std::endl;
+        std::cout << "[Test 3] saveSource 0/1/2/3, 2-match persistence, OnEmulationStop reset, saveType==5 -> 1, -1 fallback: PASS" << std::endl;
+    }
+
+    // Test 4: Real mupen64plus-core main_get_save_source() resolution logic
+    // (main_save_data_kind_for_savetype + main_resolve_save_source in main/save_source.h).
+    {
+        CHECK(main_save_data_kind_for_savetype(SAVETYPE_EEPROM_4K) == M64SAVEDATA_EEPROM);
+        CHECK(main_save_data_kind_for_savetype(SAVETYPE_EEPROM_16K) == M64SAVEDATA_EEPROM);
+        CHECK(main_save_data_kind_for_savetype(SAVETYPE_SRAM) == M64SAVEDATA_SRAM);
+        CHECK(main_save_data_kind_for_savetype(SAVETYPE_FLASH_RAM) == M64SAVEDATA_FLASHRAM);
+        CHECK(main_save_data_kind_for_savetype(SAVETYPE_CONTROLLER_PACK) == -1);
+        CHECK(main_save_data_kind_for_savetype(SAVETYPE_NONE) == -1);
+        CHECK(main_save_data_kind_for_savetype(99) == -1);
+
+        const size_t emptySizes[M64SAVEDATA_KINDS]  = { 0, 0, 0 };
+        const size_t eepOnly[M64SAVEDATA_KINDS]     = { 512, 0, 0 };
+        const size_t sramOnly[M64SAVEDATA_KINDS]    = { 0, 32768, 0 };
+        const size_t flaOnly[M64SAVEDATA_KINDS]     = { 0, 0, 131072 };
+        const size_t notEep[M64SAVEDATA_KINDS]      = { 0, 32768, 131072 };
+        const size_t notSram[M64SAVEDATA_KINDS]     = { 512, 0, 131072 };
+        const size_t notFla[M64SAVEDATA_KINDS]      = { 512, 32768, 0 };
+        const size_t allSizes[M64SAVEDATA_KINDS]    = { 512, 32768, 131072 };
+
+        // EEPROM 4K & 16K: only EEPROM sandbox slot counts as session-supplied (2).
+        for (unsigned char st : { static_cast<unsigned char>(SAVETYPE_EEPROM_4K),
+                                  static_cast<unsigned char>(SAVETYPE_EEPROM_16K) })
+        {
+            CHECK(main_resolve_save_source(st, 0, emptySizes, 0) == 0);
+            CHECK(main_resolve_save_source(st, 0, emptySizes, 1) == 1);
+            CHECK(main_resolve_save_source(st, 1, emptySizes, 1) == 1);
+            CHECK(main_resolve_save_source(st, 1, notEep, 1) == 1);
+            CHECK(main_resolve_save_source(st, 1, eepOnly, 1) == 2);
+            CHECK(main_resolve_save_source(st, 1, allSizes, 1) == 2);
+            CHECK(main_resolve_save_source(st, 1, nullptr, 1) == 1);
+        }
+
+        // SRAM: only SRAM sandbox slot counts as session-supplied (2).
+        CHECK(main_resolve_save_source(SAVETYPE_SRAM, 0, emptySizes, 0) == 0);
+        CHECK(main_resolve_save_source(SAVETYPE_SRAM, 0, emptySizes, 1) == 1);
+        CHECK(main_resolve_save_source(SAVETYPE_SRAM, 1, emptySizes, 1) == 1);
+        CHECK(main_resolve_save_source(SAVETYPE_SRAM, 1, notSram, 1) == 1);
+        CHECK(main_resolve_save_source(SAVETYPE_SRAM, 1, sramOnly, 1) == 2);
+
+        // FlashRAM: only FlashRAM sandbox slot counts as session-supplied (2).
+        CHECK(main_resolve_save_source(SAVETYPE_FLASH_RAM, 0, emptySizes, 0) == 0);
+        CHECK(main_resolve_save_source(SAVETYPE_FLASH_RAM, 0, emptySizes, 1) == 1);
+        CHECK(main_resolve_save_source(SAVETYPE_FLASH_RAM, 1, emptySizes, 1) == 1);
+        CHECK(main_resolve_save_source(SAVETYPE_FLASH_RAM, 1, notFla, 1) == 1);
+        CHECK(main_resolve_save_source(SAVETYPE_FLASH_RAM, 1, flaOnly, 1) == 2);
+
+        // Controller Pak and None: no cartridge save -> always 1 (blank), even if sandbox has data.
+        for (unsigned char st : { static_cast<unsigned char>(SAVETYPE_CONTROLLER_PACK),
+                                  static_cast<unsigned char>(SAVETYPE_NONE) })
+        {
+            CHECK(main_resolve_save_source(st, 0, emptySizes, 0) == 1);
+            CHECK(main_resolve_save_source(st, 0, emptySizes, 1) == 1);
+            CHECK(main_resolve_save_source(st, 1, emptySizes, 1) == 1);
+            CHECK(main_resolve_save_source(st, 1, allSizes, 1) == 1);
+        }
+
+        std::cout << "[Test 4] Core main_get_save_source() savetype->kind mapping: PASS" << std::endl;
     }
 
     std::filesystem::remove_all(tmpDir, ec);

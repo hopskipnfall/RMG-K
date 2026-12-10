@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -1324,6 +1325,8 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
                 const size_t chunkLen = std::min<size_t>(kSaveDataChunkSize, bytes.size() - offset);
                 if (unswizzle32)
                 {
+                    static_assert(std::endian::native == std::endian::little,
+                        "SaveData ^3 unswizzle assumes a little-endian host");
                     for (size_t i = 0; i < chunkLen; i++)
                     {
                         const size_t srcIdx = (offset + i) ^ 3u;
