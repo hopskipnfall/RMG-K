@@ -60,7 +60,9 @@ class Match:
         self.session_settings = {}
         self.save_data = {}         # kind (0=EEPROM, 1=SRAM, 2=FlashRAM, ...) -> bytes (cartridge byte order)
         self.has_save_data_event = False
-        self.remix_settings = {}    # kind (0=Toggles, 1=CSS Debug, 2=Mode globals) -> list[int] of u32
+        self.remix_settings = {}    # kind (0=Toggles, 1=VS CSS Debug, 2=Mode globals) -> list[int] of u32
+        self.remix_settings_capture_source = {}  # kind -> captureSource u8 (0 = 0x16 switch, 1 = file-open fallback)
+        self.remix_settings_malformed = set()    # kinds whose chunk group violated RMGR_SPEC 5.8
         self.has_remix_settings_event = False
         self.settings = {}
         self.inputs = {}            # port -> list of (frame, buttons, sx, sy) for frame >= 0
@@ -119,9 +121,10 @@ def parse(data, path=None):
     save_groups = {}      # kind -> list of (frame, bytes_or_None)
     cur_save = None       # (frame, kind, total_size, next_offset, buf, valid)
     # Reassemble RemixSettings (0x0F) groups: consecutive chunks per kind in
-    # ascending offset (step 64 u32s), totalCount == 0 is 1 all-zero chunk.
-    remix_groups = {}     # kind -> list of u32s or None (invalid)
-    cur_remix = None      # [kind, total_count, next_offset, vals, valid]
+    # ascending offset (step 64 u32s) with identical captureSource and
+    # totalCount and zero reserved bytes; totalCount == 0 is 1 all-zero chunk.
+    remix_groups = {}     # kind -> (list[int], cap_src) or None (malformed)
+    cur_remix = None      # [kind, cap_src, total_count, next_offset, vals, valid]
 
     def _finish_save_group():
         nonlocal cur_save
@@ -139,13 +142,13 @@ def parse(data, path=None):
         nonlocal cur_remix
         if cur_remix is None:
             return
-        kind, total_count, next_off, vals, valid = cur_remix
+        kind, cap_src, total_count, next_off, vals, valid = cur_remix
         exp_chunks = 1 if total_count == 0 else (total_count + 63) // 64
         ok = valid and next_off == exp_chunks * 64
         if kind in remix_groups:
             remix_groups[kind] = None  # duplicate non-consecutive group -> invalid
         else:
-            remix_groups[kind] = vals[:total_count] if ok else None
+            remix_groups[kind] = (vals[:total_count], cap_src) if ok else None
         cur_remix = None
 
     while pos < n:
@@ -239,23 +242,25 @@ def parse(data, path=None):
                     cur_save[4].extend(chunk[:take])
                     cur_save[3] += 256
         elif code == 0x0F:
-            kind, total_count, offset = struct.unpack_from("<B3xII", ev, pos)
+            kind, cap_src, res0, res1, total_count, offset = struct.unpack_from("<BBBBII", ev, pos)
             words = struct.unpack_from("<64I", ev, pos + 0x0C)
             if cur_remix is not None and cur_remix[0] != kind:
                 _finish_remix_group()
             if cur_remix is None:
-                valid = (offset == 0) and (total_count > 0 or not any(words))
+                valid = (offset == 0) and (res0 == 0 and res1 == 0) and (total_count > 0 or not any(words))
                 take = min(64, total_count)
                 vals = list(words[:take]) if total_count > 0 else []
-                cur_remix = [kind, total_count, 64, vals, valid]
+                cur_remix = [kind, cap_src, total_count, 64, vals, valid]
             else:
-                exp_elems = 64 if cur_remix[1] == 0 else ((cur_remix[1] + 63) // 64) * 64
-                if total_count != cur_remix[1] or offset != cur_remix[2] or cur_remix[1] == 0 or offset >= exp_elems:
-                    cur_remix[4] = False
+                exp_elems = 64 if cur_remix[2] == 0 else ((cur_remix[2] + 63) // 64) * 64
+                if (cap_src != cur_remix[1] or res0 != 0 or res1 != 0
+                        or total_count != cur_remix[2] or offset != cur_remix[3]
+                        or cur_remix[2] == 0 or offset >= exp_elems):
+                    cur_remix[5] = False
                 else:
                     take = min(64, max(0, total_count - offset))
-                    cur_remix[3].extend(words[:take])
-                    cur_remix[2] += 64
+                    cur_remix[4].extend(words[:take])
+                    cur_remix[3] += 64
         pos += size
     _finish_save_group()
     _finish_remix_group()
@@ -265,9 +270,13 @@ def parse(data, path=None):
         chosen = max(le0, key=lambda g: g[0]) if le0 else min(groups, key=lambda g: g[0])
         if chosen[1] is not None:
             m.save_data[kind] = chosen[1]
-    for kind, vals in remix_groups.items():
-        if vals is not None:
+    for kind, entry in remix_groups.items():
+        if entry is None:
+            m.remix_settings_malformed.add(kind)
+        else:
+            vals, cap_src = entry
             m.remix_settings[kind] = vals
+            m.remix_settings_capture_source[kind] = cap_src
     return m
 
 

@@ -278,15 +278,40 @@ def write_toggles(m, toggles):
         m.w32(addr, v & 0xFF)
 
 
-def write_remix_settings(m, remix_settings):
-    """Apply fv5 RemixSettings (0x0F) kinds 0 (Toggles.asm walk), 1 (CSS debug menu),
+def write_remix_settings(m, remix_settings, require_complete=False, capture_sources=None,
+                         allow_fallback=False, malformed=None):
+    """Apply fv5 RemixSettings (0x0F) kinds 0 (Toggles.asm walk), 1 (VS CSS debug menu),
     and 2 (scalar Remix mode/match globals) to Smash Remix 2.0.1 RDRAM.
 
-    Validates sramRevision and every kind's element count (including the live
-    Toggles.asm walked entry count) BEFORE writing anything, failing loudly on
-    any mismatch."""
-    if REGION != "remix" or not remix_settings:
+    Validates malformed groups, captureSource, sramRevision, and every kind's
+    element count (including the live Toggles.asm walked entry count) BEFORE
+    writing anything, failing loudly on any mismatch per RMGR_SPEC 5.8."""
+    if REGION != "remix":
         return
+    malformed = set(malformed or ())
+    capture_sources = dict(capture_sources or {})
+    if not remix_settings and not require_complete and not malformed:
+        return
+
+    bad_known = sorted(k for k in (0, 1, 2) if k in malformed)
+    if bad_known:
+        raise RuntimeError("RemixSettings malformed group(s): %s" % (bad_known,))
+
+    if require_complete:
+        for req_k in (2, 0, 1):
+            if req_k not in remix_settings:
+                raise RuntimeError("RemixSettings missing required kind %d" % req_k)
+
+    # Check captureSource (0 = 0x16 switch, 1 = file-open fallback)
+    for k in (0, 1, 2):
+        cs = capture_sources.get(k, 0)
+        if cs != 0:
+            msg = ("RemixSettings kind %d has captureSource=%d (file-open fallback; "
+                   "battle init may have mutated values)" % (k, cs))
+            if not allow_fallback:
+                raise RuntimeError(msg + " — pass --allow-remix-fallback to replay anyway")
+            import sys
+            print("WARNING:", msg, file=sys.stderr, flush=True)
 
     # 1. Validate kind 2 sramRevision and count before writing any kind.
     if 2 in remix_settings:
@@ -308,6 +333,8 @@ def write_remix_settings(m, remix_settings):
     k0_addrs = None
     if 0 in remix_settings:
         vals0 = remix_settings[0]
+        if len(vals0) == 0:
+            raise RuntimeError("RemixSettings kind 0 has totalCount == 0 (invalid/unknown toggle list)")
         k0_addrs = []
         steps = 0
         for head_idx in range(5):

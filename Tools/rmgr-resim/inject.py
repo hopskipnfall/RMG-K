@@ -174,13 +174,21 @@ def poke_settings(mem, mp, s, full_ports=False):
                 mem.w8(base + ssb.PORT_HANDICAP, s["port_handicap"][port])
 
 
-def apply_remix_state(mem, s, first_stocks=None, remix_settings=None):
+def apply_remix_state(mem, s, first_stocks=None, remix_settings=None,
+                      require_complete=False, capture_sources=None,
+                      allow_fallback=False, malformed=None):
     """Apply Remix-only state: fv5 RemixSettings (0x0F) kinds 0/1/2 when present,
     falling back to legacy 39 toggles and first_stocks for fv <= 4."""
     if ssb.REGION != "remix":
         return
-    if remix_settings:
-        ssb.write_remix_settings(mem, remix_settings)
+    if remix_settings or require_complete or malformed:
+        ssb.write_remix_settings(
+            mem, remix_settings,
+            require_complete=require_complete,
+            capture_sources=capture_sources,
+            allow_fallback=allow_fallback,
+            malformed=malformed,
+        )
     if (not remix_settings or 0 not in remix_settings) and s.get("toggles"):
         ssb.write_toggles(mem, s["toggles"])
     if (not remix_settings or 1 not in remix_settings or 2 not in remix_settings) and first_stocks:
@@ -218,6 +226,8 @@ def main():
     ap.add_argument("--control", help="control.py pickle of the same match: feed its inputs and also compare against it")
     ap.add_argument("--no-settings", action="store_true", help="do not write settings")
     ap.add_argument("--no-toggles", action="store_true", help="Remix: do not write Toggles.asm live values")
+    ap.add_argument("--allow-remix-fallback", action="store_true",
+                    help="Remix: warn instead of refusing when RemixSettings captureSource == 1 (file-open fallback)")
     ap.add_argument("--frame-counter", type=int, default=None,
                     help="Remix diagnostic: overwrite Global.frame_counter (0x8003CB30) at scene entry")
     ap.add_argument("--item-toggles", type=lambda v: int(v, 0), default=None,
@@ -391,7 +401,14 @@ def main():
                     mi0 = ssb.read_match_info(mem)
                     if mi0 is not None and not args.no_settings:
                         if not args.no_toggles:
-                            apply_remix_state(mem, s, first_stocks, remix_settings=rm.remix_settings)
+                            apply_remix_state(
+                                mem, s, first_stocks,
+                                remix_settings=rm.remix_settings,
+                                require_complete=(rm.family_version >= 5),
+                                capture_sources=rm.remix_settings_capture_source,
+                                allow_fallback=args.allow_remix_fallback,
+                                malformed=rm.remix_settings_malformed,
+                            )
                         poke_settings(mem, mi0["ptr"], s, full_ports=full_ports)
                         if it_lo_inject is not None:
                             mem.w32(mi0["ptr"] + ssb.MI_ITEM_TOGGLES, it_lo_inject & 0xFFFFFFFF)
@@ -409,8 +426,15 @@ def main():
                     st["open_n"] = st["n"]
                     rr_mode.value = 1
                     if not args.no_settings:
-                        if not args.no_toggles:
-                            apply_remix_state(mem, s, first_stocks, remix_settings=rm.remix_settings)
+                        if not args.no_toggles and st.get("scene_cb") is None:
+                            apply_remix_state(
+                                mem, s, first_stocks,
+                                remix_settings=rm.remix_settings,
+                                require_complete=(rm.family_version >= 5),
+                                capture_sources=rm.remix_settings_capture_source,
+                                allow_fallback=args.allow_remix_fallback,
+                                malformed=rm.remix_settings_malformed,
+                            )
                         poke_settings(mem, mi["ptr"], s, full_ports=full_ports)
                         if it_lo_inject is not None:
                             mem.w32(mi["ptr"] + ssb.MI_ITEM_TOGGLES, it_lo_inject & 0xFFFFFFFF)
