@@ -37,6 +37,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -527,6 +528,18 @@ std::filesystem::path s_PendingOutputPath;
 bool                 s_FamilyRecognized = false;
 FileHeader           s_PendingHeader{};
 
+// Snapshot of Smash Remix RemixSettings (0x0F) kinds 0/1/2 captured at the
+// 0x16 VS battle screen switch alongside sceneSeed and sceneFrameCounter,
+// before VS battle init hooks (such as StockMode.set_initial_stock_count_)
+// can mutate fields like previous_stock_count_table. Held via shared_ptr so
+// ReplayCheckpoint copies are O(1) with no per-frame vector copies.
+struct PendingRemixSettings
+{
+    std::vector<uint32_t>                                          toggles;
+    std::array<uint32_t, ReplayMemory::kRemixCssPanelElementCount> cssPanel{};
+    std::array<uint32_t, ReplayMemory::kRemixModeGlobalCount>      modeGlobals{};
+};
+
 // Rollback checkpointing (driven by rmgk_gekko during GekkoNet rollback netplay).
 // Both s_EventBuffer and s_CountdownFrameOffsets are strictly append-only during
 // a match (countdown frame numbers are patched only when a finalized match is
@@ -558,6 +571,7 @@ struct ReplayCheckpoint
     int32_t  pendingSceneSeed = 0;
     int32_t  pendingSceneSeedPrev = 0;
     uint32_t pendingSceneFrameCounter = 0;
+    std::shared_ptr<const PendingRemixSettings> pendingRemixSettings;
     int32_t  prevCallbackSeed = 0;
 };
 
@@ -679,6 +693,7 @@ bool     s_HasPendingSceneSeed = false;
 int32_t  s_PendingSceneSeed = 0;
 int32_t  s_PendingSceneSeedPrev = 0;    // seed at the last callback before the switch
 uint32_t s_PendingSceneFrameCounter = 0; // Remix Global.frame_counter at the 0x16 switch (0 on non-Remix)
+std::shared_ptr<const PendingRemixSettings> s_PendingRemixSettings; // RemixSettings snapshot at the 0x16 switch
 int32_t  s_PrevCallbackSeed = 0;        // seed read on the previous callback
 
 // SSB64's RNG step (sySetRandomSeed/syUtilsRandom: seed = seed * 214013 + 2531011, mod 2^32).
@@ -1387,6 +1402,7 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
         }
         s_HasPendingSceneSeed = false; // one match per screen switch
         s_PendingSceneFrameCounter = 0;
+        std::shared_ptr<const PendingRemixSettings> pendingRemix = std::move(s_PendingRemixSettings);
 
         ReplayMemory::RemixSettings remixSettings = ReplayMemory::ReadRemixSettings();
         settingsEvent.hitstun               = remixSettings.hitstun;
@@ -1452,16 +1468,27 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
 
         if (s_RomVariant == ReplayMemory::RomVariant::Remix)
         {
-            const std::vector<uint32_t> toggles = ReplayMemory::ReadRemixTogglesList();
-            WriteRemixSettingsKind(0, toggles.data(), toggles.size());
+            if (pendingRemix)
+            {
+                WriteRemixSettingsKind(0, pendingRemix->toggles.data(), pendingRemix->toggles.size());
+                WriteRemixSettingsKind(1, pendingRemix->cssPanel.data(), pendingRemix->cssPanel.size());
+                WriteRemixSettingsKind(2, pendingRemix->modeGlobals.data(), pendingRemix->modeGlobals.size());
+            }
+            else
+            {
+                // No 0x16 screen switch observed (e.g. Salty Runback or mid-match state load):
+                // fall back to reading live memory at file open.
+                const std::vector<uint32_t> toggles = ReplayMemory::ReadRemixTogglesList();
+                WriteRemixSettingsKind(0, toggles.data(), toggles.size());
 
-            const std::array<uint32_t, ReplayMemory::kRemixCssPanelElementCount> cssPanel =
-                ReplayMemory::ReadRemixCssPanelSettings();
-            WriteRemixSettingsKind(1, cssPanel.data(), cssPanel.size());
+                const std::array<uint32_t, ReplayMemory::kRemixCssPanelElementCount> cssPanel =
+                    ReplayMemory::ReadRemixCssPanelSettings();
+                WriteRemixSettingsKind(1, cssPanel.data(), cssPanel.size());
 
-            const std::array<uint32_t, ReplayMemory::kRemixModeGlobalCount> modeGlobals =
-                ReplayMemory::ReadRemixModeGlobals();
-            WriteRemixSettingsKind(2, modeGlobals.data(), modeGlobals.size());
+                const std::array<uint32_t, ReplayMemory::kRemixModeGlobalCount> modeGlobals =
+                    ReplayMemory::ReadRemixModeGlobals();
+                WriteRemixSettingsKind(2, modeGlobals.data(), modeGlobals.size());
+            }
         }
     }
 
@@ -1664,6 +1691,7 @@ void SaveRollbackCheckpoint(int gekkoFrame)
     cp.pendingSceneSeed          = s_PendingSceneSeed;
     cp.pendingSceneSeedPrev      = s_PendingSceneSeedPrev;
     cp.pendingSceneFrameCounter  = s_PendingSceneFrameCounter;
+    cp.pendingRemixSettings      = s_PendingRemixSettings;
     cp.prevCallbackSeed          = s_PrevCallbackSeed;
     s_Checkpoints.push_back(cp);
     if (s_Checkpoints.size() > kMaxRollbackCheckpoints)
@@ -1703,6 +1731,7 @@ void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo, i
     // Whatever comes next (a Salty Runback, say) did not pass through a screen switch.
     s_HasPendingSceneSeed = false;
     s_PendingSceneFrameCounter = 0;
+    s_PendingRemixSettings.reset();
     if (!s_HasPendingRecording)
     {
         return;
@@ -1976,12 +2005,25 @@ void StepFrame(int rollbackGekkoFrame)
         s_PendingSceneSeed = ReplayMemory::ReadRngSeed();
         s_PendingSceneSeedPrev = s_PrevCallbackSeed;
         s_PendingSceneFrameCounter = ReplayMemory::ReadGlobalFrameCounter();
+        if (s_RomVariant == ReplayMemory::RomVariant::Remix)
+        {
+            auto snapshot = std::make_shared<PendingRemixSettings>();
+            snapshot->toggles     = ReplayMemory::ReadRemixTogglesList();
+            snapshot->cssPanel    = ReplayMemory::ReadRemixCssPanelSettings();
+            snapshot->modeGlobals = ReplayMemory::ReadRemixModeGlobals();
+            s_PendingRemixSettings = std::move(snapshot);
+        }
+        else
+        {
+            s_PendingRemixSettings.reset();
+        }
         s_HasPendingSceneSeed = true;
     }
     else if (screen != ReplayMemory::kVsBattleScreenId)
     {
         s_HasPendingSceneSeed = false;
         s_PendingSceneFrameCounter = 0;
+        s_PendingRemixSettings.reset();
     }
     s_PrevScreen = screen;
     s_PrevCallbackSeed = ReplayMemory::ReadRngSeed();
@@ -2192,6 +2234,7 @@ CORE_EXPORT void OnEmulationStart(void)
     s_PrevScreen = -1;
     s_HasPendingSceneSeed = false;
     s_PendingSceneFrameCounter = 0;
+    s_PendingRemixSettings.reset();
 
     s_State = enabled ? State::WaitingForMatch : State::Idle;
     if (enabled)
@@ -2347,6 +2390,7 @@ CORE_EXPORT void OnRollbackLoad(int loadFrame)
         s_FrameNumber = 0;
         s_HasPendingSceneSeed = false;
         s_PendingSceneFrameCounter = 0;
+        s_PendingRemixSettings.reset();
         s_PrevSaltyRunbackActive = ReplayMemory::IsSaltyRunbackActive();
         s_Checkpoints.clear();
     };
@@ -2428,6 +2472,7 @@ CORE_EXPORT void OnRollbackLoad(int loadFrame)
     s_PendingSceneSeed       = cp.pendingSceneSeed;
     s_PendingSceneSeedPrev   = cp.pendingSceneSeedPrev;
     s_PendingSceneFrameCounter = cp.pendingSceneFrameCounter;
+    s_PendingRemixSettings     = cp.pendingRemixSettings;
     s_PrevCallbackSeed       = cp.prevCallbackSeed;
 
     if (cp.hasPendingRecording)

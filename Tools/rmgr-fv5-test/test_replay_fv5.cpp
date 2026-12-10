@@ -16,8 +16,9 @@
  * Source/RMG-Core/ReplayMemory.cpp against an in-process 8 MB mock RDRAM
  * buffer (zero emulator processes required):
  *
- *   g++ -std=c++17 -O2 -Wall -Wextra -DRMGK_GAME_STATS \
- *     -ISource/RMG-Core \
+ *   g++ -std=c++20 -O2 -Wall -Wextra -Werror -DRMGK_GAME_STATS \
+ *     -ISource -ISource/RMG-Core \
+ *     -ISource/3rdParty/mupen64plus-core/src \
  *     -ISource/3rdParty/mupen64plus-core/src/api \
  *     Tools/rmgr-fv5-test/test_replay_fv5.cpp \
  *     Source/RMG-Core/Replay.cpp \
@@ -165,7 +166,14 @@ CoreApi Core;
 ConfigApi Config;
 } // namespace m64p
 
-void CoreAddCallbackMessage(CoreDebugMessageType, std::string) {}
+int g_WarningCount = 0;
+void CoreAddCallbackMessage(CoreDebugMessageType type, std::string)
+{
+    if (type == CoreDebugMessageType::Warning)
+    {
+        g_WarningCount++;
+    }
+}
 bool CoreSettingsGetBoolValue(SettingsID id) { return id == SettingsID::GameStats_ReplayEnabled; }
 int CoreSettingsGetIntValue(SettingsID) { return 0; }
 std::filesystem::path CoreFindCollisionFreePath(std::filesystem::path desiredPath) { return desiredPath; }
@@ -436,7 +444,8 @@ uint32_t BuildToggleList(uint32_t& poolCursor, const std::vector<std::pair<uint3
 }
 
 void RunShortMatch(const std::filesystem::path& outBase, const RegionFixtureAddrs& r,
-                   bool doScreenSwitch, uint32_t switchFrameCounter, uint32_t postSwitchFrameCounter)
+                   bool doScreenSwitch, uint32_t switchFrameCounter, uint32_t postSwitchFrameCounter,
+                   void (*postSwitchMutator)(void) = nullptr)
 {
     Replay::SetEnabledOverride(true);
     Replay::SetOutputPathOverride(outBase.string());
@@ -454,6 +463,11 @@ void RunShortMatch(const std::filesystem::path& outBase, const RegionFixtureAddr
         WriteBE32(kGlobalFrameCounter, switchFrameCounter);
         WriteBE8(kMatchInfoAddr + 0x11, 4); // pre-open status so switch happens before OpenNewFile
         Replay::OnFrame();
+
+        if (postSwitchMutator != nullptr)
+        {
+            postSwitchMutator();
+        }
     }
     else
     {
@@ -566,7 +580,16 @@ int main(void)
             5u, 1u, 1u, 15u, 4u, 1u, 1u, 0u
         };
 
-        RunShortMatch(tmpDir / "remix_full.rmgr", kNaFixture, /*doScreenSwitch=*/true, 707u, 730u);
+        // Mutate previous_stock_count_table[1] (simulating StockMode.set_initial_stock_count_
+        // running during VS battle init between 0x16 and file open), a CSS panel entry, and a
+        // toggle after the 0x16 switch; the recorded RemixSettings must preserve the 0x16 snapshot.
+        auto mutateBetweenSwitchAndOpen = [](void) {
+            WriteBE8(0x8050CD55, 0x04u);        // previous_stock_count_table[1]: 0xFF -> 0x04
+            WriteBE32(kCssPanelAddrs[0], 99u);  // Shield[0]
+            WriteBE32(0x80600020 + 0x04, 0xCAFEBABEu); // first live toggle value
+        };
+        RunShortMatch(tmpDir / "remix_full.rmgr", kNaFixture, /*doScreenSwitch=*/true, 707u, 730u,
+                      mutateBetweenSwitchAndOpen);
 
         const ParsedRmgr rm = ParseRmgr(tmpDir / "remix_full-1.rmgr");
         CHECK(rm.familyVersion == 5);
@@ -637,28 +660,44 @@ int main(void)
             CHECK(kind0Chunks == exactCount / 64u);
         }
 
-        // 2c: self-cycle terminates cleanly at 4096 walked nodes, and invalid
-        // pointers (unaligned / out-of-range) terminate cleanly without crash
+        // 2c: self-cycle hitting 4096 walked nodes and invalid pointers
+        // (unaligned / out-of-range) both log a warning and mark kind 0 invalid
+        // (returning empty -> emitted as totalCount == 0, one all-zero chunk)
         ClearRdram();
         ReplayMemory::SetRomVariant(ReplayMemory::RomVariant::Remix);
         WriteBE32(kBlockHeadTableAddr + 0, 0x80600000u);
         WriteBE32(0x80600000u + 0x00, 1u);
         WriteBE32(0x80600000u + 0x04, 42u);
         WriteBE32(0x80600000u + 0x1C, 0x80600000u); // self-loop cycle
+        int warnBefore = g_WarningCount;
         const std::vector<uint32_t> cyclic = ReplayMemory::ReadRemixTogglesList();
-        CHECK(cyclic.size() == 4096u);
-        CHECK(cyclic[0] == 42u && cyclic[4095] == 42u);
+        CHECK(cyclic.empty());
+        CHECK(g_WarningCount == warnBefore + 1);
 
+        for (uint32_t badPtr : {0x80600002u, 0x807FFFE4u, 0x7FFFFFE0u})
+        {
+            ClearRdram();
+            ReplayMemory::SetRomVariant(ReplayMemory::RomVariant::Remix);
+            WriteBE32(kBlockHeadTableAddr + 0, badPtr);
+            WriteBE32(kBlockHeadTableAddr + 12, 0x80600100u);
+            WriteBE32(0x80600100u + 0x00, 1u);
+            WriteBE32(0x80600100u + 0x04, 77u);
+            WriteBE32(0x80600100u + 0x1C, 0u);
+            warnBefore = g_WarningCount;
+            const std::vector<uint32_t> bad = ReplayMemory::ReadRemixTogglesList();
+            CHECK(bad.empty());
+            CHECK(g_WarningCount == warnBefore + 1);
+        }
+
+        // End-to-end check: a bad pointer in any list emits kind 0 with totalCount == 0
         ClearRdram();
-        WriteBE32(kBlockHeadTableAddr + 0, 0x80600002u); // unaligned -> skipped
-        WriteBE32(kBlockHeadTableAddr + 4, 0x807FFFE4u); // past 0x807FFFE0 -> skipped
-        WriteBE32(kBlockHeadTableAddr + 8, 0x7FFFFFE0u); // below KSEG0 -> skipped
-        WriteBE32(kBlockHeadTableAddr + 12, 0x80600100u);
-        WriteBE32(0x80600100u + 0x00, 1u);
-        WriteBE32(0x80600100u + 0x04, 77u);
-        WriteBE32(0x80600100u + 0x1C, 0u);
-        const std::vector<uint32_t> validated = ReplayMemory::ReadRemixTogglesList();
-        CHECK(validated.size() == 1u && validated[0] == 77u);
+        SetupBasicMatchRdram(kNaFixture);
+        WriteBE32(kBlockHeadTableAddr + 4, 0x80600002u); // unaligned pointer in list 1
+        RunShortMatch(tmpDir / "remix_badptr.rmgr", kNaFixture, true, 300u, 310u);
+        const ParsedRmgr rmBad = ParseRmgr(tmpDir / "remix_badptr-1.rmgr");
+        const auto recBad = ReconstructRemixSettings(rmBad.remixChunks);
+        CHECK(recBad.at(0).empty());
+        CHECK(rmBad.remixChunks[0].kind == 0 && rmBad.remixChunks[0].totalCount == 0);
     }
 
     // -----------------------------------------------------------------------
@@ -696,22 +735,30 @@ int main(void)
     }
 
     // -----------------------------------------------------------------------
-    // Test 4: sceneFrameCounter == 0 when no 0x16 switch was observed, AND
-    // rollback checkpointing of sceneFrameCounter across the 0x16 switch
+    // Test 4: sceneFrameCounter == 0 & live-at-open RemixSettings fallback when
+    // no 0x16 switch was observed, AND rollback checkpointing of both
+    // sceneFrameCounter and pendingRemixSettings across the 0x16 switch
     // -----------------------------------------------------------------------
     {
         ClearRdram();
         g_GoodName = "SmashRemix2.0.1";
         SetupBasicMatchRdram(kNaFixture);
+        WriteBE32(0x80444970, 0x00F7u);
+        WriteBE8(0x8050CD54, 0x03u); // previous_stock_count_table[0]
         RunShortMatch(tmpDir / "remix_noswitch.rmgr", kNaFixture, /*doScreenSwitch=*/false, 888u, 999u);
         const ParsedRmgr rmNo = ParseRmgr(tmpDir / "remix_noswitch-1.rmgr");
         CHECK(rmNo.sceneSeedValid == 0);
         CHECK(rmNo.sceneFrameCounter == 0u);
+        const auto recNo = ReconstructRemixSettings(rmNo.remixChunks);
+        CHECK(recNo.at(2)[0] == 0x00F7u && recNo.at(2)[10] == 0x03u);
 
         // Rollback across the 0x16 screen switch
         ClearRdram();
         g_GoodName = "SmashRemix2.0.1";
         SetupBasicMatchRdram(kNaFixture);
+        WriteBE32(0x80444970, 0x00F7u);
+        uint32_t rbCursor = 0x80600000;
+        WriteBE32(kBlockHeadTableAddr, BuildToggleList(rbCursor, {{1u, 111u}}));
         Replay::SetEnabledOverride(true);
         Replay::SetOutputPathOverride((tmpDir / "remix_rb_fc.rmgr").string());
         Replay::OnEmulationStart();
@@ -722,20 +769,27 @@ int main(void)
         WriteBE32(kGlobalFrameCounter, 499);
         Replay::OnRollbackFrame(9);
 
-        // gekkoFrame 10 (speculative): switch to 0x16 with fc = 500
+        // gekkoFrame 10 (speculative): switch to 0x16 with fc = 500, toggle = 111, prevStock[0] = 0xFF
         WriteBE8(kNaFixture.currentScreen, ReplayMemory::kVsBattleScreenId);
         WriteBE32(kGlobalFrameCounter, 500);
+        WriteBE32(0x80600000 + 0x04, 111u);
+        WriteBE8(0x8050CD54, 0xFFu);
         WriteBE8(kMatchInfoAddr + 0x11, 4);
         Replay::OnRollbackFrame(10);
 
-        // Rollback to gekkoFrame 9 (CSS), then re-switch with fc = 612
+        // Rollback to gekkoFrame 9 (CSS), then re-switch with fc = 612, toggle = 222, prevStock[0] = 0x02
         Replay::OnRollbackLoad(9);
         WriteBE8(kNaFixture.currentScreen, ReplayMemory::kVsBattleScreenId);
         WriteBE32(kGlobalFrameCounter, 612);
+        WriteBE32(0x80600000 + 0x04, 222u);
+        WriteBE8(0x8050CD54, 0x02u);
         WriteBE8(kMatchInfoAddr + 0x11, 4);
         Replay::OnRollbackFrame(10);
 
+        // Post-switch mutation before OpenNewFile must NOT leak into the recorded snapshot
         WriteBE32(kGlobalFrameCounter, 635);
+        WriteBE32(0x80600000 + 0x04, 999u);
+        WriteBE8(0x8050CD54, 0x04u);
         WriteBE8(kMatchInfoAddr + 0x11, 0);
         Replay::OnRollbackFrame(11);
         WriteBE8(kMatchInfoAddr + 0x11, 1);
@@ -749,6 +803,9 @@ int main(void)
         const ParsedRmgr rmRb = ParseRmgr(tmpDir / "remix_rb_fc-1.rmgr");
         CHECK(rmRb.sceneSeedValid == 1);
         CHECK(rmRb.sceneFrameCounter == 612u);
+        const auto recRb = ReconstructRemixSettings(rmRb.remixChunks);
+        CHECK(recRb.at(0).size() == 1u && recRb.at(0)[0] == 222u);
+        CHECK(recRb.at(2)[10] == 0x02u);
     }
 
     // -----------------------------------------------------------------------

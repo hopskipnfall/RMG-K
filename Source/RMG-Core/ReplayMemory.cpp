@@ -8,10 +8,12 @@
  *  along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 #include "ReplayMemory.hpp"
+#include "Callback.hpp"
 #include "m64p/Api.hpp"
 
 #include <cmath>
 #include <cstring>
+#include <string>
 
 namespace
 {
@@ -151,9 +153,10 @@ constexpr uint32_t PS_PROCESSED_BUTTONS    = 0x1BC;
 constexpr uint32_t PS_STICK_X              = 0x1C2;
 constexpr uint32_t PS_STICK_Y              = 0x1C3;
 constexpr uint32_t PS_HURTBOX_STATE        = 0x5BB;
-// f32 (read as u32 bits), FTStruct+0x7EC: fp->knockback. Non-zero during
-// wall-bounce hitstun where vanilla clears fp->is_hitstun while hitstun_timer
-// at +0xB1A is still live.
+// f32 (read as u32 bits), FTStruct+0x7EC: fp->damage_knockback_stack. Set on
+// damage/wall-bounce hitstun (where vanilla clears fp->is_hitstun while
+// hitstun_tics at +0xB1A is still live) and unconditionally cleared to 0.0F in
+// ftMainSetStatus() on every action-state change.
 constexpr uint32_t PS_KNOCKBACK            = 0x7EC;
 // u16, FTStruct+0xB1A: low 16 bits of the fp->status_vars union (+0xB18).
 // Only holds hitstun_timer while in hitstun; outside hitstun it aliases other
@@ -800,15 +803,26 @@ std::vector<uint32_t> ReadRemixTogglesList(void)
     }
 
     size_t walkedNodes = 0;
-    for (size_t listIdx = 0; listIdx < REMIX_BLOCK_HEAD_COUNT && walkedNodes < REMIX_TOGGLES_MAX_NODES; listIdx++)
+    for (size_t listIdx = 0; listIdx < REMIX_BLOCK_HEAD_COUNT; listIdx++)
     {
         uint32_t node = m64p::Core.DebugMemRead32(
             ADDR_REMIX_BLOCK_HEAD_TABLE + static_cast<uint32_t>(listIdx) * 4u);
-        while (node != 0 && walkedNodes < REMIX_TOGGLES_MAX_NODES)
+        while (node != 0)
         {
             if (!IsValidAlignedMenuNode(node))
             {
-                break;
+                CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+                    "Replay: Remix Toggles.asm walk aborted on invalid node pointer in list " +
+                    std::to_string(listIdx) + "; emitting empty RemixSettings kind 0");
+                return {};
+            }
+            if (walkedNodes >= REMIX_TOGGLES_MAX_NODES)
+            {
+                CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+                    "Replay: Remix Toggles.asm walk hit node limit (" +
+                    std::to_string(REMIX_TOGGLES_MAX_NODES) +
+                    ") in list " + std::to_string(listIdx) + "; emitting empty RemixSettings kind 0");
+                return {};
             }
             walkedNodes++;
 
