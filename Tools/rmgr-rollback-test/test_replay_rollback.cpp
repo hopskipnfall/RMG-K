@@ -1,7 +1,8 @@
 /*
  * Standalone unit test for Replay.cpp rollback checkpointing, non-mutating
  * countdown renumbering across GO, PauseFrame rollback, speculative match-end
- * unwind, and missing-checkpoint invalidation.
+ * unwind, missing-checkpoint invalidation (including B4 and Salty Runback
+ * recovery), and byte-identity between OnFrame() and OnRollbackFrame().
  *
  * Compiles directly against Source/RMG-Core/Replay.cpp with in-process
  * ReplayMemory and Core* stubs (zero emulator processes required):
@@ -12,6 +13,8 @@
  *     Tools/rmgr-rollback-test/test_replay_rollback.cpp \
  *     Source/RMG-Core/Replay.cpp \
  *     -lz -lpthread -o /tmp/test_replay_rollback && /tmp/test_replay_rollback
+ *
+ * Also safe to compile with -DNDEBUG: all checks use CHECK() rather than assert().
  */
 #include "Callback.hpp"
 #include "Cheats.hpp"
@@ -25,12 +28,11 @@
 
 #include <zlib.h>
 
-#include <atomic>
-#include <cassert>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -39,6 +41,17 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+#define CHECK(cond)                                                                           \
+    do                                                                                        \
+    {                                                                                         \
+        if (!(cond))                                                                          \
+        {                                                                                     \
+            std::cerr << "CHECK FAILED at " << __FILE__ << ":" << __LINE__ << ": " << #cond   \
+                      << std::endl;                                                           \
+            std::exit(1);                                                                     \
+        }                                                                                     \
+    } while (0)
 
 // ---------------------------------------------------------------------------
 // Minimal Core* / m64p::* / ReplayMemory::* stubs for driving Replay.cpp
@@ -141,6 +154,30 @@ bool HasWarningContaining(const std::string& needle)
     }
     return false;
 }
+
+size_t CountFilesInDir(const std::filesystem::path& dir)
+{
+    size_t n = 0;
+    if (!std::filesystem::exists(dir))
+    {
+        return 0;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(dir))
+    {
+        if (entry.is_regular_file())
+        {
+            n++;
+        }
+    }
+    return n;
+}
+
+std::vector<uint8_t> ReadAllBytes(const std::filesystem::path& path)
+{
+    std::ifstream f(path, std::ios::binary);
+    CHECK(f.is_open());
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
 } // namespace
 
 // Core* stubs
@@ -165,11 +202,7 @@ void CoreAddCallbackMessage(CoreDebugMessageType type, std::string message)
 
 bool CoreSettingsGetBoolValue(SettingsID settingId)
 {
-    if (settingId == SettingsID::GameStats_ReplayEnabled)
-    {
-        return true;
-    }
-    return false;
+    return settingId == SettingsID::GameStats_ReplayEnabled;
 }
 
 int CoreSettingsGetIntValue(SettingsID)
@@ -263,7 +296,7 @@ struct ParsedRmgr
     uint16_t familyVersion = 0;
     std::map<uint8_t, uint16_t> eventSizes;
     std::vector<ParsedInput> inputs;
-    std::vector<int32_t> stateFrames; // frame per StateFrame
+    std::vector<int32_t> stateFrames;
     std::vector<ParsedRng> rngSeeds;
     std::vector<ParsedPause> pauses;
     int32_t finalFrame = -999;
@@ -280,26 +313,24 @@ T ReadLE(const uint8_t* p)
 
 ParsedRmgr ParseRmgr(const std::filesystem::path& path)
 {
-    std::ifstream f(path, std::ios::binary);
-    assert(f.is_open());
-    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    assert(raw.size() >= 136);
-    assert(std::memcmp(raw.data(), "RMGR", 4) == 0);
+    const std::vector<uint8_t> raw = ReadAllBytes(path);
+    CHECK(raw.size() >= 136);
+    CHECK(std::memcmp(raw.data(), "RMGR", 4) == 0);
 
     ParsedRmgr out{};
     out.version = raw[4];
     out.familyVersion = ReadLE<uint16_t>(raw.data() + 0x05);
     const uint32_t ulen = ReadLE<uint32_t>(raw.data() + 0x80);
     const uint32_t clen = ReadLE<uint32_t>(raw.data() + 0x84);
-    assert(raw.size() == 136u + clen);
+    CHECK(raw.size() == 136u + clen);
 
     std::vector<uint8_t> ev(ulen);
     uLongf destLen = ulen;
     const int zrc = uncompress(ev.data(), &destLen, raw.data() + 136, clen);
-    assert(zrc == Z_OK && destLen == ulen);
+    CHECK(zrc == Z_OK && destLen == ulen);
 
     size_t pos = 0;
-    assert(ev[pos++] == 0x01); // EventPayloads
+    CHECK(ev[pos++] == 0x01); // EventPayloads
     const uint8_t count = ev[pos++];
     for (uint8_t i = 0; i < count; i++)
     {
@@ -312,9 +343,9 @@ ParsedRmgr ParseRmgr(const std::filesystem::path& path)
     while (pos < ev.size())
     {
         const uint8_t code = ev[pos++];
-        assert(out.eventSizes.count(code) == 1);
+        CHECK(out.eventSizes.count(code) == 1);
         const uint16_t sz = out.eventSizes[code];
-        assert(pos + sz <= ev.size());
+        CHECK(pos + sz <= ev.size());
         const uint8_t* p = ev.data() + pos;
         if (code == 0x03) // InputFrame
         {
@@ -414,7 +445,6 @@ void TestRollbackAcrossGo(const std::filesystem::path& tmpDir)
     Replay::SetOutputPathOverride(outBase.string());
     Replay::OnEmulationStart();
 
-    // CSS frame before entering VS battle so sceneSeed is captured
     ResetMockForMatch();
     g_Mock.screen = 0x10;
     Replay::OnRollbackFrame(9);
@@ -426,7 +456,7 @@ void TestRollbackAcrossGo(const std::filesystem::path& tmpDir)
     // Rollback #1 across GO back to mid-countdown frame 12 (3 countdown frames kept: 10, 11, 12)
     Replay::OnRollbackLoad(12);
 
-    // Speculative run #2: 4 more countdown frames (13..16 => N=7 total), then GO at 17 + 3 ongoing (17..19)
+    // Speculative run #2: 4 more countdown frames (13..16 => N=7 total), then GO at 17 + 2 ongoing (17..19)
     for (int f = 13; f <= 16; f++) StepCountdown(f, 0x0002, 3000 + f);
     for (int f = 17; f <= 19; f++) StepOngoing(f, 0x2000, 0x4000, 4000 + f);
 
@@ -442,44 +472,36 @@ void TestRollbackAcrossGo(const std::filesystem::path& tmpDir)
         StepOngoing(f, rawBtn, procBtn, 6000 + f);
     }
     StepEnd(22, 5, false);
-    assert(GetWrittenCount() == 0); // held until confirmed!
+    CHECK(GetWrittenCount() == 0); // held until confirmed
     Replay::OnRollbackConfirmed(22);
-    assert(WaitForWrittenCount(1));
+    CHECK(WaitForWrittenCount(1));
     Replay::OnEmulationStop();
 
     const ParsedRmgr rm = ParseRmgr(tmpDir / "go_test-1.rmgr");
-    assert(rm.version == 6 && rm.familyVersion == 4);
-    assert(rm.eventSizes.at(0x0D) == 14);
-    assert(rm.finalFrame == 4 && rm.endReason == 1);
-    assert(rm.pauses.empty());
+    CHECK(rm.version == 6 && rm.familyVersion == 4);
+    CHECK(rm.eventSizes.at(0x0D) == 14);
+    CHECK(rm.finalFrame == 4 && rm.endReason == 1);
+    CHECK(rm.pauses.empty());
 
-    // Extract port 0 inputs in stream order: must be strictly -7..-1, 0..4 (12 frames, zero duplicates)
     std::vector<ParsedInput> p0;
     for (const auto& in : rm.inputs)
     {
         if (in.port == 0) p0.push_back(in);
     }
-    assert(p0.size() == 12);
+    CHECK(p0.size() == 12);
     for (int i = 0; i < 12; i++)
     {
-        assert(p0[i].frame == i - 7);
+        CHECK(p0[i].frame == i - 7);
     }
-    // Verify post-rollback values survived cleanly:
-    // frames -7..-5 (gekko 10..12) -> 0x0001
-    assert(p0[0].buttons == 0x0001 && p0[2].buttons == 0x0001);
-    // frames -4..-2 (gekko 13..15) -> 0x0002
-    assert(p0[3].buttons == 0x0002 && p0[5].buttons == 0x0002);
-    // frame -1 (gekko 16) -> 0x0004
-    assert(p0[6].buttons == 0x0004);
-    // frame 0 (gekko 17) -> raw 0x2000 (NOT processed 0x0100!)
-    assert(p0[7].frame == 0 && p0[7].buttons == 0x2000);
-    // frames 1..4 (gekko 18..21) -> processed 0x0101..0x0104
+    CHECK(p0[0].buttons == 0x0001 && p0[2].buttons == 0x0001);
+    CHECK(p0[3].buttons == 0x0002 && p0[5].buttons == 0x0002);
+    CHECK(p0[6].buttons == 0x0004);
+    CHECK(p0[7].frame == 0 && p0[7].buttons == 0x2000);
     for (int k = 1; k <= 4; k++)
     {
-        assert(p0[7 + k].frame == k && p0[7 + k].buttons == static_cast<uint16_t>(0x0100 + k));
+        CHECK(p0[7 + k].frame == k && p0[7 + k].buttons == static_cast<uint16_t>(0x0100 + k));
     }
-    // First RngSeed must be on -7
-    assert(!rm.rngSeeds.empty() && rm.rngSeeds.front().frame == -7);
+    CHECK(!rm.rngSeeds.empty() && rm.rngSeeds.front().frame == -7);
     std::cout << "  PASS (countdown -7..-1, ongoing 0..4, zero double-renumbering)" << std::endl;
 }
 
@@ -498,11 +520,9 @@ void TestRollbackAcrossPause(const std::filesystem::path& tmpDir)
     g_Mock.screen = 0x10;
     Replay::OnRollbackFrame(0);
 
-    // 3 countdown frames (1..3), 4 ongoing frames (4..7 => frames 0..3)
     for (int f = 1; f <= 3; f++) StepCountdown(f, 0, 100 + f);
     for (int f = 4; f <= 7; f++) StepOngoing(f, 0, static_cast<uint16_t>(f), 200 + f);
 
-    // Speculative pause after frame 3: 3 status-2 frames (8..10), 2 status-3 frames (11..12), resume 4..5 (13..14)
     StepPause(8, 2, 0, 0x1000, 0);
     StepPause(9, 2, 0, 0x0000, 0);
     StepPause(10, 2, 0, 0x0000, 0);
@@ -511,25 +531,24 @@ void TestRollbackAcrossPause(const std::filesystem::path& tmpDir)
     StepOngoing(13, 0, 0x00AA, 313);
     StepOngoing(14, 0, 0x00BB, 314);
 
-    // Roll back to ongoing frame 2 (gekkoFrame 6) and re-advance WITHOUT any pause!
     Replay::OnRollbackLoad(6);
     for (int f = 7; f <= 10; f++) StepOngoing(f, 0, static_cast<uint16_t>(0x5000 + f), 500 + f);
     StepEnd(11, 5, false);
     Replay::OnRollbackConfirmed(11);
-    assert(WaitForWrittenCount(1));
+    CHECK(WaitForWrittenCount(1));
     Replay::OnEmulationStop();
 
     const ParsedRmgr rmA = ParseRmgr(tmpDir / "pause_vanish-1.rmgr");
-    assert(rmA.eventSizes.at(0x0D) == 14);
-    assert(rmA.pauses.empty()); // ZERO stale pause frames!
-    assert(rmA.finalFrame == 6 && rmA.endReason == 1);
+    CHECK(rmA.eventSizes.at(0x0D) == 14);
+    CHECK(rmA.pauses.empty());
+    CHECK(rmA.finalFrame == 6 && rmA.endReason == 1);
     std::vector<int32_t> p0Frames;
     for (const auto& in : rmA.inputs)
     {
         if (in.port == 0) p0Frames.push_back(in.frame);
     }
-    assert(p0Frames.size() == 10); // -3..-1, 0..6
-    for (int i = 0; i < 10; i++) assert(p0Frames[i] == i - 3);
+    CHECK(p0Frames.size() == 10);
+    for (int i = 0; i < 10; i++) CHECK(p0Frames[i] == i - 3);
     std::cout << "  PASS (0 PauseFrames after rollback, 10 contiguous frames -3..6)" << std::endl;
 
     std::cout << "[Test 2b] Rollback across pause -> re-advance with pause on different frame & pause-reset..." << std::endl;
@@ -542,47 +561,41 @@ void TestRollbackAcrossPause(const std::filesystem::path& tmpDir)
     g_Mock.screen = 0x10;
     Replay::OnRollbackFrame(0);
 
-    // 2 countdown frames (1..2), ongoing frames 0..2 (3..5)
     StepCountdown(1, 0, 10);
     StepCountdown(2, 0, 11);
     for (int f = 3; f <= 5; f++) StepOngoing(f, 0, static_cast<uint16_t>(f), 20 + f);
 
-    // Speculative pause after frame 2 by port 1 (4 status-2 + 1 status-3)
     for (int f = 6; f <= 9; f++) StepPause(f, 2, 1, 0, (f == 6) ? 0x1000 : 0);
     StepPause(10, 3, 1, 0, 0x1000);
     StepOngoing(11, 0, 0x00CC, 99);
 
-    // Roll back to ongoing frame 1 (gekkoFrame 4)
     Replay::OnRollbackLoad(4);
-    // Continue ongoing frames 2, 3 (gekko 5, 6) WITHOUT pausing at frame 2
     StepOngoing(5, 0, 0x0022, 205);
     StepOngoing(6, 0, 0x0033, 206);
-    // Pause after frame 3 by port 0: 2 status-2 (7, 8) + 3 status-3 (9, 10, 11) => 5 pauseIndex entries (0..4)
     StepPause(7, 2, 0, 0x1000, 0);
     StepPause(8, 2, 0, 0x0000, 0);
     StepPause(9, 3, 0, 0x1000, 0);
     StepPause(10, 3, 0, 0x0000, 0);
     StepPause(11, 3, 0, 0x0000, 0);
-    // Resume ongoing frames 4, 5 (gekko 12, 13) then pause-menu reset (status 7 + is_reset)
     StepOngoing(12, 0, 0x0044, 212);
     StepOngoing(13, 0, 0x0055, 213);
     StepEnd(14, 7, true);
     Replay::OnRollbackConfirmed(14);
-    assert(WaitForWrittenCount(1));
+    CHECK(WaitForWrittenCount(1));
     Replay::OnEmulationStop();
 
     const ParsedRmgr rmB = ParseRmgr(tmpDir / "pause_moved-1.rmgr");
-    assert(rmB.finalFrame == 5 && rmB.endReason == 0); // pause-menu reset!
-    assert(rmB.pauses.size() == 5u * 4u); // 5 pause frames x 4 ports
+    CHECK(rmB.finalFrame == 5 && rmB.endReason == 0);
+    CHECK(rmB.pauses.size() == 5u * 4u);
     for (size_t i = 0; i < rmB.pauses.size(); i++)
     {
         const auto& pf = rmB.pauses[i];
-        assert(pf.frame == 3); // anchored at frame 3, zero stale events at frame 2!
-        assert(pf.pauseIndex == static_cast<uint32_t>(i / 4));
-        assert(pf.port == static_cast<uint8_t>(i % 4));
-        assert(pf.pausingPort == 0);
+        CHECK(pf.frame == 3);
+        CHECK(pf.pauseIndex == static_cast<uint32_t>(i / 4));
+        CHECK(pf.port == static_cast<uint8_t>(i % 4));
+        CHECK(pf.pausingPort == 0);
         const uint16_t expBtn = (pf.port == 0 && (pf.pauseIndex == 0 || pf.pauseIndex == 2)) ? 0x1000 : 0x0000;
-        assert(pf.buttons == expBtn);
+        CHECK(pf.buttons == expBtn);
     }
     std::cout << "  PASS (20 PauseFrame events at frame 3, pauseIndex 0..4, endReason=0 reset)" << std::endl;
 }
@@ -602,119 +615,376 @@ void TestRollbackAcrossMatchEnd(const std::filesystem::path& tmpDir)
     g_Mock.screen = 0x10;
     Replay::OnRollbackFrame(0);
 
-    // 4 countdown frames (1..4), 3 ongoing frames (5..7 => frames 0..2), speculative end at 8
     for (int f = 1; f <= 4; f++) StepCountdown(f, 0, 10 + f);
     for (int f = 5; f <= 7; f++) StepOngoing(f, 0, static_cast<uint16_t>(f), 20 + f);
     StepEnd(8, 5, false);
-    assert(GetWrittenCount() == 0); // still unconfirmed!
+    CHECK(GetWrittenCount() == 0);
 
-    // Roll back to gekkoFrame 7 (ongoing frame 2) -> restores PendingFinalizedMatch!
     Replay::OnRollbackLoad(7);
-    // Continue 2 more ongoing frames (8, 9 => frames 3, 4), then real end at 10
     StepOngoing(8, 0, 0x0088, 308);
     StepOngoing(9, 0, 0x0099, 309);
     StepEnd(10, 5, false);
     Replay::OnRollbackConfirmed(10);
-    assert(WaitForWrittenCount(1));
+    CHECK(WaitForWrittenCount(1));
     Replay::OnEmulationStop();
 
     const ParsedRmgr rm = ParseRmgr(tmpDir / "end_unwind-1.rmgr");
-    assert(rm.finalFrame == 4 && rm.endReason == 1);
+    CHECK(rm.finalFrame == 4 && rm.endReason == 1);
     std::vector<int32_t> p0Frames;
     for (const auto& in : rm.inputs)
     {
         if (in.port == 0) p0Frames.push_back(in.frame);
     }
-    assert(p0Frames.size() == 9); // -4..-1, 0..4
-    for (int i = 0; i < 9; i++) assert(p0Frames[i] == i - 4);
+    CHECK(p0Frames.size() == 9);
+    for (int i = 0; i < 9; i++) CHECK(p0Frames[i] == i - 4);
     std::cout << "  PASS (PendingFinalizedMatch unwound cleanly, countdown -4..-1, ongoing 0..4)" << std::endl;
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: Missing-checkpoint safety (aborts active/speculative match cleanly)
+// Test 4: Missing-checkpoint safety (4a..4e, including B4 & Salty Runback)
 // ---------------------------------------------------------------------------
 void TestCheckpointMiss(const std::filesystem::path& tmpDir)
 {
-    std::cout << "[Test 4] Missing-checkpoint invalidation & recovery..." << std::endl;
-    ClearLogs();
-    Replay::SetEnabledOverride(true);
-    Replay::SetOutputPathOverride((tmpDir / "cp_miss.rmgr").string());
-    Replay::OnEmulationStart();
+    std::cout << "[Test 4a/b/c/d/e] Missing-checkpoint invalidation, B4 & Salty Runback recovery..." << std::endl;
 
-    // 4a: active recording + missing checkpoint -> must discard active recording, never emit corrupted file
-    ResetMockForMatch();
-    g_Mock.screen = 0x10;
-    Replay::OnRollbackFrame(100);
-    StepCountdown(101, 0, 1);
-    StepOngoing(102, 0, 1, 2);
-    StepOngoing(103, 0, 2, 3);
-
-    Replay::OnRollbackLoad(50); // frame 50 was never checkpointed!
-    assert(HasWarningContaining("no checkpoint"));
-    // Even if more frames arrive and emulation stops, no corrupted file may be written!
-    StepOngoing(51, 0, 9, 9);
-    Replay::OnEmulationStop();
-    assert(GetWrittenCount() == 0);
-    assert(!std::filesystem::exists(tmpDir / "cp_miss-1.rmgr"));
-
-    // 4b: speculative finalized match after loadFrame + missing checkpoint -> must discard speculative match
-    ClearLogs();
-    Replay::SetEnabledOverride(true);
-    Replay::SetOutputPathOverride((tmpDir / "cp_miss_fin.rmgr").string());
-    Replay::OnEmulationStart();
-    ResetMockForMatch();
-    g_Mock.screen = 0x10;
-    Replay::OnRollbackFrame(200);
-    StepCountdown(201, 0, 1);
-    StepOngoing(202, 0, 1, 2);
-    StepEnd(203, 5, false); // speculative PendingFinalizedMatch at 203
-
-    Replay::OnRollbackLoad(150); // missing checkpoint before 203!
-    assert(HasWarningContaining("no checkpoint"));
-    Replay::OnRollbackSessionReset();
-    Replay::OnEmulationStop();
-    assert(GetWrittenCount() == 0);
-    assert(!std::filesystem::exists(tmpDir / "cp_miss_fin-1.rmgr"));
-
-    // 4c: recovery after checkpoint miss — a subsequent new match records cleanly
-    ClearLogs();
-    Replay::SetEnabledOverride(true);
-    Replay::SetOutputPathOverride((tmpDir / "cp_recover.rmgr").string());
-    Replay::OnEmulationStart();
-    ResetMockForMatch();
-    g_Mock.screen = 0x10;
-    Replay::OnRollbackFrame(300);
-    StepCountdown(301, 0, 1);
-    StepOngoing(302, 0, 1, 2);
-    Replay::OnRollbackLoad(10); // miss -> discards match 1, returns to WaitingForMatch
-    assert(HasWarningContaining("no checkpoint"));
-
-    // Leave VS match screen and enter a brand-new match
-    g_Mock.screen = 0x10;
-    Replay::OnRollbackFrame(310);
-    StepCountdown(311, 0, 50);
-    StepCountdown(312, 0, 51);
-    StepOngoing(313, 0, 0x0077, 52);
-    StepOngoing(314, 0, 0x0078, 53);
-    StepEnd(315, 5, false);
-    Replay::OnRollbackConfirmed(315);
-    assert(WaitForWrittenCount(1));
-    Replay::OnEmulationStop();
-
-    // Match 1 was discarded, match 2 (numbered -2 because override counter incremented on match 1) wrote cleanly
-    const auto recoveredPath = std::filesystem::exists(tmpDir / "cp_recover-2.rmgr")
-        ? (tmpDir / "cp_recover-2.rmgr")
-        : (tmpDir / "cp_recover-1.rmgr");
-    const ParsedRmgr rm = ParseRmgr(recoveredPath);
-    assert(rm.finalFrame == 1 && rm.endReason == 1);
-    std::vector<int32_t> p0Frames;
-    for (const auto& in : rm.inputs)
+    // 4a: active recording + missing checkpoint -> discards active match, ignores tail
     {
-        if (in.port == 0) p0Frames.push_back(in.frame);
+        const auto dir = tmpDir / "t4a";
+        std::filesystem::create_directories(dir);
+        ClearLogs();
+        Replay::SetEnabledOverride(true);
+        Replay::SetOutputPathOverride((dir / "cp_miss.rmgr").string());
+        Replay::OnEmulationStart();
+
+        ResetMockForMatch();
+        g_Mock.screen = 0x10;
+        Replay::OnRollbackFrame(100);
+        StepCountdown(101, 0, 1);
+        StepOngoing(102, 0, 1, 2);
+        StepOngoing(103, 0, 2, 3);
+
+        Replay::OnRollbackLoad(50); // missing checkpoint
+        CHECK(HasWarningContaining("no checkpoint"));
+        StepOngoing(51, 0, 9, 9);
+        StepOngoing(52, 0, 10, 10);
+        StepEnd(53, 5, false);
+        Replay::OnRollbackConfirmed(53);
+        Replay::OnEmulationStop();
+        CHECK(GetWrittenCount() == 0);
+        CHECK(CountFilesInDir(dir) == 0);
     }
-    assert(p0Frames.size() == 4); // -2, -1, 0, 1
-    for (int i = 0; i < 4; i++) assert(p0Frames[i] == i - 2);
-    std::cout << "  PASS (corrupted matches discarded on miss; subsequent match recovered cleanly)" << std::endl;
+
+    // 4b: speculative finalized match + missing checkpoint + continued mid-match frames -> ZERO files
+    {
+        const auto dir = tmpDir / "t4b";
+        std::filesystem::create_directories(dir);
+        ClearLogs();
+        Replay::SetEnabledOverride(true);
+        Replay::SetOutputPathOverride((dir / "cp_miss_fin.rmgr").string());
+        Replay::OnEmulationStart();
+
+        ResetMockForMatch();
+        g_Mock.screen = 0x10;
+        Replay::OnRollbackFrame(200);
+        StepCountdown(201, 0, 1);
+        StepOngoing(202, 0, 1, 2);
+        StepEnd(203, 5, false); // speculative PendingFinalizedMatch at 203, state is WaitingForMatch
+
+        Replay::OnRollbackLoad(150); // missing checkpoint before 203
+        CHECK(HasWarningContaining("no checkpoint"));
+        // Simulate re-sim continuing mid-match (status 1) and ending again: must NOT open a truncated tail replay
+        StepOngoing(151, 0, 3, 4);
+        StepOngoing(152, 0, 4, 5);
+        StepEnd(153, 5, false);
+        Replay::OnRollbackConfirmed(153);
+        Replay::OnRollbackSessionReset();
+        Replay::OnEmulationStop();
+        CHECK(GetWrittenCount() == 0);
+        CHECK(CountFilesInDir(dir) == 0);
+    }
+
+    // 4c: recovery after checkpoint miss — subsequent new match writes exact expected filename
+    {
+        const auto dir = tmpDir / "t4c";
+        std::filesystem::create_directories(dir);
+        ClearLogs();
+        Replay::SetEnabledOverride(true);
+        Replay::SetOutputPathOverride((dir / "cp_recover.rmgr").string());
+        Replay::OnEmulationStart();
+
+        ResetMockForMatch();
+        g_Mock.screen = 0x10;
+        Replay::OnRollbackFrame(300);
+        StepCountdown(301, 0, 1);
+        StepOngoing(302, 0, 1, 2);
+        Replay::OnRollbackLoad(10); // miss -> discards match 1 (-1), enters WaitingForNextMatch
+        CHECK(HasWarningContaining("no checkpoint"));
+
+        // Leave VS match screen and enter a brand-new match (match 2 -> exact filename cp_recover-2.rmgr)
+        g_Mock.screen = 0x10;
+        Replay::OnRollbackFrame(310);
+        StepCountdown(311, 0, 50);
+        StepCountdown(312, 0, 51);
+        StepOngoing(313, 0, 0x0077, 52);
+        StepOngoing(314, 0, 0x0078, 53);
+        StepEnd(315, 5, false);
+        Replay::OnRollbackConfirmed(315);
+        CHECK(WaitForWrittenCount(1));
+        Replay::OnEmulationStop();
+
+        CHECK(CountFilesInDir(dir) == 1);
+        const auto exactPath = dir / "cp_recover-2.rmgr";
+        CHECK(std::filesystem::exists(exactPath));
+        const ParsedRmgr rm = ParseRmgr(exactPath);
+        CHECK(rm.finalFrame == 1 && rm.endReason == 1);
+        std::vector<int32_t> p0Frames;
+        for (const auto& in : rm.inputs)
+        {
+            if (in.port == 0) p0Frames.push_back(in.frame);
+        }
+        CHECK(p0Frames.size() == 4); // -2, -1, 0, 1
+        for (int i = 0; i < 4; i++) CHECK(p0Frames[i] == i - 2);
+    }
+
+    // 4d (B4): checkpoints pruned by OnRollbackConfirmed(16), speculative End5 at 17,
+    // CSS at 18, then OnRollbackLoad(15) misses -> re-sim resumes at status 1 -> ZERO files
+    {
+        const auto dir = tmpDir / "t4d_b4";
+        std::filesystem::create_directories(dir);
+        ClearLogs();
+        Replay::SetEnabledOverride(true);
+        Replay::SetOutputPathOverride((dir / "b4.rmgr").string());
+        Replay::OnEmulationStart();
+
+        ResetMockForMatch();
+        g_Mock.screen = 0x10;
+        Replay::OnRollbackFrame(10);
+        StepCountdown(11, 0, 1);
+        StepCountdown(12, 0, 2);
+        StepOngoing(13, 0, 1, 3);
+        StepOngoing(14, 0, 2, 4);
+        StepOngoing(15, 0, 3, 5);
+        StepOngoing(16, 0, 4, 6);
+        Replay::OnRollbackConfirmed(16); // prunes checkpoints < 16 (keeps 16)
+        StepEnd(17, 5, false);           // speculative end at 17 -> s_PendingFinalized, state WaitingForMatch
+        g_Mock.screen = 0x10;
+        Replay::OnRollbackFrame(18);     // CSS at 18
+
+        Replay::OnRollbackLoad(15);      // MISS: 15 was pruned, pending match at 17 > 15 discarded
+        CHECK(HasWarningContaining("no checkpoint"));
+        // Emulator resumes mid-match (status 1) at 16, 17, then ends at 18:
+        StepOngoing(16, 0, 5, 7);
+        StepOngoing(17, 0, 6, 8);
+        StepEnd(18, 5, false);
+        Replay::OnRollbackConfirmed(18);
+        Replay::OnEmulationStop();
+        CHECK(GetWrittenCount() == 0);
+        CHECK(CountFilesInDir(dir) == 0);
+    }
+
+    // 4e (L1): Salty Runback after a checkpoint miss (skips status 5 and stays on VS screen)
+    // recovers and records the new runback match cleanly without reopening mid-match on status 1.
+    {
+        const auto dir = tmpDir / "t4e_runback";
+        std::filesystem::create_directories(dir);
+        ClearLogs();
+        Replay::SetEnabledOverride(true);
+        Replay::SetOutputPathOverride((dir / "rb.rmgr").string());
+        Replay::OnEmulationStart();
+
+        ResetMockForMatch();
+        g_Mock.screen = 0x10;
+        Replay::OnRollbackFrame(400);
+        StepCountdown(401, 0, 1);
+        StepOngoing(402, 0, 1, 2);
+        Replay::OnRollbackLoad(350); // miss mid-match -> WaitingForNextMatch
+        CHECK(HasWarningContaining("no checkpoint"));
+
+        // Ongoing frames of the discarded match must NOT open a file
+        StepOngoing(351, 0, 2, 3);
+        StepOngoing(352, 0, 3, 4);
+
+        // Salty Runback skips status 5 and jumps directly to new match countdown (status 0)
+        g_Mock.saltyRunback = true;
+        StepCountdown(353, 0x0010, 100);
+        StepCountdown(354, 0x0020, 101);
+        StepOngoing(355, 0x0030, 0x0040, 102);
+        StepOngoing(356, 0x0000, 0x0041, 103);
+
+        // Now trigger a SECOND miss mid-match while saltyRunback is ALREADY true,
+        // then jump status 1 -> status 0 (back-to-back runback without 0->1 edge).
+        StepEnd(357, 5, false);
+        Replay::OnRollbackConfirmed(357);
+        CHECK(WaitForWrittenCount(1));
+
+        // Verify match 2 (rb-2.rmgr) recorded cleanly from countdown -2..-1, ongoing 0..1
+        const ParsedRmgr rm1 = ParseRmgr(dir / "rb-2.rmgr");
+        CHECK(rm1.finalFrame == 1 && rm1.endReason == 1);
+        std::vector<int32_t> f1;
+        for (const auto& in : rm1.inputs)
+        {
+            if (in.port == 0) f1.push_back(in.frame);
+        }
+        CHECK(f1.size() == 4);
+        for (int i = 0; i < 4; i++) CHECK(f1[i] == i - 2);
+
+        // Back-to-back runback case: miss while saltyRunback stays true, then 1 -> 0
+        StepCountdown(360, 0, 200);
+        StepOngoing(361, 0, 1, 201);
+        Replay::OnRollbackLoad(320); // miss -> discards match 3 (rb-3.rmgr), enters WaitingForNextMatch
+        StepOngoing(321, 0, 2, 202); // non-countdown frame observed in WaitingForNextMatch
+        StepCountdown(322, 0, 300);  // status 1 -> 0 opens match 4 (rb-4.rmgr)
+        StepCountdown(323, 0, 301);
+        StepOngoing(324, 0, 0x0088, 302);
+        StepEnd(325, 5, false);
+        Replay::OnRollbackConfirmed(325);
+        CHECK(WaitForWrittenCount(2));
+        Replay::OnEmulationStop();
+
+        CHECK(CountFilesInDir(dir) == 2);
+        const ParsedRmgr rm2 = ParseRmgr(dir / "rb-4.rmgr");
+        CHECK(rm2.finalFrame == 0 && rm2.endReason == 1);
+        std::vector<int32_t> f2;
+        for (const auto& in : rm2.inputs)
+        {
+            if (in.port == 0) f2.push_back(in.frame);
+        }
+        CHECK(f2.size() == 3); // -2, -1, 0
+        for (int i = 0; i < 3; i++) CHECK(f2[i] == i - 2);
+    }
+
+    std::cout << "  PASS (4a/4b/4c/4d-B4/4e-SaltyRunback all passed)" << std::endl;
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Byte-identity between OnFrame() and OnRollbackFrame() (4 matches)
+// ---------------------------------------------------------------------------
+int FixedFrameIdx(void)
+{
+    return 1234;
+}
+
+void RunFourMatchScript(const std::filesystem::path& outDir, bool useRollback)
+{
+    std::filesystem::create_directories(outDir);
+    ClearLogs();
+    Replay::SetEnabledOverride(true);
+    Replay::SetOutputPathOverride((outDir / "m.rmgr").string());
+    Replay::SetRecordedAtBaseOverride(1700000000, FixedFrameIdx);
+    Replay::OnEmulationStart();
+    ResetMockForMatch();
+
+    int gf = 0;
+    auto drive = [&]()
+    {
+        if (useRollback)
+        {
+            Replay::OnRollbackFrame(gf++);
+        }
+        else
+        {
+            gf++;
+            Replay::OnFrame();
+        }
+    };
+    auto css = [&]() { g_Mock.screen = 0x10; drive(); };
+    auto cd = [&](uint16_t raw, int32_t seed)
+    {
+        g_Mock.screen = ReplayMemory::kVsBattleScreenId;
+        g_Mock.matchInfo.gameStatus = 0;
+        g_Mock.matchInfo.matchWasReset = false;
+        g_Mock.rngSeed = seed;
+        g_Mock.rawInput[0] = ReplayMemory::ControllerInput{raw, 3, -3};
+        drive();
+    };
+    auto on = [&](uint16_t raw, uint16_t proc, int32_t seed)
+    {
+        g_Mock.screen = ReplayMemory::kVsBattleScreenId;
+        g_Mock.matchInfo.gameStatus = 1;
+        g_Mock.matchInfo.matchWasReset = false;
+        g_Mock.rngSeed = seed;
+        g_Mock.rawInput[0] = ReplayMemory::ControllerInput{raw, 5, -5};
+        g_Mock.playerState[0].processedButtons = proc;
+        g_Mock.playerState[0].positionX = static_cast<float>(gf);
+        drive();
+    };
+    auto pz = [&](uint8_t st, uint16_t btn)
+    {
+        g_Mock.screen = ReplayMemory::kVsBattleScreenId;
+        g_Mock.matchInfo.gameStatus = st;
+        g_Mock.pausingPort = 1;
+        g_Mock.rawInput[0] = ReplayMemory::ControllerInput{btn, 0, 0};
+        drive();
+    };
+    auto end = [&](uint8_t st, bool reset)
+    {
+        g_Mock.screen = ReplayMemory::kVsBattleScreenId;
+        g_Mock.matchInfo.gameStatus = st;
+        g_Mock.matchInfo.matchWasReset = reset;
+        drive();
+    };
+
+    css();
+    css();
+    // Match 1: countdown, GO, two pauses, savestate-like return to status 0 (ignored), normal end
+    for (int i = 0; i < 6; i++) cd(static_cast<uint16_t>(i), 100 + (i / 2));
+    for (int i = 0; i < 5; i++) on(static_cast<uint16_t>(0x10 + i), static_cast<uint16_t>(0x20 + i), 200 + (i / 2));
+    pz(2, 1);
+    pz(2, 0);
+    pz(3, 1);
+    pz(3, 0);
+    on(1, 2, 300);
+    on(1, 2, 300);
+    pz(2, 4);
+    pz(3, 4);
+    cd(9, 301);
+    on(1, 3, 302);
+    end(5, false);
+    end(7, false);
+    css();
+
+    // Match 2: aborted during countdown by leaving VS screen
+    for (int i = 0; i < 4; i++) cd(static_cast<uint16_t>(i), 400 + i);
+    css();
+
+    // Match 3: pause-menu reset (status 7 + is_reset)
+    for (int i = 0; i < 3; i++) cd(static_cast<uint16_t>(i), 500);
+    on(1, 1, 501);
+    pz(2, 0);
+    end(7, true);
+    css();
+
+    // Match 4: active when emulation stops
+    for (int i = 0; i < 2; i++) cd(static_cast<uint16_t>(i), 600);
+    on(1, 1, 601);
+    on(2, 2, 602);
+
+    if (useRollback)
+    {
+        Replay::OnRollbackConfirmed(gf);
+    }
+    Replay::OnEmulationStop();
+    CHECK(WaitForWrittenCount(4));
+}
+
+void TestByteIdentity(const std::filesystem::path& tmpDir)
+{
+    std::cout << "[Test 5] Byte-identity between OnFrame() and OnRollbackFrame() across 4 matches..." << std::endl;
+    const auto dirNormal = tmpDir / "bi_normal";
+    const auto dirRollback = tmpDir / "bi_rollback";
+    RunFourMatchScript(dirNormal, false);
+    RunFourMatchScript(dirRollback, true);
+
+    CHECK(CountFilesInDir(dirNormal) == 4);
+    CHECK(CountFilesInDir(dirRollback) == 4);
+    for (int i = 1; i <= 4; i++)
+    {
+        const std::string name = "m-" + std::to_string(i) + ".rmgr";
+        const auto a = ReadAllBytes(dirNormal / name);
+        const auto b = ReadAllBytes(dirRollback / name);
+        CHECK(!a.empty() && a == b);
+    }
+    std::cout << "  PASS (all 4 matches 100% byte-for-byte identical)" << std::endl;
 }
 } // namespace
 
@@ -729,6 +999,7 @@ int main(void)
     TestRollbackAcrossPause(tmpDir);
     TestRollbackAcrossMatchEnd(tmpDir);
     TestCheckpointMiss(tmpDir);
+    TestByteIdentity(tmpDir);
 
     std::filesystem::remove_all(tmpDir, ec);
     std::cout << "ALL REPLAY ROLLBACK UNIT TESTS PASSED!" << std::endl;

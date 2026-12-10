@@ -443,6 +443,12 @@ uint32_t             s_PauseIndex = 0;       // 0-based frame counter within the
 // re-baselined to the current value every time a new recording starts
 // rather than reset to false.
 bool                 s_PrevSaltyRunbackActive = false;
+// Set once a non-countdown frame (game_status != 0) has been observed while in
+// State::WaitingForNextMatch, so a subsequent transition back to status 0
+// (e.g. a Salty Runback that skipped status 5) is recognized as a new match
+// without prematurely reopening mid-countdown if a checkpoint miss happened
+// during status 0.
+bool                 s_InvalidatedSawNonCountdown = false;
 // Everything for the in-progress match accumulates here instead of being
 // streamed to disk incrementally - see docs/RMGR_SPEC.md section 2 for the
 // buffered/compressed-once rationale and its accepted crash-safety
@@ -480,6 +486,7 @@ struct ReplayCheckpoint
     int32_t  lastRngSeed = 0;
     uint32_t pauseIndex = 0;
     bool     prevSaltyRunbackActive = false;
+    bool     invalidatedSawNonCountdown = false;
     size_t   eventBufferSize = 0;
     bool     hasPendingRecording = false;
     int      openedGekkoFrame = -1;
@@ -980,6 +987,7 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
     s_HasRecordedAnyFrame = false;
     s_LastRngSeed = 0;
     s_PauseIndex = 0;
+    s_InvalidatedSawNonCountdown = false;
     s_EventBuffer.clear();
     // A rough head start on capacity so the first ~1000 frames' worth of
     // events (well past a typical short stock) don't force repeated
@@ -1383,9 +1391,10 @@ void SaveRollbackCheckpoint(int gekkoFrame)
     cp.countdownFrameOffsetsSize = s_CountdownFrameOffsets.size();
     cp.hasRecordedAnyFrame       = s_HasRecordedAnyFrame;
     cp.lastRngSeed               = s_LastRngSeed;
-    cp.pauseIndex                = s_PauseIndex;
-    cp.prevSaltyRunbackActive    = s_PrevSaltyRunbackActive;
-    cp.eventBufferSize           = s_EventBuffer.size();
+    cp.pauseIndex                   = s_PauseIndex;
+    cp.prevSaltyRunbackActive       = s_PrevSaltyRunbackActive;
+    cp.invalidatedSawNonCountdown   = s_InvalidatedSawNonCountdown;
+    cp.eventBufferSize              = s_EventBuffer.size();
     cp.hasPendingRecording       = s_HasPendingRecording;
     cp.openedGekkoFrame          = s_OpenedGekkoFrame;
     cp.familyRecognized          = s_FamilyRecognized;
@@ -1709,6 +1718,7 @@ void StepFrame(int rollbackGekkoFrame)
             FinalizeFile(0 /* aborted: left the VS match screen unexpectedly */, matchInfo, rollbackGekkoFrame);
         }
         s_State = State::WaitingForMatch;
+        s_InvalidatedSawNonCountdown = false;
         return;
     }
 
@@ -1720,11 +1730,35 @@ void StepFrame(int rollbackGekkoFrame)
 
     if (s_State == State::WaitingForNextMatch)
     {
+        const bool saltyRunbackActive = ReplayMemory::IsSaltyRunbackActive();
+        const bool saltyRunbackTriggered = saltyRunbackActive && !s_PrevSaltyRunbackActive;
+        s_PrevSaltyRunbackActive = saltyRunbackActive;
+
         if (matchInfo.gameStatus == 5 || matchInfo.gameStatus == 6 || matchInfo.gameStatus == 7)
         {
             s_State = State::WaitingForMatch;
+            s_InvalidatedSawNonCountdown = false;
+            return;
         }
-        return;
+        if (saltyRunbackTriggered || (s_InvalidatedSawNonCountdown && matchInfo.gameStatus == 0))
+        {
+            s_State = State::WaitingForMatch;
+            s_InvalidatedSawNonCountdown = false;
+            if (matchInfo.gameStatus != 0)
+            {
+                return;
+            }
+            // Fall through into WaitingForMatch so the new match's first
+            // countdown frame is opened and recorded immediately.
+        }
+        else
+        {
+            if (matchInfo.gameStatus != 0)
+            {
+                s_InvalidatedSawNonCountdown = true;
+            }
+            return;
+        }
     }
 
     if (s_State == State::WaitingForMatch)
@@ -1895,6 +1929,7 @@ CORE_EXPORT void OnEmulationStart(void)
     s_HasRecordedAnyFrame = false;
     s_LastRngSeed = 0;
     s_PauseIndex = 0;
+    s_InvalidatedSawNonCountdown = false;
 }
 
 CORE_EXPORT void SetEnabledOverride(bool enabled)
@@ -2016,10 +2051,17 @@ CORE_EXPORT void OnRollbackLoad(int loadFrame)
         if (s_HasPendingRecording || s_State == State::Recording)
         {
             DiscardSpeculativeOpen();
-            s_State = State::WaitingForNextMatch;
-            s_FrameNumber = 0;
-            s_HasPendingSceneSeed = false;
         }
+        // Always enter WaitingForNextMatch whenever not Idle — even if s_State
+        // was WaitingForMatch (e.g. a match ended speculatively into
+        // s_PendingFinalized and was just discarded above, or we rewound from
+        // CSS back into an ongoing match) — so re-simulation resuming mid-match
+        // (game_status == 1) never opens a bogus truncated tail replay.
+        s_State = State::WaitingForNextMatch;
+        s_InvalidatedSawNonCountdown = false;
+        s_FrameNumber = 0;
+        s_HasPendingSceneSeed = false;
+        s_PrevSaltyRunbackActive = ReplayMemory::IsSaltyRunbackActive();
         s_Checkpoints.clear();
     };
 
@@ -2090,9 +2132,10 @@ CORE_EXPORT void OnRollbackLoad(int loadFrame)
     s_CountdownEnded         = cp.countdownEnded;
     s_HasRecordedAnyFrame    = cp.hasRecordedAnyFrame;
     s_LastRngSeed            = cp.lastRngSeed;
-    s_PauseIndex             = cp.pauseIndex;
-    s_PrevSaltyRunbackActive = cp.prevSaltyRunbackActive;
-    s_FamilyRecognized       = cp.familyRecognized;
+    s_PauseIndex                 = cp.pauseIndex;
+    s_PrevSaltyRunbackActive     = cp.prevSaltyRunbackActive;
+    s_InvalidatedSawNonCountdown = cp.invalidatedSawNonCountdown;
+    s_FamilyRecognized           = cp.familyRecognized;
     s_OverrideMatchNumber    = cp.overrideMatchNumber;
     s_PrevScreen             = cp.prevScreen;
     s_HasPendingSceneSeed    = cp.hasPendingSceneSeed;
