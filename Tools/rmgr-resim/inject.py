@@ -254,6 +254,17 @@ def main():
     seated = rm.seated()
     human_seated = [p for p in seated if rm.slot_types[p] == 0]
     cd_frames = sorted(rm.countdown_inputs.keys())
+    # Pre-entry VI count (EntryNull, action 5) can vary by +-1 across routes, while
+    # the entry->GO span is fixed. Anchor countdown feeding on the first countdown
+    # frame where any seated fighter leaves EntryNull so frame -1 -> 0 aligns cleanly.
+    ACTION_ENTRY_NULL = 5
+    rm_act_idx = compare._IDX["action"]
+    rec_act_idx = ssb.STATE_FIELDS.index("action")
+    cd_anchor = None
+    for f in sorted(rm.countdown_states.keys()):
+        if any(tup[rm_act_idx] != ACTION_ENTRY_NULL for tup in rm.countdown_states[f].values()):
+            cd_anchor = f
+            break
     nrec = len(rm.inputs[seated[0]]) if seated and seated[0] in rm.inputs else 0
     s = dict(rm.settings)
     s["slot_types"] = list(rm.slot_types)
@@ -308,7 +319,7 @@ def main():
 
     st = {
         "n": 0, "rec": None, "opened": 0, "injected": False, "result": None, "t": time.time(),
-        "natural_seed": None, "seed_after": None, "cd_seen": 0, "pause_done": 0, "pauses_fed": 0,
+        "natural_seed": None, "seed_after": None, "cd_seen": 0, "cd_f": None, "pause_done": 0, "pauses_fed": 0,
         "scene_frame_counter": None,
     }
     ctl = pickle.load(open(args.control, "rb")) if args.control else None
@@ -468,7 +479,22 @@ def main():
                 if gst == 0:
                     if ssb.has_all_valid_seated_fighters(mem, mi_now["ptr"]):
                         st["cd_seen"] += 1
-                        if st["cd_seen"] < len(cd_frames):
+                        if cd_anchor is not None and st["cd_f"] is None:
+                            cur_cd = rec.cur["countdown_frames"][-1] if rec.cur["countdown_frames"] else None
+                            if cur_cd is not None and any(
+                                got[3][rec_act_idx] != ACTION_ENTRY_NULL for got in cur_cd["ports"].values()
+                            ):
+                                st["cd_f"] = cd_anchor
+                        elif st["cd_f"] is not None:
+                            st["cd_f"] += 1
+
+                        if st["cd_f"] is not None:
+                            next_f = st["cd_f"] + 1
+                            if next_f < 0:
+                                feed_countdown(next_f)
+                            else:
+                                feed_ongoing(0)
+                        elif st["cd_seen"] < len(cd_frames):
                             feed_countdown(cd_frames[st["cd_seen"]])
                         else:
                             feed_ongoing(0)
