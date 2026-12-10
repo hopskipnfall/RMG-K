@@ -213,6 +213,28 @@ class ConvertTests(unittest.TestCase):
                          [(1, 3, True), (5, 5, False)])
         self.assertEqual(tl[0]["record_position"], 4)
 
+    def test_cheats_modes(self):
+        recs = [inp(block(), block()),
+                inp(block(), sync_block(0, 0, 0x800A28F7, 0xFF)),
+                inp(block(), sync_block(0, 1, 0, 0)),
+                inp(block(), sync_block(1, 0, 0, 0x00FF0000)),
+                inp(block(), block())]
+        data = make_pj64k(recs)
+        _, out = split_krec(C.convert_bytes(data, 2, None, "none")[0])
+        self.assertNotIn(0x19, [t for t, _ in out])
+        krec, meta = C.convert_bytes(data, 2, None, "settei")
+        _, out = split_krec(krec)
+        self.assertEqual([t for t, _ in out], [0x18, 0x12, 0x19, 0x12, 0x12, 0x12, 0x12])
+        self.assertEqual(out[2][1], C.serialize_netplay_cheats([C.SETTEI_CHEAT]))
+        self.assertEqual(meta["cheats_mode"], "settei")
+        self.assertFalse(any(t.get("applied") for t in meta["timeline"]))
+        # the default is unchanged
+        self.assertEqual(C.convert_bytes(data, 2)[0], C.convert_bytes(data, 2, None, "file")[0])
+        with self.assertRaises(C.ConvertError):
+            C.convert_bytes(data, 2, None, "bogus")
+        self.assertEqual(C.output_name(1759350000, 2, "a.krec", "settei"),
+                         C.output_name(1759350000, 2, "a.krec").replace("-cf2-", "-cf2-settei-"))
+
     def test_empty_list_with_nothing_on_is_not_written(self):
         krec, meta = self.convert([inp(block(), sync_block(0, 0, 0, 0x00FF0000)), inp(block(), block())])
         _, out = split_krec(krec)

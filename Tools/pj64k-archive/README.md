@@ -9,13 +9,19 @@ Python 3, standard library only.
 ## Usage
 
 ```
-python3 convert.py SRC.krec --cf N --out DIR [--names "a,b,c,d"]
+python3 convert.py SRC.krec --cf N --out DIR [--names "a,b,c,d"] [--cheats file|none|settei]
 python3 convert.py DIR_OR_FILES... --cf N --out DIR
 python3 convert.py DIR/*.krec.json --from-manifest --source-dir SRC_DIR --out DIR2
 ```
 
 - `--cf N` (1-6) is required: the counter factor the match ran on. It is not
   in the file (see "What can't be recovered").
+- `--cheats` says which cheats the output carries: `file` (default) the file's
+  own transmissions, `none` no cheats at all, `settei` the "0_設定" cheat
+  (`SETTEI_CHEAT` in convert.py: the five codes that set the match rules, as
+  sent in `68dd11e90102.krec`) on from the first frame, ignoring what the file
+  sent. Output names get `-none`/`-settei` after the counter factor, and the
+  manifest records `cheats_mode`. `archive.py` tries these as candidates.
 - `--names` gives the names for ports 1-4, comma separated. An empty entry
   keeps what the file had (names from drop records, else blank). Names are
   cut to 31 UTF-8 bytes (the header field is 32).
@@ -32,6 +38,21 @@ Tests: `python3 -I test_convert.py` in this directory. The tests on real
 files run when the four sample krecs are in
 `~/rmgr-replays/replays/nue replays/krecs/japanese project 64/` (or
 `PJ64K_SAMPLES=<dir>`), and skip otherwise.
+
+## Who played: players.py
+
+`python3 -I players.py [--json] FILE_OR_DIR...` reads a Project64k krec and
+reports the clues about who was in it: header local player and count (the file
+name's last four hex digits are the same two numbers), nicks from drop records
+(the only place names appear: the recorder's own nick sits in the local port's
+slot, other players' only if they dropped), chat nicks, counter factors named
+in nicks or chat ("鵺[CF2]", "ｃｆ１"), the port the cheat-sync blocks sit in,
+the cheat lists, and per-port input activity. `user_port` is the header's
+local player. Findings on the 1,034-file set are in the sample-run report;
+the short version: the header's local player is the recorder's port (the
+recorder's nick is in that slot in all but 2 of 839 files with drop records),
+and cheat blocks are **not** a sender-port clue, they always sit in port 1
+(the room's first player), whoever recorded.
 
 ## Project64k krec format (0.13)
 
