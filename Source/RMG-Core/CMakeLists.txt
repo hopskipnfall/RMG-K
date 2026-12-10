@@ -63,6 +63,7 @@ set(RMG_CORE_SOURCES
     Rom.cpp
     ScriptingHooks.cpp
     Replay/RdramView.cpp
+    Replay/RmgrWriter.cpp
 )
 
 if (NETPLAY)
