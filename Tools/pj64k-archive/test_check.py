@@ -153,7 +153,7 @@ class SyntheticCheckerTests(unittest.TestCase):
         # 80-frame aborted match with zero inputs on all ports -> flagged (tiny_no_inputs)
         m_zero = rmgr.parse(build_rmgr(frames=80, end_reason=0, neutral=True))
         rs_zero, _ = check.analyze_match(m_zero, {}, is_last=False)
-        self.assertEqual(check.verdict_of(rs_zero), "suspect")
+        self.assertIn(check.verdict_of(rs_zero), ("suspect", "desync"))
         self.assertIn("tiny_no_inputs", {r.code for r in rs_zero})
         # 45-frame aborted match with active inputs on both ports (real wrong-stage quit) -> ok
         m_quit = rmgr.parse(build_rmgr(frames=45, end_reason=0, neutral=False))

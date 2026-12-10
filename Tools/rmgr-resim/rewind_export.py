@@ -170,9 +170,20 @@ def main(argv=None):
         "child_info": None,
         "matches_out": [],
         "eof_seen": False,
+        "capped": False,
+        "stop_reason": None,
+        "last_rr_idx": 0,
         "m1_searched": False,
         "consec_hard_desync": 0,
     }
+
+    def stop_session(reason, end_rr=None):
+        if st["stop_reason"] is None:
+            st["stop_reason"] = reason
+        rr_val = rr_idx.value if end_rr is None else end_rr
+        if rr_val > st["last_rr_idx"]:
+            st["last_rr_idx"] = rr_val
+        e.stop()
 
     def on_open(match, mi):
         match["scene_seed"] = st["scene_seed"]
@@ -196,10 +207,13 @@ def main(argv=None):
                     json.dump({
                         "opened": True,
                         "frames": len(match["frames"]),
-                        "eof": st["eof_seen"],
+                        "eof": bool(st["eof_seen"] and not st["capped"]),
+                        "capped": bool(st["capped"]),
+                        "end_rr_idx": rr_idx.value,
                         "seed": ci["seed"],
                         "go_rr_idx": match.get("go_rr_idx"),
                         "open_rr_idx": match.get("open_rr_idx"),
+                        "open_vi": match.get("open_vi"),
                         "scene_seed": ssb.s32(match["scene_seed"]) if match["scene_seed"] is not None else None,
                     }, f)
                 os._exit(0)
@@ -207,6 +221,8 @@ def main(argv=None):
 
         # Parent mode
         st["closed"] += 1
+        if rr_idx.value > st["last_rr_idx"]:
+            st["last_rr_idx"] = rr_idx.value
         if st["skip_next_match_save"]:
             st["skip_next_match_save"] = False
             st["pending_parent_ps"] = 0
@@ -215,7 +231,7 @@ def main(argv=None):
             st["cand_seeds"] = None
             print("parent advanced through match %d (%d frames)" % (m_idx, len(match["frames"])), flush=True)
             if st["closed"] >= args.max_matches:
-                e.stop()
+                stop_session("max_matches")
             return
 
         # Either Match 1 or a Match M >= 2 that skipped 0x18 completely
@@ -225,14 +241,18 @@ def main(argv=None):
         parsed_m = rmgr.load(out_path)
         skipped_18 = (m_idx >= 2 and not st["saw_0x18"])
         has_cpu = any(t == 1 for t in parsed_m.slot_types)
-        skipped_reason = "cpu" if has_cpu else ("skipped_0x18" if skipped_18 else None)
         go_rr = match.get("go_rr_idx")
         exp_frames, exp_mode = check.estimate_match_length(k["records"], k["nplayers"], go_rr)
         _, _, scored = rw_mod.score_candidates(
             [{"rewind": 0, "seed": ssb.s32(match["scene_seed"]) if match["scene_seed"] is not None else None,
-              "match": parsed_m, "is_last": st["eof_seen"]}],
-            exp=exp, humans=humans, expected_frames=exp_frames,
+              "match": parsed_m, "is_last": bool(st["eof_seen"] and not st["capped"]),
+              "capped": bool(st["capped"])}],
+            exp=exp, humans=humans, expected_frames=exp_frames, expected_mode=exp_mode,
         )
+        is_netplay_tail = bool(scored and (scored[0].get("stats") or {}).get("netplay_desync_likely") and not has_cpu)
+        skipped_reason = ("cpu" if has_cpu
+                          else ("netplay_desync_likely" if is_netplay_tail
+                                else ("skipped_0x18" if skipped_18 else None)))
         chosen, needs_rev = rw_mod.select_candidate(
             scored, skipped_0x18=skipped_18, skipped_reason=skipped_reason,
         )
@@ -244,6 +264,8 @@ def main(argv=None):
             "expected_mode": exp_mode,
             "open_rr_idx": match.get("open_rr_idx"),
             "go_rr_idx": go_rr,
+            "end_rr_idx": rr_idx.value,
+            "capped": bool(st["capped"]),
             "verdict": chosen["verdict"],
             "score": chosen["score"],
             "reasons": chosen["reasons"],
@@ -252,6 +274,8 @@ def main(argv=None):
             "saw_0x18": st["saw_0x18"],
             "skipped_0x18": skipped_18,
             "has_cpu": has_cpu,
+            "netplay_desync_likely": is_netplay_tail,
+            "first_incoherent_frame": (chosen.get("stats") or {}).get("first_incoherent_frame"),
             "skipped": skipped_reason,
             "needs_review": needs_rev,
             "opening_sds": chosen["opening_sds"],
@@ -270,7 +294,7 @@ def main(argv=None):
         st["hist18"] = []
         st["cand_seeds"] = None
         if st["closed"] >= args.max_matches:
-            e.stop()
+            stop_session("max_matches")
 
     def wait_child(pid, limit_sec):
         """Wait for an exact recorded child PID, enforcing an optional wall-clock timeout."""
@@ -302,9 +326,9 @@ def main(argv=None):
             st["mode"] = "probe_exit"
             st["child_info"] = {"json_path": p1_json, "hist18": [st["rec"].m.r32(ssb.RNG_SEED)]}
             return None  # child continues emulation
-        wait_child(pid, args.cand_timeout)
-        if not os.path.exists(p1_json):
-            return {"exited": False}
+        ok_p1 = wait_child(pid, args.cand_timeout)
+        if not ok_p1 or not os.path.exists(p1_json):
+            return {"exited": False, "eof": False, "timeout": not ok_p1, "rr_idx": rr_idx.value}
         with open(p1_json) as f:
             p1 = json.load(f)
         os.remove(p1_json)
@@ -373,36 +397,52 @@ def main(argv=None):
             ordered = [0]
         else:
             ordered = [0] + [r for r in rewinds if r != 0]
+        start_rr = rr_idx.value
         cand_files = {}
         all_scored = []
         diverge_frame = None
         has_cpu = False
+        is_netplay_tail = False
         open_rr0 = None
         go_rr0 = None
         exp0 = None
         exp_mode0 = None
+        any_timeout = False
+        any_capped = False
+        max_end_rr = start_rr
 
         def eval_poll_shift(ps_val):
-            nonlocal has_cpu, open_rr0, go_rr0, exp0, exp_mode0
+            nonlocal has_cpu, is_netplay_tail, open_rr0, go_rr0, exp0, exp_mode0
+            nonlocal any_timeout, any_capped, max_end_rr
             batch_entries = []
             b_go_rr = None
             b_open_rr = None
+            ref_open_delta = None
             for r in ordered:
                 if r not in cseeds:
                     continue
                 sd = cseeds[r] & 0xFFFFFFFF
                 c_rmgr = os.path.join(tmp_work, "m%d_rw%d_ps%d.rmgr" % (next_m, r, ps_val))
                 c_json = os.path.join(tmp_work, "m%d_rw%d_ps%d.json" % (next_m, r, ps_val))
+                if ref_open_delta is not None:
+                    c_menu_cap = max(18000, ref_open_delta + 12000)
+                elif r == 0 and ps_val == 0:
+                    c_menu_cap = max(90000, args.max_match_vis * 2) if args.max_match_vis > 0 else 0
+                else:
+                    c_menu_cap = 36000
                 sys.stdout.flush()
                 pid = os.fork()
                 if pid == 0:
                     st["mode"] = "cand"
+                    st["capped"] = False
+                    st["eof_seen"] = False
                     st["child_info"] = {
                         "target_match": next_m,
                         "rmgr_path": c_rmgr,
                         "json_path": c_json,
                         "seed": ssb.s32(sd),
                         "start_vi": st["n"],
+                        "menu_cap": c_menu_cap,
                         "pending_ps": ps_val,
                         "ps_applied": False,
                     }
@@ -411,37 +451,70 @@ def main(argv=None):
                     return None  # child continues emulation
                 ok_wait = wait_child(pid, args.cand_timeout)
                 if not ok_wait or not os.path.exists(c_json):
+                    if not ok_wait:
+                        any_timeout = True
                     if os.path.exists(c_rmgr):
                         os.remove(c_rmgr)
-                    if r == 0 and ps_val == 0:
-                        return ("no_match", None, [])
+                    # Do not abort the session on rw=0 timeout; keep trying other rewinds/poll shifts.
                     continue
                 with open(c_json) as f:
                     res = json.load(f)
                 os.remove(c_json)
+                if res.get("end_rr_idx") is not None and res["end_rr_idx"] > max_end_rr:
+                    max_end_rr = res["end_rr_idx"]
+                if res.get("capped"):
+                    any_capped = True
                 if not res.get("opened"):
                     if os.path.exists(c_rmgr):
                         os.remove(c_rmgr)
-                    if r == 0 and ps_val == 0:
-                        return ("no_match", None, [])
+                    # Only stop early on genuine EOF with < 60s of tape left after 0x18 exit
+                    # (players exited to CSS after their final match and ended the session).
+                    if (r == 0 and ps_val == 0 and res.get("eof")
+                            and not res.get("capped") and (nrecs - start_rr) < 3600):
+                        return ("eof_tail", None, [])
+                    # If neither rw=0 nor the first non-zero rewind opened any match at this
+                    # poll shift, stop burning full-tape runs on the remaining rewinds and let
+                    # Stage 2 test other poll shifts instead.
+                    if not batch_entries and r != 0:
+                        break
                     continue
                 parsed_c = rmgr.load(c_rmgr)
+                if ref_open_delta is None and res.get("open_vi") is not None:
+                    ref_open_delta = max(0, res["open_vi"] - st["n"])
                 if b_go_rr is None and res.get("go_rr_idx") is not None:
                     b_go_rr = res.get("go_rr_idx")
                 if b_open_rr is None and res.get("open_rr_idx") is not None:
                     b_open_rr = res.get("open_rr_idx")
                 cand_files[(r, ps_val)] = c_rmgr
+                c_eof = bool(res.get("eof") and not res.get("capped"))
+                c_capped = bool(res.get("capped"))
                 batch_entries.append({
                     "rewind": r,
                     "poll_shift": ps_val,
                     "seed": ssb.s32(sd),
                     "match": parsed_c,
-                    "is_last": bool(res.get("eof")),
+                    "is_last": c_eof,
+                    "capped": c_capped,
+                    "end_rr_idx": res.get("end_rr_idx"),
+                    "open_rr_idx": res.get("open_rr_idx"),
+                    "go_rr_idx": res.get("go_rr_idx"),
                 })
                 # Decision (user, Task 1c): skip rewind search on any match with a CPU seated.
                 if r == 0 and ps_val == 0 and any(t == 1 for t in parsed_c.slot_types):
                     has_cpu = True
                     break
+                # Decision (0019 + 0021 #5): only treat EOF-cut final match as netplay_desync_likely
+                # after verifying genuine EOF (not capped) and a coherent opening stretch.
+                if r == 0 and ps_val == 0 and c_eof and not c_capped and parsed_c.end_reason == 0:
+                    exp_p, m_probe = check.estimate_match_length(k["records"], k["nplayers"], res.get("go_rr_idx"))
+                    if m_probe == "eof":
+                        _, _, sc_probe = rw_mod.score_candidates(
+                            [batch_entries[-1]], exp=exp, humans=humans,
+                            expected_frames=exp_p, expected_mode=m_probe,
+                        )
+                        if sc_probe and (sc_probe[0].get("stats") or {}).get("netplay_desync_likely"):
+                            is_netplay_tail = True
+                            break
 
             if not batch_entries:
                 return ("empty", None, [])
@@ -450,12 +523,14 @@ def main(argv=None):
             if ps_val == 0:
                 open_rr0, go_rr0, exp0, exp_mode0 = b_open_rr, b_go_rr, b_exp, b_mode
             b_div, _, b_scored = rw_mod.score_candidates(
-                batch_entries, exp=exp, humans=humans, expected_frames=b_exp,
+                batch_entries, exp=exp, humans=humans, expected_frames=b_exp, expected_mode=b_mode,
             )
-            for sc in b_scored:
+            for sc, ent in zip(b_scored, batch_entries):
                 sc["expected_mode"] = b_mode
-                sc["open_rr_idx"] = b_open_rr
-                sc["go_rr_idx"] = b_go_rr
+                sc["open_rr_idx"] = ent.get("open_rr_idx", b_open_rr)
+                sc["go_rr_idx"] = ent.get("go_rr_idx", b_go_rr)
+                sc["end_rr_idx"] = ent.get("end_rr_idx")
+                sc["capped"] = ent.get("capped", False)
             return ("ok", b_div, b_scored)
 
         # Stage 1: ps = 0 (fast path — identical to prior behavior when a clean match is found)
@@ -463,15 +538,18 @@ def main(argv=None):
         if r0 is None:
             return False  # inside candidate child
         status0, div0, scored0 = r0
-        if status0 != "ok" or not scored0:
+        if status0 == "eof_tail":
+            stop_session("eof", max_end_rr)
             return True
-        diverge_frame = div0
-        all_scored.extend(scored0)
+        if status0 == "ok" and scored0:
+            diverge_frame = div0
+            all_scored.extend(scored0)
 
-        # Stage 2: If ps=0 found no clean match (and not a CPU match or already on a
-        # hard-desynced tail), try non-zero 0x16 poll shifts
-        has_clean = any(c["verdict"] == "ok" for c in scored0)
-        if not has_clean and not has_cpu and st["consec_hard_desync"] == 0:
+        # Stage 2: If ps=0 found no clean match (including if ps=0 opened nothing with >=60s left!)
+        # and not a CPU match, verified EOF netplay tail, or already on a hard-desynced tail,
+        # try non-zero 0x16 poll shifts.
+        has_clean = any(c["verdict"] == "ok" for c in all_scored)
+        if not has_clean and not has_cpu and not is_netplay_tail and st["consec_hard_desync"] == 0:
             extra_ps = [p for p in poll_shifts if p != 0]
             for ps_val in extra_ps:
                 rp = eval_poll_shift(ps_val)
@@ -484,7 +562,18 @@ def main(argv=None):
                         diverge_frame = div_p
                         break
 
-        skipped_reason = "cpu" if has_cpu else None
+        if not all_scored:
+            if any_timeout:
+                stop_session("cand_timeout", start_rr)
+            elif any_capped:
+                stop_session("max_match_vis", start_rr)
+            elif max_end_rr >= nrecs - 60 and (nrecs - start_rr) < 3600:
+                stop_session("eof", max_end_rr)
+            else:
+                stop_session("no_match_opened", start_rr)
+            return True
+
+        skipped_reason = "cpu" if has_cpu else ("netplay_desync_likely" if is_netplay_tail else None)
         chosen, needs_rev = rw_mod.select_candidate(
             all_scored, skipped_0x18=False, skipped_reason=skipped_reason,
         )
@@ -499,6 +588,9 @@ def main(argv=None):
 
         win_exp = chosen.get("expected_frames", exp0)
         win_mode = chosen.get("expected_mode", exp_mode0)
+        win_end_rr = chosen.get("end_rr_idx") or max_end_rr
+        if win_end_rr > st["last_rr_idx"]:
+            st["last_rr_idx"] = win_end_rr
         st["matches_out"].append({
             "match": next_m,
             "file": out_name,
@@ -507,6 +599,8 @@ def main(argv=None):
             "expected_mode": win_mode,
             "open_rr_idx": chosen.get("open_rr_idx", open_rr0),
             "go_rr_idx": chosen.get("go_rr_idx", go_rr0),
+            "end_rr_idx": win_end_rr,
+            "capped": bool(chosen.get("capped")),
             "verdict": chosen["verdict"],
             "score": chosen["score"],
             "reasons": chosen["reasons"],
@@ -516,6 +610,8 @@ def main(argv=None):
             "saw_0x18": True,
             "skipped_0x18": False,
             "has_cpu": has_cpu,
+            "netplay_desync_likely": is_netplay_tail,
+            "first_incoherent_frame": (chosen.get("stats") or {}).get("first_incoherent_frame"),
             "skipped": skipped_reason,
             "needs_review": needs_rev,
             "opening_sds": chosen["opening_sds"],
@@ -533,7 +629,11 @@ def main(argv=None):
             ", skipped=%s" % skipped_reason if skipped_reason else "",
             [(c["rewind"], c.get("poll_shift", 0), c["verdict"], c["frames"]) for c in all_scored]), flush=True)
 
+        if chosen.get("capped"):
+            stop_session("max_match_vis", win_end_rr)
+            return True
         if chosen["is_last"]:
+            stop_session("eof", win_end_rr)
             return True  # krec ended during winning match; no need to advance parent
 
         # Carry winning seed AND winning 0x16 poll shift forward in parent so Match M+1 starts cleanly!
@@ -551,14 +651,19 @@ def main(argv=None):
         entry, picks the clean winner (closest to expected_frames), saves its .rmgr,
         and carries the poll shift forward in parent for Match 2..N."""
         ordered = [0] + [sh for sh in m1_poll_shifts if sh != 0]
+        start_rr = rr_idx.value
         cand_files = {}
         scored_all = []
         base_seed = ssb.s32(st["scene_seed"]) if st["scene_seed"] is not None else None
         has_cpu = False
+        is_netplay_tail = False
         open_rr0 = None
         go_rr0 = None
         exp0 = None
         exp_mode0 = None
+        any_timeout = False
+        any_capped = False
+        max_end_rr = start_rr
         for sh in ordered:
             c_rmgr = os.path.join(tmp_work, "m1_sh%d.rmgr" % sh)
             c_json = os.path.join(tmp_work, "m1_sh%d.json" % sh)
@@ -566,6 +671,8 @@ def main(argv=None):
             pid = os.fork()
             if pid == 0:
                 st["mode"] = "cand"
+                st["capped"] = False
+                st["eof_seen"] = False
                 st["child_info"] = {
                     "target_match": 1,
                     "rmgr_path": c_rmgr,
@@ -578,31 +685,38 @@ def main(argv=None):
                 return False  # child continues emulation (and will call rec.on_frame())
             ok_wait = wait_child(pid, args.cand_timeout)
             if not ok_wait or not os.path.exists(c_json):
+                if not ok_wait:
+                    any_timeout = True
                 if os.path.exists(c_rmgr):
                     os.remove(c_rmgr)
-                if sh == 0:
-                    return True
                 continue
             with open(c_json) as f:
                 res = json.load(f)
             os.remove(c_json)
+            if res.get("end_rr_idx") is not None and res["end_rr_idx"] > max_end_rr:
+                max_end_rr = res["end_rr_idx"]
+            if res.get("capped"):
+                any_capped = True
             if not res.get("opened"):
                 if os.path.exists(c_rmgr):
                     os.remove(c_rmgr)
-                if sh == 0:
-                    return True
                 continue
             parsed_c = rmgr.load(c_rmgr)
             c_go = res.get("go_rr_idx")
+            c_eof = bool(res.get("eof") and not res.get("capped"))
+            c_capped = bool(res.get("capped"))
             c_exp, c_mode = check.estimate_match_length(k["records"], k["nplayers"], c_go)
             _, _, sc_one = rw_mod.score_candidates(
-                [{"rewind": 0, "poll_shift": sh, "seed": base_seed, "match": parsed_c, "is_last": bool(res.get("eof"))}],
-                exp=exp, humans=humans, expected_frames=c_exp,
+                [{"rewind": 0, "poll_shift": sh, "seed": base_seed, "match": parsed_c,
+                  "is_last": c_eof, "capped": c_capped}],
+                exp=exp, humans=humans, expected_frames=c_exp, expected_mode=c_mode,
             )
             entry = sc_one[0]
             entry["expected_mode"] = c_mode
             entry["open_rr_idx"] = res.get("open_rr_idx")
             entry["go_rr_idx"] = c_go
+            entry["end_rr_idx"] = res.get("end_rr_idx")
+            entry["capped"] = c_capped
             cand_files[sh] = c_rmgr
             scored_all.append(entry)
             if sh == 0:
@@ -611,14 +725,21 @@ def main(argv=None):
                 exp0 = c_exp
                 exp_mode0 = c_mode
                 has_cpu = any(t == 1 for t in parsed_c.slot_types)
-                # Fast path: Match 1 already clean at shift 0, OR CPU match (skip search).
-                if entry["verdict"] == "ok" or has_cpu:
+                is_netplay_tail = bool((entry.get("stats") or {}).get("netplay_desync_likely") and not has_cpu)
+                # Fast path: Match 1 already clean at shift 0, CPU match, or verified EOF-cut netplay tail.
+                if entry["verdict"] == "ok" or has_cpu or is_netplay_tail:
                     break
 
         if not scored_all:
+            if any_timeout:
+                stop_session("m1_timeout", max_end_rr)
+            elif any_capped:
+                stop_session("max_match_vis", max_end_rr)
+            else:
+                stop_session("m1_failed", max_end_rr)
             return True
 
-        skipped_reason = "cpu" if has_cpu else None
+        skipped_reason = "cpu" if has_cpu else ("netplay_desync_likely" if is_netplay_tail else None)
         chosen, needs_rev = rw_mod.select_candidate(
             scored_all, skipped_0x18=False, skipped_reason=skipped_reason,
         )
@@ -632,6 +753,9 @@ def main(argv=None):
 
         win_exp = chosen.get("expected_frames")
         win_mode = chosen.get("expected_mode")
+        win_end_rr = chosen.get("end_rr_idx") or max_end_rr
+        if win_end_rr > st["last_rr_idx"]:
+            st["last_rr_idx"] = win_end_rr
         st["matches_out"].append({
             "match": 1,
             "file": out_name,
@@ -640,6 +764,8 @@ def main(argv=None):
             "expected_mode": win_mode,
             "open_rr_idx": chosen.get("open_rr_idx", open_rr0),
             "go_rr_idx": chosen.get("go_rr_idx", go_rr0),
+            "end_rr_idx": win_end_rr,
+            "capped": bool(chosen.get("capped")),
             "verdict": chosen["verdict"],
             "score": chosen["score"],
             "reasons": chosen["reasons"],
@@ -649,6 +775,8 @@ def main(argv=None):
             "saw_0x18": False,
             "skipped_0x18": False,
             "has_cpu": has_cpu,
+            "netplay_desync_likely": is_netplay_tail,
+            "first_incoherent_frame": (chosen.get("stats") or {}).get("first_incoherent_frame"),
             "skipped": skipped_reason,
             "needs_review": needs_rev,
             "opening_sds": chosen["opening_sds"],
@@ -665,7 +793,14 @@ def main(argv=None):
             ", skipped=%s" % skipped_reason if skipped_reason else "",
             [(c.get("poll_shift", 0), c["verdict"], c["frames"]) for c in scored_all]), flush=True)
 
-        if chosen["is_last"] or args.max_matches <= 1:
+        if chosen.get("capped"):
+            stop_session("max_match_vis", win_end_rr)
+            return True
+        if chosen["is_last"]:
+            stop_session("eof", win_end_rr)
+            return True
+        if args.max_matches <= 1:
+            stop_session("max_matches", win_end_rr)
             return True
 
         # Carry winning poll shift forward in parent so Match 2..N stay aligned!
@@ -704,7 +839,7 @@ def main(argv=None):
             ci["hist18"].append(mem.r32(ssb.RNG_SEED))
             if eof:
                 with open(ci["json_path"], "w") as f:
-                    json.dump({"exited": False}, f)
+                    json.dump({"exited": False, "eof": True, "rr_idx": rr_idx.value}, f)
                 os._exit(0)
             st["scr"] = scr
             return
@@ -729,7 +864,8 @@ def main(argv=None):
                 st["m1_searched"] = True
                 stop_now = run_m1_poll_search()
                 if st["mode"] != "cand" and stop_now:
-                    e.stop()
+                    if st["stop_reason"] is None:
+                        stop_session("m1_failed")
                     return
             elif st["mode"] == "parent" and st["pending_parent_ps"] != 0:
                 rr_idx.value = max(0, min(nrecs, rr_idx.value + st["pending_parent_ps"]))
@@ -743,14 +879,31 @@ def main(argv=None):
         st["rec"].on_frame()
 
         # Candidate child EOF / safety cap handling
+        # --max-match-vis counts ONLY active match VIs (while recording), never CSS/lobby
+        # wait time between matches; hitting the cap sets capped=True and NEVER eof_seen=True.
         if st["mode"] == "cand":
             ci = st["child_info"]
-            if eof or (st["n"] - ci["start_vi"] >= args.max_match_vis):
-                if st["rec"].state == "recording":
-                    st["eof_seen"] = True
+            in_match = (st["rec"].state == "recording" and st["rec"].cur is not None)
+            if in_match:
+                open_vi = st["rec"].cur.get("open_vi", ci["start_vi"])
+                hit_cap = (args.max_match_vis > 0 and (st["n"] - open_vi) >= args.max_match_vis)
+            else:
+                menu_cap = ci.get("menu_cap")
+                if menu_cap is None:
+                    menu_cap = max(90000, args.max_match_vis * 2) if args.max_match_vis > 0 else 0
+                hit_cap = (menu_cap > 0 and (st["n"] - ci["start_vi"]) >= menu_cap)
+            if eof or hit_cap:
+                if in_match:
+                    st["eof_seen"] = bool(eof and not hit_cap)
+                    st["capped"] = bool(hit_cap and not eof)
                     st["rec"]._finalize(0, st["rec"].cb_index)
                 with open(ci["json_path"], "w") as f:
-                    json.dump({"opened": False}, f)
+                    json.dump({
+                        "opened": False,
+                        "eof": bool(eof and not hit_cap),
+                        "capped": bool(hit_cap and not eof),
+                        "end_rr_idx": rr_idx.value,
+                    }, f)
                 os._exit(0)
             st["scr"] = scr
             st["pseed"] = mem.r32(ssb.RNG_SEED)
@@ -769,7 +922,7 @@ def main(argv=None):
                     st["pseed"] = mem.r32(ssb.RNG_SEED)
                     return
                 if not res.get("exited"):
-                    e.stop()
+                    stop_session("eof" if res.get("eof") else "probe_0x18_no_exit", res.get("rr_idx"))
                     return
                 st["cand_seeds"] = res["cand_seeds"]
         elif scr == 0x18 and st["saw_0x18"] and st["cand_seeds"] is None:
@@ -791,28 +944,35 @@ def main(argv=None):
                 st["pseed"] = mem.r32(ssb.RNG_SEED)
                 return
             if stop_now:
-                e.stop()
+                if st["stop_reason"] is None:
+                    stop_session("no_match_opened")
                 return
 
         st["scr"] = scr
         st["pseed"] = mem.r32(ssb.RNG_SEED)
         if args.max_open_vi > 0 and len(st["rec"].matches) == 0 and st["n"] >= args.max_open_vi:
-            e.stop()
+            stop_session("max_open_vi")
             return
         if eof:
             if st["rec"].state == "recording":
                 st["eof_seen"] = True
+                st["capped"] = False
                 st["rec"]._finalize(0, st["rec"].cb_index)
-            e.stop()
+            stop_session("eof", rr_idx.value)
 
     try:
         e.set_frame_callback(cb)
         e.unlimited_speed()
         rc = e.execute()
+        final_rr = max(st["last_rr_idx"], rr_idx.value)
+        stop_reason = st["stop_reason"] or ("eof" if st["eof_seen"] else "unknown")
         with open(args.report, "w") as f:
             json.dump({
                 "exec_rc": rc,
                 "krec_records": nrecs,
+                "last_rr_idx": final_rr,
+                "krec_coverage": round(final_rr / nrecs, 4) if nrecs else 1.0,
+                "stop_reason": stop_reason,
                 "count_per_op": args.count_per_op,
                 "si_dma_duration": args.si_dma,
                 "matches": st["matches_out"],

@@ -22,9 +22,11 @@ import itertools
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -54,7 +56,8 @@ def parse_rewinds(text):
     return tuple(out)
 
 
-def score_candidates(cand_entries, exp=None, humans=None, expected_frames=None):
+def score_candidates(cand_entries, exp=None, humans=None, expected_frames=None,
+                     expected_mode=None):
     """Score rewind candidates for a single match using check.py + pre-divergence opening SDs
     + krec match-length consistency check.
 
@@ -77,6 +80,7 @@ def score_candidates(cand_entries, exp=None, humans=None, expected_frames=None):
     for c in cand_entries:
         m = c.get("match")
         is_last = bool(c.get("is_last", False))
+        capped = bool(c.get("capped", False))
         if m is None:
             entry = {
                 "rewind": c["rewind"],
@@ -90,6 +94,7 @@ def score_candidates(cand_entries, exp=None, humans=None, expected_frames=None):
                 "opening_sds": None,
                 "stats": {"frames": 0},
                 "is_last": is_last,
+                "capped": capped,
             }
             if "poll_shift" in c:
                 entry["poll_shift"] = c["poll_shift"]
@@ -102,6 +107,8 @@ def score_candidates(cand_entries, exp=None, humans=None, expected_frames=None):
             m, exp=exp, is_last=is_last, humans=humans,
             opening_sds=eff_osd if eff_osd is not None else False,
             expected_frames=expected_frames,
+            expected_mode=expected_mode,
+            capped=capped,
         )
         verdict = check.verdict_of(reasons)
         score = check.score_of(reasons)
@@ -117,6 +124,7 @@ def score_candidates(cand_entries, exp=None, humans=None, expected_frames=None):
             "opening_sds": stats.get("opening_sds"),
             "stats": stats,
             "is_last": is_last,
+            "capped": capped,
         }
         if "poll_shift" in c:
             entry["poll_shift"] = c["poll_shift"]
@@ -140,7 +148,8 @@ def select_candidate(scored_candidates, skipped_0x18=False, skipped_reason=None)
 
     Rule:
       - If skipped_0x18 is True or skipped_reason is set (e.g. "cpu"): keep rewind 0
-        (do not guess), set needs_review = True.
+        (do not guess), set needs_review = True (except "netplay_desync_likely", which
+        is reported separately rather than as a conversion failure).
       - Among clean candidates (verdict == "ok"):
         - When krec expected_frames (length_diff) is available: choose the candidate
           closest to expected_frames (min |length_diff|), breaking ties by furthest
@@ -159,7 +168,12 @@ def select_candidate(scored_candidates, skipped_0x18=False, skipped_reason=None)
         c0 = next((c for c in scored_candidates
                    if c["rewind"] == 0 and (c.get("poll_shift") or 0) == 0),
                   scored_candidates[0])
-        return c0, True
+        verified_np = (
+            skipped_reason == "netplay_desync_likely"
+            and not c0.get("capped")
+            and bool((c0.get("stats") or {}).get("netplay_desync_likely"))
+        )
+        return c0, (not verified_np)
 
     def tie_key(c):
         r = c["rewind"]
@@ -168,25 +182,43 @@ def select_candidate(scored_candidates, skipped_0x18=False, skipped_reason=None)
         # then smallest |rewind| (negative over positive on tie).
         return (abs(ps), 0 if ps <= 0 else 1, abs(r), 0 if r <= 0 else 1)
 
+    def coh_key(c):
+        st = c.get("stats") or {}
+        cp = st.get("cusum_peak")
+        cp_val = float(cp) if cp is not None else 0.0
+        aim = st.get("aimed_attack_rate")
+        aim_val = float(aim) if aim is not None else 0.5
+        return (round(cp_val, 2), round(-aim_val, 4))
+
     clean = [c for c in scored_candidates if c["verdict"] == "ok"]
     if clean:
         have_len = all(c.get("length_diff") is not None for c in clean)
         if have_len:
-            ranked = sorted(clean, key=lambda c: (abs(c["length_diff"]), -c["frames"], tie_key(c)))
+            ranked = sorted(clean, key=lambda c: (abs(c["length_diff"]), coh_key(c), -c["frames"], tie_key(c)))
             chosen = ranked[0]
             ambiguous = False
+            chosen_cp = float((chosen.get("stats") or {}).get("cusum_peak") or 0.0)
             for r2 in ranked[1:]:
+                r2_cp = float((r2.get("stats") or {}).get("cusum_peak") or 0.0)
                 if (abs(r2["frames"] - chosen["frames"]) > LENGTH_DIVERGED_DELTA
                         and abs(r2["length_diff"]) - abs(chosen["length_diff"]) < LENGTH_AMBIGUOUS_MARGIN):
-                    ambiguous = True
-                    break
+                    # If the winner is clearly coherent and runner-up is noticeably less coherent, not ambiguous.
+                    if not (chosen_cp < 3.0 and r2_cp >= 6.0):
+                        ambiguous = True
+                        break
             return chosen, ambiguous
-        chosen = min(clean, key=lambda c: (-c["frames"], tie_key(c)))
+        chosen = min(clean, key=lambda c: (coh_key(c), -c["frames"], tie_key(c)))
         return chosen, False
 
     def fallback_key(c):
+        st = c.get("stats") or {}
         ld = abs(c["length_diff"]) if c.get("length_diff") is not None else 10**9
-        return (VERDICT_RANK.get(c["verdict"], 9), c["score"], ld, -c["frames"], tie_key(c))
+        fic = st.get("first_incoherent_frame")
+        # Prefer candidates that stay coherent longest before breaking down
+        coherent_span = c["frames"] if fic is None else fic
+        cp_val = float(st.get("cusum_peak") or 0.0)
+        return (VERDICT_RANK.get(c["verdict"], 9), c["score"], -coherent_span,
+                round(cp_val, 2), ld, -c["frames"], tie_key(c))
 
     fallback = min(scored_candidates, key=fallback_key)
     return fallback, True
@@ -194,16 +226,21 @@ def select_candidate(scored_candidates, skipped_0x18=False, skipped_reason=None)
 
 def build_manifest(session_name, source_path, cf, cheats_mode, rewinds, matches_info,
                    player_info=None, convert_meta=None, session_frames=None,
-                   writer="rmgr-resim/rmgr_write.py", m1_search=None):
+                   writer="rmgr-resim/rmgr_write.py", m1_search=None,
+                   stop_reason=None, last_rr_idx=None, max_matches=None):
     """Assemble manifest.json for a converted session."""
     series_input = []
     clean_count = 0
     review_count = 0
     cpu_skipped_count = 0
+    netplay_tail_count = 0
     for m in matches_info:
+        is_np_tail = bool(m.get("netplay_desync_likely") and not m.get("capped"))
         if m.get("skipped") == "cpu":
             cpu_skipped_count += 1
-        if m.get("needs_review"):
+        if is_np_tail:
+            netplay_tail_count += 1
+        elif m.get("needs_review"):
             review_count += 1
         elif m.get("verdict") == "ok":
             clean_count += 1
@@ -217,7 +254,26 @@ def build_manifest(session_name, source_path, cf, cheats_mode, rewinds, matches_
         })
     twelve_char = check.detect_twelve_char_series(series_input)
     skipped_any = any(m.get("skipped_0x18") for m in matches_info)
-    status = "no_matches" if not matches_info else ("needs_review" if review_count > 0 else "clean")
+    krec_coverage = (
+        round(min(1.0, last_rr_idx / session_frames), 4)
+        if (last_rr_idx is not None and session_frames and session_frames > 0)
+        else None
+    )
+    intentional_cap = (stop_reason == "max_matches" and max_matches is not None and max_matches < 999)
+    truncated = False
+    if stop_reason is not None and stop_reason != "eof" and not intentional_cap:
+        truncated = True
+    if krec_coverage is not None and krec_coverage < 0.90 and not intentional_cap:
+        truncated = True
+    if any(m.get("capped") for m in matches_info):
+        truncated = True
+    needs_review_sess = (review_count > 0) or truncated
+    if not matches_info:
+        status = "needs_review" if truncated else "no_matches"
+    elif needs_review_sess:
+        status = "needs_review"
+    else:
+        status = "clean"
     manifest = {
         "session": session_name,
         "source": os.path.abspath(source_path) if source_path else None,
@@ -226,11 +282,16 @@ def build_manifest(session_name, source_path, cf, cheats_mode, rewinds, matches_
         "writer": writer,
         "rewinds_tested": list(rewinds),
         "status": status,
+        "stop_reason": stop_reason,
+        "last_rr_idx": last_rr_idx,
+        "krec_coverage": krec_coverage,
+        "truncated": truncated,
         "match_count": len(matches_info),
         "clean_matches": clean_count,
         "needs_review_matches": review_count,
         "skipped_cpu_matches": cpu_skipped_count,
-        "needs_review": review_count > 0,
+        "netplay_desync_likely_matches": netplay_tail_count,
+        "needs_review": needs_review_sess,
         "skipped_0x18": skipped_any,
         "session_frames": session_frames,
         "twelve_char_series": twelve_char,
@@ -243,6 +304,7 @@ def build_manifest(session_name, source_path, cf, cheats_mode, rewinds, matches_
                 "expected_mode": m.get("expected_mode"),
                 "length_diff": (m["frames"] - m["expected_frames"]
                                 if m.get("expected_frames") is not None else None),
+                "capped": bool(m.get("capped")),
                 "verdict": m["verdict"],
                 "score": m["score"],
                 "reasons": m["reasons"],
@@ -252,6 +314,15 @@ def build_manifest(session_name, source_path, cf, cheats_mode, rewinds, matches_
                 "saw_0x18": m["saw_0x18"],
                 "skipped_0x18": m["skipped_0x18"],
                 "has_cpu": bool(m.get("has_cpu")),
+                "netplay_desync_likely": bool(m.get("netplay_desync_likely") and not m.get("capped")),
+                "first_incoherent_frame": (
+                    m.get("first_incoherent_frame")
+                    if m.get("first_incoherent_frame") is not None
+                    else (m.get("stats") or {}).get("first_incoherent_frame")
+                ),
+                "cusum_peak": (m.get("stats") or {}).get("cusum_peak"),
+                "aimed_attack_rate": (m.get("stats") or {}).get("aimed_attack_rate"),
+                "far_whiff_rate": (m.get("stats") or {}).get("far_whiff_rate"),
                 "skipped": m.get("skipped"),
                 "needs_review": m["needs_review"],
                 "opening_sds": m.get("opening_sds"),
@@ -269,6 +340,8 @@ def build_manifest(session_name, source_path, cf, cheats_mode, rewinds, matches_
                             "score": c["score"],
                             "frames": c["frames"],
                             "length_diff": c.get("length_diff"),
+                            "cusum_peak": (c.get("stats") or {}).get("cusum_peak"),
+                            "first_incoherent_frame": (c.get("stats") or {}).get("first_incoherent_frame"),
                             "reasons": c["reasons"],
                         }.items() if k != "poll_shift" or v is not None
                     }
@@ -339,6 +412,26 @@ def _format_groups(groups):
     ]
 
 
+def _run_in_process_group(cmd, timeout_sec):
+    """Run cmd in its own process group so timeouts kill the entire tree (no orphaned emulators)."""
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    try:
+        stdout_b, _ = proc.communicate(timeout=timeout_sec)
+        return proc.returncode, stdout_b
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            proc.wait()
+        raise
+
+
 def _run_export(rmgk_krec, out_dir, stem, rom, core, rsp, gfx_so, inp_so, data,
                 tmp_work, rewinds, cpu, client_name, expect, humans, timeout,
                 max_matches=999, max_open_vi=0, poll_shifts=None, m1_poll_shifts=None,
@@ -378,14 +471,22 @@ def _run_export(rmgk_krec, out_dir, stem, rom, core, rsp, gfx_so, inp_so, data,
         cmd += ["--humans", str(humans)]
     eff_timeout = timeout if (timeout is not None and timeout > 0) else None
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=eff_timeout)
+        rc, stdout_b = _run_in_process_group(cmd, eff_timeout)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("rewind_export.py timed out after %ss" % eff_timeout) from exc
-    log_out = p.stdout.decode("utf-8", "replace")
-    if p.returncode != 0 or not os.path.exists(raw_report):
-        raise RuntimeError("rewind_export.py failed (%d):\n%s" % (p.returncode, log_out))
+    log_out = stdout_b.decode("utf-8", "replace")
+    if rc != 0 or not os.path.exists(raw_report):
+        raise RuntimeError("rewind_export.py failed (%d):\n%s" % (rc, log_out))
     with open(raw_report, encoding="utf-8") as f:
         return json.load(f)
+
+
+def _clear_rmgr_files(out_dir):
+    for fn in os.listdir(out_dir):
+        if fn.endswith(".rmgr"):
+            p = os.path.join(out_dir, fn)
+            if os.path.isfile(p):
+                os.remove(p)
 
 
 def _convert_in_memory(src_bytes, src_path, cf, cheats_mode, out_dir, keep_cheat_groups=None):
@@ -411,7 +512,20 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
     """End-to-end conversion of one Project64k .krec (or pre-converted RMG-K .krec)
     into .rmgr files + manifest.json under out_dir."""
     os.makedirs(out_dir, exist_ok=True)
+    # Clear stale .rmgr files on every run path so reruns never leave orphans behind.
+    _clear_rmgr_files(out_dir)
     stem = os.path.splitext(os.path.basename(src_krec))[0]
+    deadline = (time.monotonic() + timeout) if (timeout and timeout > 0) else None
+
+    def remaining_timeout(cap=None):
+        if deadline is None:
+            return cap if cap else 0
+        rem = deadline - time.monotonic()
+        if rem <= 1.0:
+            raise RuntimeError("session timeout (%ss) exceeded" % timeout)
+        val = max(1, int(rem))
+        return min(val, cap) if (cap and cap > 0) else val
+
     tmp_dir = tempfile.mkdtemp(prefix="pj64k_rewind_")
     try:
         player_info = None
@@ -457,25 +571,31 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
         os.makedirs(run_dir, exist_ok=True)
         raw = _run_export(
             rmgk_krec, out_dir, stem, rom, core, rsp, gfx_so, inp_so, data,
-            run_dir, rewinds, cpu, client_name, expect, humans, timeout,
+            run_dir, rewinds, cpu, client_name, expect, humans, remaining_timeout(),
             poll_shifts=poll_shifts,
         )
 
-        # Task 1c #1: If Match 1 fails (checker or length_mismatch) and is NOT a CPU match,
-        # search CF in (cf, 1, 2, 3) x subsets of the session's cheat groups.
+        # Task 1c #1 + 0021 #3/#4: If Match 1 fails (checker or length_mismatch) and is NOT
+        # a CPU match, OR if a non-trivial session (>=3600 records) produced 0 matches at all,
+        # search CF in (cf, 1, 2, 3) x subsets of the session's cheat groups and compare
+        # passing candidates across ALL CFs by |length_diff| and coherence.
         m1_search = None
         chosen_cf = raw.get("count_per_op", cf)
         matches0 = raw.get("matches", [])
         m1_0 = matches0[0] if matches0 else None
+        eff_sess_frames = session_frames if session_frames is not None else (raw.get("krec_records") or 0)
         should_search_m1 = (
             search_m1
             and not converted_krec
             and src_bytes is not None
             and cheats == "file"
-            and m1_0 is not None
-            and m1_0.get("verdict") != "ok"
-            and not m1_0.get("has_cpu")
-            and m1_0.get("skipped") != "cpu"
+            and (
+                (m1_0 is not None
+                 and m1_0.get("verdict") != "ok"
+                 and not m1_0.get("has_cpu")
+                 and m1_0.get("skipped") != "cpu")
+                or (m1_0 is None and eff_sess_frames >= 3600)
+            )
         )
         if should_search_m1:
             groups = convert.extract_cheat_groups(src_bytes)
@@ -485,18 +605,27 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
             for c_try in (cf, 1, 2, 3):
                 if c_try not in cfs_order:
                     cfs_order.append(c_try)
-            open_cap = max(12000, (m1_0.get("open_rr_idx") or 4000) + 6000)
-            tried = [{
-                "cf": cf,
-                "cheat_groups": "none" if not all_idx else "+".join("G%d" % i for i in all_idx),
-                "verdict": m1_0["verdict"],
-                "frames": m1_0["frames"],
-                "expected_frames": m1_0.get("expected_frames"),
-                "length_diff": (m1_0["frames"] - m1_0["expected_frames"]
-                                if m1_0.get("expected_frames") is not None else None),
-                "stage": (m1_0.get("stats") or {}).get("stage"),
-                "reasons": [r["code"] for r in m1_0.get("reasons", [])],
-            }]
+            if m1_0 is not None:
+                open_cap = max(12000, (m1_0.get("open_rr_idx") or 4000) + 6000)
+                tried = [{
+                    "cf": cf,
+                    "cheat_groups": "none" if not all_idx else "+".join("G%d" % i for i in all_idx),
+                    "verdict": m1_0["verdict"],
+                    "frames": m1_0["frames"],
+                    "expected_frames": m1_0.get("expected_frames"),
+                    "length_diff": (m1_0["frames"] - m1_0["expected_frames"]
+                                    if m1_0.get("expected_frames") is not None else None),
+                    "stage": (m1_0.get("stats") or {}).get("stage"),
+                    "reasons": [r["code"] for r in m1_0.get("reasons", [])],
+                }]
+            else:
+                open_cap = min(max(24000, int(eff_sess_frames * 0.5)), 60000)
+                tried = [{
+                    "cf": cf,
+                    "cheat_groups": "none" if not all_idx else "+".join("G%d" % i for i in all_idx),
+                    "verdict": "no_match",
+                    "frames": 0,
+                }]
             passing = []
             for t_cf in cfs_order:
                 for label, comb in subsets:
@@ -512,7 +641,7 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
                     )
                     t_out = os.path.join(t_dir, "out")
                     os.makedirs(t_out, exist_ok=True)
-                    probe_timeout = min(timeout, 120) if (timeout and timeout > 0) else 120
+                    probe_timeout = remaining_timeout(cap=120)
                     try:
                         t_raw = _run_export(
                             t_krec, t_out, t_stem, rom, core, rsp, gfx_so, inp_so, data,
@@ -525,6 +654,8 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
                             "cf": t_cf, "cheat_groups": label,
                             "verdict": "error", "error": str(exc),
                         })
+                        if deadline is not None and deadline - time.monotonic() <= 5.0:
+                            break
                         continue
                     t_ms = t_raw.get("matches", [])
                     if not t_ms:
@@ -543,6 +674,7 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
                         "frames": tm1["frames"],
                         "expected_frames": tm1.get("expected_frames"),
                         "length_diff": ld,
+                        "cusum_peak": (tm1.get("stats") or {}).get("cusum_peak"),
                         "stage": (tm1.get("stats") or {}).get("stage"),
                         "has_cpu": bool(tm1.get("has_cpu")),
                         "reasons": [r["code"] for r in tm1.get("reasons", [])],
@@ -550,25 +682,25 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
                     tried.append(entry)
                     if tm1["verdict"] == "ok" and not tm1.get("has_cpu"):
                         passing.append((entry, t_cf, keep_keys, comb))
-                        if t_cf == cf and (ld is None or abs(ld) <= LENGTH_AMBIGUOUS_MARGIN):
+                        # Within a CF, stop testing smaller cheat subsets once a near-exact pass is found.
+                        if ld is None or abs(ld) <= LENGTH_AMBIGUOUS_MARGIN:
                             break
-                if passing:
+                if deadline is not None and deadline - time.monotonic() <= 5.0:
                     break
 
             selected_desc = None
             if passing:
+                # Compare across ALL tested CFs by |length_diff|, then coherence, then default CF, then cheats kept.
                 passing.sort(key=lambda item: (
-                    0 if item[1] == cf else 1,
                     abs(item[0]["length_diff"]) if item[0]["length_diff"] is not None else 10**9,
+                    float(item[0].get("cusum_peak") or 0.0),
+                    0 if item[1] == cf else 1,
                     -len(item[3]),
                     -item[0]["frames"],
                 ))
                 win_entry, win_cf, win_keys, _ = passing[0]
                 selected_desc = {"cf": win_cf, "cheat_groups": win_entry["cheat_groups"]}
-                # Clear previous default .rmgr files and re-run full session with winning CF/cheats
-                for fn in os.listdir(out_dir):
-                    if fn.endswith(".rmgr"):
-                        os.remove(os.path.join(out_dir, fn))
+                _clear_rmgr_files(out_dir)
                 w_dir = os.path.join(tmp_dir, "run_winner")
                 os.makedirs(w_dir, exist_ok=True)
                 rmgk_krec, stem, convert_meta = _convert_in_memory(
@@ -578,7 +710,7 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
                 )
                 raw = _run_export(
                     rmgk_krec, out_dir, stem, rom, core, rsp, gfx_so, inp_so, data,
-                    w_dir, rewinds, cpu, client_name, expect, humans, timeout,
+                    w_dir, rewinds, cpu, client_name, expect, humans, remaining_timeout(),
                     poll_shifts=poll_shifts,
                 )
                 chosen_cf = raw.get("count_per_op", win_cf)
@@ -603,6 +735,8 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
             convert_meta=convert_meta,
             session_frames=session_frames,
             m1_search=m1_search,
+            stop_reason=raw.get("stop_reason"),
+            last_rr_idx=raw.get("last_rr_idx"),
         )
         man_path = os.path.join(out_dir, "manifest.json")
         tmp_man = man_path + ".tmp"

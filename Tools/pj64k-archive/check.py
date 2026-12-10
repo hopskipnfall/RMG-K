@@ -56,6 +56,12 @@ DISTANCE_MIN_SIDE = 900          # frames on each side of a split point
 DISTANCE_MIN_MATCH = 3000
 OPENING_SD_FIRST_MAX = 750       # frames; live opening SDs observed at f=295, 676 before first hit
 OPENING_SD_STEP_MAX = 550        # frames between consecutive deliberate opening SDs (respawn + walk off)
+COHERENCE_CUSUM_SUSPECT = 9.0    # suffix-MLE incoherence score (0% vanilla J FP, <1% Remix FP)
+COHERENCE_CUSUM_DESYNC = 12.0    # strong sustained incoherence to end of match
+COHERENCE_TAIL_AIMED_MAX = 0.545 # tail aimed_attack_rate threshold (Phase A AUC 0.9989)
+COHERENCE_FAR_WHIFF_MIN = 0.192  # match far_whiff_rate threshold (Phase A AUC 0.9971)
+NETPLAY_MIN_FRAMES = 600         # netplay_desync_likely requires >= 10s played
+NETPLAY_MIN_COHERENT_FRAME = 300 # and >= 5s coherent play before desync onset
 LENGTH_TOLERANCE_FRAMES = 360    # ±6.0 s error bar on krec match-length estimate (confident max err 209 f)
 LENGTH_QUIET_WIN = 420           # 7.0 s analog-stick quiet window marking post-match 0x18 transition
 LENGTH_QUIET_MAX_STICK = 9       # max stick-motion polls inside LENGTH_QUIET_WIN
@@ -510,6 +516,390 @@ def distance_shift(series, min_side=DISTANCE_MIN_SIDE, min_after=DISTANCE_MIN_AF
     return best, at
 
 
+# --- interaction coherence (Phase C port of gameplayProfile.ts) --------------
+
+# Melee attack direction classification matching rmgr-viewer attacks.ts:
+# "forward" / "back" check facing relative to opponent; "omni" checks distance only.
+_ATTACK_FORWARD = frozenset((
+    0x05D, 0x05F,                     # CliffAttackQuick2, CliffAttackSlow2
+    0x0A6,                            # Grab (excluding post-grab GrabPull/GrabWait)
+    0x0BE, 0x0BF, 0x0C0,              # Jab1, Jab2, DashAttack
+    0x0C1, 0x0C2, 0x0C3, 0x0C4, 0x0C5,  # FTilt1..5
+    0x0CA, 0x0CB, 0x0CC, 0x0CD, 0x0CE,  # FSmash1..5
+    0x0D2,                            # Fair
+))
+_ATTACK_BACK = frozenset((0x0D3,))    # Bair
+_ATTACK_OMNI = frozenset((
+    0x04F, 0x050,                     # DownAttackD, DownAttackU
+    0x0C7, 0x0C9,                     # UTilt, DTilt
+    0x0CF, 0x0D0,                     # USmash, DSmash
+    0x0D1, 0x0D4, 0x0D5,              # Nair, Uair, Dair
+))
+_CAPTURE_STATES = frozenset((0x0AB, 0x0AC, 0x0B2))
+_LEDGE_STATES = frozenset(range(0x054, 0x064))
+_DEAD_TOP_STATES = frozenset((0x002, 0x003, 0x004))
+_SHIELD_ACTIVE = frozenset((0x098, 0x099, 0x09A))
+_SHIELD_ALL = frozenset((0x098, 0x099, 0x09A, 0x09B))
+# Main-stage half-widths for vanilla stages (matching stageGeometry.ts)
+_STAGE_HALF_X = {
+    0x00: 1950.0,  # Peach's Castle
+    0x01: 4200.0,  # Sector Z
+    0x02: 2050.0,  # Congo Jungle
+    0x03: 1850.0,  # Planet Zebes
+    0x04: 3200.0,  # Hyrule Castle
+    0x05: 2000.0,  # Yoshi's Island
+    0x06: 2292.0,  # Dream Land
+    0x07: 2300.0,  # Saffron City
+    0x08: 2200.0,  # Mushroom Kingdom
+    0x09: 2292.0,
+    0x0A: 2292.0,
+    0x0C: 1600.0,
+    0x0D: 2100.0,
+    0x0E: 2100.0,
+    0x10: 2100.0,
+}
+
+
+def _is_dead_or_resp(act):
+    return act <= rmgr.AS_DEAD_LAST or act in rmgr.AS_REVIVE
+
+
+def _is_hitstun(act, hitstun):
+    return hitstun > 0 or (0x025 <= act <= 0x039)
+
+
+def analyze_coherence(m, ports, excused_deaths=None):
+    """Compute interaction coherence metrics and suffix-MLE desync onset frame.
+
+    Pure-Python port of scripts/gameplayProfile.ts analyzeCoherenceAndDeaths().
+    Excuses deliberate 12cb opening SDs in ``excused_deaths`` from CUSUM penalties.
+    Returns a dict of coherence stats (aimed_attack_rate, far_whiff_rate,
+    tail_aimed_attack_rate, tail_far_whiff_rate, cusum_peak, first_incoherent_frame,
+    opening_aimed_rate, opening_attacks, opening_damage, attack_startups, tail_attacks).
+    """
+    excused_deaths = excused_deaths or set()
+    n_frames = min((len(m.states[p]) for p in ports), default=0)
+    if len(ports) < 2 or n_frames == 0:
+        return {
+            "attack_startups": 0, "aimed_attack_rate": None, "far_whiff_rate": None,
+            "tail_attacks": 0, "tail_aimed_attack_rate": None, "tail_far_whiff_rate": None,
+            "cusum_peak": 0.0, "first_incoherent_frame": None,
+            "opening_attacks": 0, "opening_aimed_rate": None, "opening_damage": 0,
+        }
+
+    s = m.settings or {}
+    teams_on = bool(s.get("teams"))
+    port_team = s.get("port_team") or [0, 1, 2, 3]
+    opponents = {}
+    for p in ports:
+        if teams_on:
+            opponents[p] = [q for q in ports if q != p and port_team[q] != port_team[p]]
+        else:
+            opponents[p] = [q for q in ports if q != p]
+
+    stage_id = s.get("stage")
+    stage_half_x = _STAGE_HALF_X.get(stage_id) if not _is_remix(m) else None
+    has_items = m.items_per_frame_max > 0
+
+    # Pre-fetch per-port columns & input lookup aligned by index when lengths match
+    states = {p: m.states[p] for p in ports}
+    inputs_by_port = {}
+    for p in ports:
+        ins = m.inputs[p]
+        if len(ins) == n_frames:
+            inputs_by_port[p] = ins
+        else:
+            imap = {fr: (btn, sx, sy) for fr, btn, sx, sy in ins}
+            inputs_by_port[p] = [imap.get(states[p].frame[i]) for i in range(n_frames)]
+
+    last_respawn = {p: 0 for p in ports}
+    last_hit_or_dmg = {p: -9999 for p in ports}
+    attack_samples = []  # (idx, aimed, far_whiff)
+    cusum_events = []    # (idx, frame, weight)
+    damage_total = 0
+    opening_damage = 0
+    sd_count = 0
+    alive_frames = 0
+    idle_both_frames = 0
+    cur_idle_run = 0
+    idle_run_start = -1
+    idle_run_triggered = False
+    cur_far_run = 0
+    far_run_start = -1
+    far_run_triggered = False
+    last_dmg_cusum = -999
+    ref_frames = states[ports[0]].frame
+
+    for i in range(n_frames):
+        fr_num = ref_frames[i]
+        any_dmg = False
+        alive_ports = []
+
+        for p in ports:
+            st = states[p]
+            act = st.action[i]
+            dead_or_resp = _is_dead_or_resp(act)
+            if not dead_or_resp:
+                alive_ports.append(p)
+            if i > 0:
+                prev_act = st.action[i - 1]
+                if _is_dead_or_resp(prev_act) and not dead_or_resp:
+                    last_respawn[p] = i
+                if st.stocks[i] == st.stocks[i - 1]:
+                    dd = st.damage[i] - st.damage[i - 1]
+                    if dd > 0:
+                        damage_total += dd
+                        if fr_num < 600:
+                            opening_damage += dd
+                        last_hit_or_dmg[p] = i
+                        any_dmg = True
+            if _is_hitstun(act, st.hitstun[i]) or act in _CAPTURE_STATES:
+                last_hit_or_dmg[p] = i
+
+            # Stock loss / SD / offstage no-recovery-intent
+            if i > 0 and st.stocks[i] < st.stocks[i - 1]:
+                if (st.frame[i], p) not in excused_deaths:
+                    hit_win_start = max(last_respawn[p], i - 300)
+                    is_sd = last_hit_or_dmg[p] < hit_win_start
+                    no_rec = False
+                    offstage_start = i
+                    if act not in _DEAD_TOP_STATES:
+                        run_end = i - 1
+                        while run_end >= 0 and st.action[run_end] <= rmgr.AS_DEAD_LAST:
+                            run_end -= 1
+                        run_start = run_end
+                        while run_start >= 0:
+                            ra = st.action[run_start]
+                            if (_is_dead_or_resp(ra)
+                                    or _is_hitstun(ra, st.hitstun[run_start])
+                                    or ra in _CAPTURE_STATES
+                                    or ra in _LEDGE_STATES):
+                                break
+                            if stage_half_x is not None:
+                                off = abs(st.x[run_start]) > stage_half_x or st.y[run_start] < -100.0
+                            else:
+                                off = st.grounded[run_start] == 0
+                            if not off:
+                                break
+                            run_start -= 1
+                        run_start += 1
+                        offstage_start = run_start
+                        if run_end >= run_start:
+                            act_frames = run_end - run_start + 1
+                            if act_frames >= 15:
+                                first_jumps = st.jumps[run_start]
+                                used_jump = False
+                                used_spec = False
+                                toward_frames = 0
+                                pins = inputs_by_port[p]
+                                for k in range(run_start, run_end + 1):
+                                    if k > run_start + 3 and st.jumps[k] < first_jumps:
+                                        used_jump = True
+                                    if st.action[k] >= 0x0DC:
+                                        used_spec = True
+                                    inp = pins[k]
+                                    if inp is not None and st.x[k] != 0.0:
+                                        sx = inp[2] if len(inp) == 4 else inp[1]
+                                        toward_sign = -1 if st.x[k] > 0.0 else 1
+                                        if sx * toward_sign >= 30:
+                                            toward_frames += 1
+                                if (not used_jump and not used_spec
+                                        and toward_frames < 8
+                                        and toward_frames / act_frames < 0.3):
+                                    no_rec = True
+                    if is_sd:
+                        sd_count += 1
+                        if no_rec:
+                            cusum_events.append((offstage_start, ref_frames[offstage_start], 4.5))
+                        else:
+                            cusum_events.append((i, fr_num, 2.5))
+                    elif no_rec:
+                        cusum_events.append((offstage_start, ref_frames[offstage_start], 1.5))
+
+            # Attack & shield interaction coherence
+            if not dead_or_resp and opponents[p]:
+                px, py = st.x[i], st.y[i]
+                best_opp = None
+                best_dist = 1e18
+                best_dx = 0.0
+                for q in opponents[p]:
+                    ost = states[q]
+                    if _is_dead_or_resp(ost.action[i]):
+                        continue
+                    dx = ost.x[i] - px
+                    dy = ost.y[i] - py
+                    dist = math.hypot(dx, dy)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_dx = dx
+                        best_opp = q
+                if best_opp is not None:
+                    atk_dir = ("forward" if act in _ATTACK_FORWARD
+                               else ("back" if act in _ATTACK_BACK
+                                     else ("omni" if act in _ATTACK_OMNI else None)))
+                    if atk_dir is not None:
+                        is_jab_cont = (act == 0x0BF and i > 0 and st.action[i - 1] == 0x0BE)
+                        is_new = (i == 0 or st.action[i - 1] != act
+                                  or st.action_frame[i] < st.action_frame[i - 1])
+                        if is_new and not is_jab_cont:
+                            facing = st.facing[i]
+                            if atk_dir == "forward":
+                                in_dir = best_dx * facing >= -250.0
+                            elif atk_dir == "back":
+                                in_dir = best_dx * (-facing) >= -250.0
+                            else:
+                                in_dir = True
+                            aimed = in_dir and best_dist <= 1800.0
+                            far_whiff = (best_dist > 2000.0) or ((not in_dir) and best_dist > 800.0)
+                            connected = False
+                            ost = states[best_opp]
+                            opp_dmg0 = ost.damage[i]
+                            end_look = min(n_frames - 1, i + 20)
+                            for k in range(i + 1, end_look + 1):
+                                oact = ost.action[k]
+                                if (ost.damage[k] > opp_dmg0
+                                        or _is_hitstun(oact, ost.hitstun[k])
+                                        or oact == 0x09B
+                                        or oact in _CAPTURE_STATES):
+                                    connected = True
+                                    break
+                            attack_samples.append((i, aimed, far_whiff))
+                            if far_whiff:
+                                cusum_events.append((i, fr_num, 2.0 if best_dist > 2400.0 else 1.5))
+                            elif aimed:
+                                cusum_events.append((i, fr_num, -1.8 if connected else -0.9))
+
+                    # Shield startups
+                    curr_sh = act in _SHIELD_ACTIVE
+                    prev_sh = (i > 0 and st.action[i - 1] in _SHIELD_ALL)
+                    if curr_sh and not prev_sh:
+                        sh_thresh = 2200.0 if has_items else 1500.0
+                        if best_dist > sh_thresh:
+                            cusum_events.append((i, fr_num, 1.1 if best_dist > 2200.0 else 0.75))
+                        else:
+                            cusum_events.append((i, fr_num, -0.4))
+
+        # Pairwise separation, sustained idle, sustained far-apart with zero damage
+        if len(alive_ports) >= 2:
+            sep_sum = 0.0
+            sep_cnt = 0
+            for p in alive_ports:
+                st = states[p]
+                px, py = st.x[i], st.y[i]
+                best_d = None
+                for q in opponents[p]:
+                    ost = states[q]
+                    if _is_dead_or_resp(ost.action[i]):
+                        continue
+                    d = math.hypot(ost.x[i] - px, ost.y[i] - py)
+                    if best_d is None or d < best_d:
+                        best_d = d
+                if best_d is not None:
+                    sep_sum += best_d
+                    sep_cnt += 1
+            if sep_cnt > 0:
+                sep = sep_sum / sep_cnt
+                alive_frames += 1
+                all_idle = True
+                for p in alive_ports:
+                    inp = inputs_by_port[p][i]
+                    if inp is None:
+                        continue
+                    if len(inp) == 4:
+                        _, btn, sx, sy = inp
+                    else:
+                        btn, sx, sy = inp
+                    if btn != 0 or abs(sx) > 15 or abs(sy) > 15:
+                        all_idle = False
+                        break
+                if all_idle:
+                    idle_both_frames += 1
+                    if cur_idle_run == 0:
+                        idle_run_start = i
+                    cur_idle_run += 1
+                    if cur_idle_run >= 180 and not idle_run_triggered:
+                        idle_run_triggered = True
+                        cusum_events.append((idle_run_start, ref_frames[idle_run_start], 5.0))
+                    elif cur_idle_run > 180 and cur_idle_run % 120 == 0:
+                        cusum_events.append((i, fr_num, 2.5))
+                else:
+                    cur_idle_run = 0
+                    idle_run_start = -1
+                    idle_run_triggered = False
+
+                if any_dmg:
+                    cur_far_run = 0
+                    far_run_start = -1
+                    far_run_triggered = False
+                    if i - last_dmg_cusum >= 15:
+                        last_dmg_cusum = i
+                        cusum_events.append((i, fr_num, -1.5))
+                elif sep > 2000.0:
+                    if cur_far_run == 0:
+                        far_run_start = i
+                    cur_far_run += 1
+                    if cur_far_run >= 360 and not far_run_triggered:
+                        far_run_triggered = True
+                        cusum_events.append((far_run_start, ref_frames[far_run_start], 3.5))
+                    elif cur_far_run > 360 and cur_far_run % 240 == 0:
+                        cusum_events.append((i, fr_num, 2.0))
+                else:
+                    cur_far_run = 0
+                    far_run_start = -1
+                    far_run_triggered = False
+
+    n_atk = len(attack_samples)
+    aimed_rate = round(sum(1 for _, a, _ in attack_samples if a) / n_atk, 4) if n_atk else None
+    far_whiff_rate = round(sum(1 for _, _, fw in attack_samples if fw) / n_atk, 4) if n_atk else None
+
+    # Opening coherence (first 600 frames)
+    open_atks = [a for idx, a, _ in attack_samples if idx < 600]
+    open_aimed_rate = round(sum(1 for a in open_atks if a) / len(open_atks), 4) if open_atks else None
+
+    # Tail coherence (last min(1200f, 35% of match))
+    tail_len = min(1200, int(n_frames * 0.35))
+    tail_start = max(0, n_frames - tail_len)
+    tail_samples = [(a, fw) for idx, a, fw in attack_samples if idx >= tail_start]
+    tail_n = len(tail_samples)
+    tail_aimed = round(sum(1 for a, _ in tail_samples if a) / tail_n, 4) if tail_n >= 3 else None
+    tail_far = round(sum(1 for _, fw in tail_samples if fw) / tail_n, 4) if tail_n >= 3 else None
+
+    # Suffix-MLE change-point scan for permanent desync onset
+    cusum_events.sort(key=lambda e: e[0])
+    running = 0.0
+    cusum_peak = 0.0
+    best_start = None
+    for idx in range(len(cusum_events) - 1, -1, -1):
+        _, fr_ev, w = cusum_events[idx]
+        running += w
+        if running > cusum_peak:
+            cusum_peak = running
+            best_start = fr_ev
+    first_incoherent = best_start if cusum_peak >= COHERENCE_CUSUM_SUSPECT else None
+
+    frac_idle_both = (idle_both_frames / alive_frames) if alive_frames > 0 else None
+    if (first_incoherent is None and 60 <= n_frames <= 720
+            and n_atk == 0 and damage_total == 0
+            and ((frac_idle_both is not None and frac_idle_both >= 0.65) or sd_count >= 1)):
+        first_incoherent = ref_frames[0] if n_frames else 0
+        if cusum_peak < COHERENCE_CUSUM_SUSPECT:
+            cusum_peak = COHERENCE_CUSUM_SUSPECT
+
+    return {
+        "attack_startups": n_atk,
+        "aimed_attack_rate": aimed_rate,
+        "far_whiff_rate": far_whiff_rate,
+        "tail_attacks": tail_n,
+        "tail_aimed_attack_rate": tail_aimed,
+        "tail_far_whiff_rate": tail_far,
+        "cusum_peak": round(cusum_peak, 2),
+        "first_incoherent_frame": first_incoherent,
+        "opening_attacks": len(open_atks),
+        "opening_aimed_rate": open_aimed_rate,
+        "opening_damage": opening_damage,
+    }
+
+
 def estimate_match_length(records, nplayers, go_rr_idx,
                           win=LENGTH_QUIET_WIN, max_stick=LENGTH_QUIET_MAX_STICK):
     """Estimate a match's true frame length from the krec input tape alone, starting
@@ -623,7 +1013,8 @@ def estimate_match_length(records, nplayers, go_rr_idx,
 
 
 def analyze_match(m, exp=None, is_last=False, humans=None, opening_sds=None,
-                  expected_frames=None, length_tolerance=LENGTH_TOLERANCE_FRAMES):
+                  expected_frames=None, length_tolerance=LENGTH_TOLERANCE_FRAMES,
+                  expected_mode=None, capped=False):
     """Return (reasons, stats) for a parsed Match.
 
     ``opening_sds`` may be passed from multi-candidate consensus_opening_sds()
@@ -719,6 +1110,12 @@ def analyze_match(m, exp=None, is_last=False, humans=None, opening_sds=None,
     # -- ending
     # Players frequently quit out of a real match (wrong stage, rematch, etc.);
     # aborting on its own is informational only — judge the frames played instead.
+    # Genuine Project64k netplay desyncs on the final EOF-cut match are classified
+    # after activity + coherence analysis so we only apply the label when the match
+    # actually ran in sync for a meaningful stretch first (and never on cap/timeout).
+    stats["expected_mode"] = expected_mode
+    stats["capped"] = bool(capped)
+    stats["netplay_desync_likely"] = False
     if m.end_reason == 0:
         reasons.append(Reason("aborted", "note",
                               "match ended by abort/reset" +
@@ -893,6 +1290,64 @@ def analyze_match(m, exp=None, is_last=False, humans=None, opening_sds=None,
                                   "before (they stopped reacting to each other?)" % (ratio, cut), cut))
 
     reasons.extend(check_expectations(m, exp))
+
+    # -- interaction coherence (Phase C)
+    coh = analyze_coherence(m, ports, excused_deaths=excused_deaths)
+    stats.update(coh)
+    cp = coh["cusum_peak"]
+    tail_aimed = coh["tail_aimed_attack_rate"]
+    far_whiff = coh["far_whiff_rate"]
+    first_inc = coh["first_incoherent_frame"]
+    strong_tail_bad = (
+        (tail_aimed is not None and tail_aimed <= COHERENCE_TAIL_AIMED_MAX)
+        or (far_whiff is not None and far_whiff >= COHERENCE_FAR_WHIFF_MIN)
+    )
+    if cp >= COHERENCE_CUSUM_DESYNC or (cp >= COHERENCE_CUSUM_SUSPECT and strong_tail_bad):
+        reasons.append(Reason(
+            "incoherent_play", LEVEL_DESYNC,
+            "sustained incoherent interaction (cusum=%.1f, aimed=%s, far_whiff=%s, tail_aimed=%s)"
+            % (cp, coh["aimed_attack_rate"], far_whiff, tail_aimed),
+            first_inc if first_inc is not None else 0,
+        ))
+    elif cp >= COHERENCE_CUSUM_SUSPECT:
+        reasons.append(Reason(
+            "incoherent_play", LEVEL_SUSPECT,
+            "incoherent interaction tail (cusum=%.1f, aimed=%s, far_whiff=%s)"
+            % (cp, coh["aimed_attack_rate"], far_whiff),
+            first_inc if first_inc is not None else 0,
+        ))
+
+    # -- genuine netplay desync tail (0019 + 0021 #5)
+    # Only classify an EOF-cut final match as netplay_desync_likely when it is a
+    # genuine krec EOF (never a VI cap or timeout), has no frame-0 impossible state,
+    # and played coherently for a meaningful stretch before desyncing or ending.
+    _FRAME0_IMPOSSIBLE = frozenset((
+        "bad_character", "character_mismatch", "bad_stage", "few_players", "no_inputs",
+    ))
+    has_frame0_err = any(
+        r.code in _FRAME0_IMPOSSIBLE or r.code.startswith("expect_")
+        for r in reasons
+    )
+    coherent_opening = (
+        L >= NETPLAY_MIN_FRAMES
+        and hit_clusters >= 2
+        and (first_inc is None or first_inc >= NETPLAY_MIN_COHERENT_FRAME)
+        and (coh["opening_aimed_rate"] is None or coh["opening_aimed_rate"] >= 0.55)
+    )
+    netplay_tail = bool(
+        is_last and not capped and m.end_reason == 0 and expected_mode == "eof"
+        and not has_cpu and not has_frame0_err and coherent_opening
+    )
+    stats["netplay_desync_likely"] = netplay_tail
+    if netplay_tail:
+        reasons.append(Reason(
+            "netplay_desync_likely", LEVEL_SUSPECT,
+            "final match ran in sync then cut off at krec EOF with no ending or pause-quit "
+            "(likely genuine netplay desync%s)"
+            % (", incoherent from f%d" % first_inc if first_inc is not None else ""),
+            first_inc if first_inc is not None else L,
+        ))
+
     return reasons, stats
 
 

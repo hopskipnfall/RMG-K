@@ -15,6 +15,7 @@ RESIM_DIR = os.path.join(REPO, "Tools", "rmgr-resim")
 sys.path.insert(0, HERE)
 sys.path.insert(0, RESIM_DIR)
 
+import check  # noqa: E402
 import rewind  # noqa: E402
 import rmgr  # noqa: E402
 import rmgr_write  # noqa: E402
@@ -276,6 +277,134 @@ class RmgrWriterRoundTripTests(unittest.TestCase):
         self.assertEqual(m.placements, [1, -1, -1, -1])
         self.assertEqual(len(m.states[0]), 6)
         self.assertEqual(m.rng_seeds[0], (0, 1000))
+
+    def test_build_manifest_marks_truncated_session_needs_review(self):
+        # 0021 #1: even if all recorded matches are "ok", a session stopped early
+        # (non-eof stop_reason or low krec_coverage) must be marked truncated & needs_review.
+        m_ok = {
+            "match": 1, "file": "s-1.rmgr", "frames": 6000, "expected_frames": 6000,
+            "expected_mode": "quiet", "verdict": "ok", "score": 0, "reasons": [],
+            "chosen_rewind": 0, "chosen_poll_shift": 0, "chosen_seed": 1,
+            "saw_0x18": False, "skipped_0x18": False, "has_cpu": False,
+            "netplay_desync_likely": False, "capped": False, "skipped": None,
+            "needs_review": False, "opening_sds": None, "diverge_frame": None,
+            "stats": {"frames": 6000, "characters": [1, 9, None, None], "stage": 6, "placements": [2, -1, -1, -1]},
+            "candidates": [],
+        }
+        man_trunc = rewind.build_manifest(
+            "sess", "/tmp/sess.krec", 2, "file", (0, -1), [m_ok],
+            session_frames=100000, stop_reason="no_match_opened", last_rr_idx=7000,
+        )
+        self.assertTrue(man_trunc["truncated"])
+        self.assertTrue(man_trunc["needs_review"])
+        self.assertEqual(man_trunc["status"], "needs_review")
+        self.assertEqual(man_trunc["stop_reason"], "no_match_opened")
+        self.assertAlmostEqual(man_trunc["krec_coverage"], 0.07, places=3)
+
+        # Genuine EOF with full coverage stays clean
+        man_eof = rewind.build_manifest(
+            "sess", "/tmp/sess.krec", 2, "file", (0, -1), [m_ok],
+            session_frames=10000, stop_reason="eof", last_rr_idx=9950,
+        )
+        self.assertFalse(man_eof["truncated"])
+        self.assertFalse(man_eof["needs_review"])
+        self.assertEqual(man_eof["status"], "clean")
+
+    def test_netplay_desync_likely_requires_coherent_opening_and_never_capped(self):
+        # 0019 + 0021 #5: build a synthetic match with coherent opening (f0..f600)
+        # followed by far-whiff incoherence (f600..f1200), ending by abort at EOF.
+        m = rmgr.Match()
+        m.header.version = 6
+        m.header.game_family = "smash64"
+        m.header.good_name = "Smash (J)"
+        m.slot_types = [0, 0, 2, 2]
+        m.settings = {
+            "stage": 6, "game_type": 2, "stock_setting": 3, "time_limit": 0,
+            "damage_ratio": 100, "item_frequency": 0, "teams": 0, "handicap_mode": 0,
+            "characters": [1, 9, 0, 0], "port_team": [0, 1, 2, 3],
+        }
+        m.final_frame = 1200
+        m.end_reason = 0
+        m.placements = [3, 3, -1, -1]
+        for f in range(1200):
+            in_open = f < 600
+            p0_x = -200.0 if in_open else -2000.0
+            p1_x = 200.0 if in_open else 2000.0
+            # Aimed hits in opening; far whiffs after f600
+            p0_act = 0x0BE if (f % 40 == 5) else 0x00A
+            p1_act = 0x028 if (in_open and f % 40 == 8) else 0x00A
+            p1_dmg = (f // 40) * 10 if in_open else 150
+            m.inputs[0].append((f, 0x8000 if (f % 40 == 5) else 0, 40, 0))
+            m.inputs[1].append((f, 0, -40, 0))
+            for p, ch, act, x, face, dmg in (
+                (0, 1, p0_act, p0_x, 1, 0),
+                (1, 9, p1_act, p1_x, -1, p1_dmg),
+            ):
+                st = m.states[p]
+                st.frame.append(f); st.char.append(ch); st.action.append(act)
+                st.x.append(x); st.y.append(0.0); st.facing.append(face)
+                st.vx.append(0.0); st.vy.append(0.0); st.damage.append(dmg)
+                st.stocks.append(3); st.jumps.append(2); st.grounded.append(1)
+                st.hurtbox.append(0); st.hitstun.append(10 if act == 0x028 else 0)
+                st.action_frame.append(0 if act == 0x0BE else 1); st.combo_hits.append(0)
+                st.shield.append(55); st.special_hit.append(0)
+
+        rs_eof, st_eof = check.analyze_match(m, is_last=True, expected_mode="eof", capped=False)
+        self.assertTrue(st_eof["netplay_desync_likely"])
+        self.assertIsNotNone(st_eof["first_incoherent_frame"])
+        self.assertGreaterEqual(st_eof["first_incoherent_frame"], 600)
+        self.assertTrue(any(r.code == "incoherent_play" for r in rs_eof))
+        self.assertTrue(any(r.code == "netplay_desync_likely" for r in rs_eof))
+
+        # Capped match must NEVER be marked netplay_desync_likely
+        rs_cap, st_cap = check.analyze_match(m, is_last=True, expected_mode="eof", capped=True)
+        self.assertFalse(st_cap["netplay_desync_likely"])
+        self.assertFalse(any(r.code == "netplay_desync_likely" for r in rs_cap))
+
+        # select_candidate must NOT clear needs_review if capped=True even with skipped_reason
+        cand_cap = {
+            "rewind": 0, "poll_shift": 0, "seed": 1, "verdict": "desync", "score": 3,
+            "frames": 1200, "length_diff": 0, "reasons": [], "stats": st_cap,
+            "is_last": False, "capped": True,
+        }
+        _, needs_rev_cap = rewind.select_candidate([cand_cap], skipped_reason="netplay_desync_likely")
+        self.assertTrue(needs_rev_cap)
+
+        cand_eof = {
+            "rewind": 0, "poll_shift": 0, "seed": 1, "verdict": "desync", "score": 4,
+            "frames": 1200, "length_diff": 0, "reasons": [], "stats": st_eof,
+            "is_last": True, "capped": False,
+        }
+        _, needs_rev_eof = rewind.select_candidate([cand_eof], skipped_reason="netplay_desync_likely")
+        self.assertFalse(needs_rev_eof)
+
+    def test_select_candidate_prefers_more_coherent_fallback(self):
+        # Phase C: among two equally-scored desync candidates, prefer the one that stays coherent longer
+        c_early_bad = {
+            "rewind": 0, "poll_shift": 0, "seed": 1, "verdict": "desync", "score": 3,
+            "frames": 5000, "length_diff": 200, "reasons": [], "is_last": False,
+            "stats": {"cusum_peak": 25.0, "first_incoherent_frame": 300, "aimed_attack_rate": 0.4},
+        }
+        c_late_bad = {
+            "rewind": -1, "poll_shift": 0, "seed": 2, "verdict": "desync", "score": 3,
+            "frames": 5000, "length_diff": 200, "reasons": [], "is_last": False,
+            "stats": {"cusum_peak": 12.0, "first_incoherent_frame": 3500, "aimed_attack_rate": 0.8},
+        }
+        chosen, needs_rev = rewind.select_candidate([c_early_bad, c_late_bad])
+        self.assertEqual(chosen["rewind"], -1)
+        self.assertTrue(needs_rev)
+
+    def test_run_in_process_group_kills_child_tree_on_timeout(self):
+        # 0021 #2: verify start_new_session + killpg terminates grandchildren cleanly
+        import subprocess
+        with self.assertRaises(subprocess.TimeoutExpired):
+            rewind._run_in_process_group(
+                [sys.executable, "-c",
+                 "import subprocess, sys, time; "
+                 "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                 "time.sleep(60)"],
+                timeout_sec=0.3,
+            )
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import csv
 import datetime
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -96,7 +97,9 @@ def write_summaries(out_dir, total_vanilla, skipped_list):
     fieldnames = [
         "session", "match", "players", "user_port", "characters", "stage",
         "frames", "expected_frames", "chosen_rewind", "chosen_poll_shift",
-        "verdict", "needs_review", "opening_sds", "skipped_0x18", "skipped",
+        "verdict", "needs_review", "netplay_desync_likely", "first_incoherent_frame",
+        "capped", "opening_sds", "skipped_0x18", "skipped",
+        "stop_reason", "krec_coverage", "truncated",
     ]
     rows = []
     by_pos = collections.defaultdict(lambda: [0, 0, 0])  # [total, clean, cpu_skip]
@@ -104,9 +107,11 @@ def write_summaries(out_dir, total_vanilla, skipped_list):
     clean_matches = 0
     review_matches = 0
     cpu_skipped_matches = 0
+    netplay_tail_matches = 0
     no_match_sessions = 0
     clean_sessions = 0
     review_sessions = 0
+    truncated_sessions = 0
     skip18_sessions = 0
     m1_search_fixed = 0
     twelve_char_sessions = 0
@@ -115,6 +120,9 @@ def write_summaries(out_dir, total_vanilla, skipped_list):
     for man in manifests:
         sess = man.get("session", "")
         st = man.get("status", "")
+        is_trunc = bool(man.get("truncated"))
+        if is_trunc:
+            truncated_sessions += 1
         if st == "no_matches":
             no_match_sessions += 1
         elif st == "clean":
@@ -130,30 +138,40 @@ def write_summaries(out_dir, total_vanilla, skipped_list):
 
         pl_str = _format_players(man)
         uport = (man.get("players") or {}).get("user_port")
+        stop_reason = man.get("stop_reason") or ""
+        krec_cov = man.get("krec_coverage")
         ms = man.get("matches") or []
         first_bad_idx = None
         first_bad_reason = None
         for m in ms:
-            total_matches += 1
             pos = m.get("match", 0)
             pos_key = pos if pos <= 5 else 6  # 6 -> "M6+"
-            by_pos[pos_key][0] += 1
+            # Trust ONLY verified netplay_desync_likely (genuine EOF, not capped, coherent opening).
+            is_np_tail = bool(
+                (m.get("netplay_desync_likely") or m.get("skipped") == "netplay_desync_likely")
+                and not m.get("capped")
+            )
             is_cpu_skip = (m.get("skipped") == "cpu")
-            if is_cpu_skip:
-                cpu_skipped_matches += 1
-                by_pos[pos_key][2] += 1
-            if m.get("needs_review"):
-                review_matches += 1
-                if first_bad_idx is None:
-                    first_bad_idx = pos
-                    if m.get("skipped"):
-                        first_bad_reason = "skipped:%s" % m["skipped"]
-                    else:
-                        rc = [r["code"] for r in m.get("reasons") or []]
-                        first_bad_reason = ",".join(rc) if rc else m.get("verdict", "review")
-            elif m.get("verdict") == "ok":
-                clean_matches += 1
-                by_pos[pos_key][1] += 1
+            if is_np_tail:
+                netplay_tail_matches += 1
+            else:
+                total_matches += 1
+                by_pos[pos_key][0] += 1
+                if is_cpu_skip:
+                    cpu_skipped_matches += 1
+                    by_pos[pos_key][2] += 1
+                if m.get("needs_review"):
+                    review_matches += 1
+                    if first_bad_idx is None:
+                        first_bad_idx = pos
+                        if m.get("skipped"):
+                            first_bad_reason = "skipped:%s" % m["skipped"]
+                        else:
+                            rc = [r["code"] for r in m.get("reasons") or []]
+                            first_bad_reason = ",".join(rc) if rc else m.get("verdict", "review")
+                elif m.get("verdict") == "ok":
+                    clean_matches += 1
+                    by_pos[pos_key][1] += 1
 
             osd = m.get("opening_sds")
             osd_str = ""
@@ -162,6 +180,7 @@ def write_summaries(out_dir, total_vanilla, skipped_list):
                                           "/".join(str(x) for x in osd["frames"]))
             chars = m.get("characters")
             chars_str = "" if chars is None else ",".join("-" if c is None else str(c) for c in chars)
+            fic = m.get("first_incoherent_frame")
             rows.append({
                 "session": sess,
                 "match": pos,
@@ -174,15 +193,24 @@ def write_summaries(out_dir, total_vanilla, skipped_list):
                 "chosen_rewind": m.get("chosen_rewind", 0),
                 "chosen_poll_shift": m.get("chosen_poll_shift", 0),
                 "verdict": m.get("verdict", ""),
-                "needs_review": m.get("needs_review", False),
+                "needs_review": False if is_np_tail else m.get("needs_review", False),
+                "netplay_desync_likely": is_np_tail,
+                "first_incoherent_frame": "" if fic is None else fic,
+                "capped": bool(m.get("capped")),
                 "opening_sds": osd_str,
                 "skipped_0x18": m.get("skipped_0x18", False),
                 "skipped": m.get("skipped") or "",
+                "stop_reason": stop_reason,
+                "krec_coverage": "" if krec_cov is None else krec_cov,
+                "truncated": is_trunc,
             })
 
         if first_bad_idx is not None:
             unlock = sum(1 for m in ms if m.get("match", 0) >= first_bad_idx and m.get("needs_review"))
             review_queue.append((unlock, len(ms), sess, first_bad_idx, first_bad_reason, pl_str))
+        elif is_trunc:
+            cov_s = "%.1f%%" % (100.0 * krec_cov) if krec_cov is not None else "n/a"
+            review_queue.append((1, len(ms), sess, len(ms) + 1, "truncated:%s (cov=%s)" % (stop_reason or "unknown", cov_s), pl_str))
 
     with open(csv_path + ".tmp", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fieldnames)
@@ -206,15 +234,17 @@ def write_summaries(out_dir, total_vanilla, skipped_list):
         "",
         "- Vanilla J sessions completed: **%d / %d**" % (len(manifests), total_vanilla),
         "  - Clean sessions: **%d**" % clean_sessions,
-        "  - Needs-review sessions: **%d** (including `%d` skip-0x18 sessions)" % (review_sessions, skip18_sessions),
+        "  - Needs-review sessions: **%d** (including `%d` truncated, `%d` skip-0x18)" % (
+            review_sessions, truncated_sessions, skip18_sessions),
         "  - No-match sessions: **%d**" % no_match_sessions,
         "  - Sessions rescued by M1 CF/cheat search: **%d**" % m1_search_fixed,
         "  - Sessions with detected 12-character battle opening SDs: **%d**" % twelve_char_sessions,
-        "- Total matches recorded: **%d**" % total_matches,
+        "- Total matches recorded (excl. likely netplay-desync tails): **%d**" % total_matches,
         "  - Clean matches: **%d** (%.1f%%)" % (
             clean_matches, (100.0 * clean_matches / total_matches) if total_matches else 0.0),
         "  - Needs-review matches: **%d** (of which **%d** are `skipped: \"cpu\"`)" % (
             review_matches, cpu_skipped_matches),
+        "  - Likely genuine netplay desyncs (EOF-cut final matches, excluded above): **%d**" % netplay_tail_matches,
         "- Skipped source files: **%d** (%s)" % (
             len(skipped_list),
             ", ".join("%s: %d" % (k, v) for k, v in skip_counts.most_common()) or "none"),
@@ -344,20 +374,33 @@ def main(argv=None):
             "--timeout", str(t_limit),
         ]
         try:
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               timeout=t_limit + 60)
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            try:
+                stdout_b, _ = proc.communicate(timeout=t_limit + 60)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    proc.wait()
+                raise
             dt = time.time() - t0
-            raw_out = p.stdout.decode("utf-8", "replace")
+            raw_out = stdout_b.decode("utf-8", "replace")
             out = [ln for ln in raw_out.strip().splitlines() if ln.strip()]
             first = out[0] if out else "(no output)"
             last = out[-1] if out else "(no output)"
-            if p.returncode != 0:
+            if proc.returncode != 0:
                 os.makedirs(s_out, exist_ok=True)
                 with open(os.path.join(s_out, "error.log"), "w", encoding="utf-8") as ef:
                     ef.write(raw_out)
                 with log_lock:
                     err_count[0] += 1
-                log("FAIL %s (%.1fs, n_in=%d, rc=%d): %s" % (sess, dt, n_in, p.returncode, last))
+                log("FAIL %s (%.1fs, n_in=%d, rc=%d): %s" % (sess, dt, n_in, proc.returncode, last))
                 return False
             with log_lock:
                 done_count[0] += 1
