@@ -15,24 +15,27 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <string_view>
 
 namespace rmgk::replay
 {
-// Result of PublishFile(): either the published destination path or an error reason.
+// Outcome of PublishFile(): on success, path holds the published destination and error is empty
+// (warning may carry a non-fatal post-publish notice, e.g. a failed temp unlink or dir sync).
 struct PublishResult
 {
     std::optional<std::filesystem::path> path;
     std::string error;
+    std::string warning;
 };
 
-// Writes head followed by optional body to a unique temporary file in dir,
-// fsyncs/flushes and checks close, and publishes it at dir/<stem><ext>
-// (retrying -2, -3, ... on collision) without ever overwriting an existing file.
+// Publishes head followed by optional body at dir/<stem><ext> (or -2, -3, ... on collision)
+// via a unique synced temporary file so readers never observe half-written files and concurrent
+// writers never overwrite existing recordings. Takes stem and ext as filesystem::path so native
+// Unicode paths on Windows do not round-trip through narrow strings.
+// Known limit: Windows paths exceeding MAX_PATH without the \\?\ prefix are not supported.
 PublishResult PublishFile(
     const std::filesystem::path& dir,
-    std::string_view stem,
-    std::string_view ext,
+    const std::filesystem::path& stem,
+    const std::filesystem::path& ext,
     std::span<const std::uint8_t> head,
     std::span<const std::uint8_t> body = {});
 } // namespace rmgk::replay
