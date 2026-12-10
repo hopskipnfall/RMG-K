@@ -257,7 +257,8 @@ void SetupBasicMatchRdram(const RegionFixtureAddrs& r)
 struct ParsedRemixChunk
 {
     uint8_t  kind;
-    uint8_t  reserved[3];
+    uint8_t  captureSource;
+    uint8_t  reserved[2];
     uint32_t totalCount;
     uint32_t offset;
     uint32_t data[64];
@@ -343,8 +344,9 @@ ParsedRmgr ParseRmgr(const std::filesystem::path& path)
         {
             CHECK(sz == 268);
             ParsedRemixChunk c{};
-            c.kind = p[0x00];
-            std::memcpy(c.reserved, p + 0x01, 3);
+            c.kind          = p[0x00];
+            c.captureSource = p[0x01];
+            std::memcpy(c.reserved, p + 0x02, 2);
             c.totalCount = ReadLE<uint32_t>(p + 0x04);
             c.offset     = ReadLE<uint32_t>(p + 0x08);
             std::memcpy(c.data, p + 0x0C, sizeof(c.data));
@@ -363,7 +365,9 @@ ParsedRmgr ParseRmgr(const std::filesystem::path& path)
     return out;
 }
 
-std::map<uint8_t, std::vector<uint32_t>> ReconstructRemixSettings(const std::vector<ParsedRemixChunk>& chunks)
+std::map<uint8_t, std::vector<uint32_t>> ReconstructRemixSettings(
+    const std::vector<ParsedRemixChunk>& chunks,
+    uint8_t expectedCaptureSource = 0)
 {
     std::map<uint8_t, std::vector<uint32_t>> out;
     std::map<uint8_t, uint32_t> chunkCount;
@@ -371,7 +375,8 @@ std::map<uint8_t, std::vector<uint32_t>> ReconstructRemixSettings(const std::vec
 
     for (const auto& c : chunks)
     {
-        CHECK(c.reserved[0] == 0 && c.reserved[1] == 0 && c.reserved[2] == 0);
+        CHECK(c.captureSource == expectedCaptureSource);
+        CHECK(c.reserved[0] == 0 && c.reserved[1] == 0);
         CHECK((c.offset % 64u) == 0u);
         const uint32_t idx = chunkCount[c.kind];
         CHECK(c.offset == idx * 64u);
@@ -749,7 +754,7 @@ int main(void)
         const ParsedRmgr rmNo = ParseRmgr(tmpDir / "remix_noswitch-1.rmgr");
         CHECK(rmNo.sceneSeedValid == 0);
         CHECK(rmNo.sceneFrameCounter == 0u);
-        const auto recNo = ReconstructRemixSettings(rmNo.remixChunks);
+        const auto recNo = ReconstructRemixSettings(rmNo.remixChunks, /*expectedCaptureSource=*/1);
         CHECK(recNo.at(2)[0] == 0x00F7u && recNo.at(2)[10] == 0x03u);
 
         // Rollback across the 0x16 screen switch

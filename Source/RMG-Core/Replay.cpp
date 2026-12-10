@@ -329,15 +329,17 @@ constexpr size_t kRemixSettingsChunkElements = 64;
 // docs/RMGR_SPEC.md section 5.8.
 struct RemixSettingsEvent
 {
-    uint8_t  kind;                               // 0x00: 0 = Toggles.asm, 1 = CSS Panel Menu, 2 = scalar mode globals
-    uint8_t  reserved[3];                        // 0x01: always zero
+    uint8_t  kind;                               // 0x00: 0 = Toggles.asm, 1 = VS CSS debug menu, 2 = scalar mode globals
+    uint8_t  captureSource;                      // 0x01: 0 = 0x16 screen switch, 1 = file-open fallback (no switch seen)
+    uint8_t  reserved[2];                        // 0x02: always zero
     uint32_t totalCount;                         // 0x04: total u32 elements in this kind
     uint32_t offset;                             // 0x08: first element index in this chunk (multiple of 64)
     uint32_t data[kRemixSettingsChunkElements];  // 0x0C: chunk values; elements past totalCount are zero
 };
 static_assert(sizeof(RemixSettingsEvent) == 268, "RemixSettingsEvent must be 268 bytes");
 static_assert(offsetof(RemixSettingsEvent, kind) == 0x00, "RemixSettingsEvent::kind must be at 0x00");
-static_assert(offsetof(RemixSettingsEvent, reserved) == 0x01, "RemixSettingsEvent::reserved must be at 0x01");
+static_assert(offsetof(RemixSettingsEvent, captureSource) == 0x01, "RemixSettingsEvent::captureSource must be at 0x01");
+static_assert(offsetof(RemixSettingsEvent, reserved) == 0x02, "RemixSettingsEvent::reserved must be at 0x02");
 static_assert(offsetof(RemixSettingsEvent, totalCount) == 0x04, "RemixSettingsEvent::totalCount must be at 0x04");
 static_assert(offsetof(RemixSettingsEvent, offset) == 0x08, "RemixSettingsEvent::offset must be at 0x08");
 static_assert(offsetof(RemixSettingsEvent, data) == 0x0C, "RemixSettingsEvent::data must be at 0x0C");
@@ -1097,14 +1099,15 @@ std::string BuildFileName(time_t now, const std::array<std::string, 4>& playerNa
 
 // Writes one chunked RemixSettings (0x0F) group for `kind`, 64 u32 elements
 // per chunk in ascending offset order (or one all-zero chunk if count == 0).
-void WriteRemixSettingsKind(uint8_t kind, const uint32_t* values, size_t count)
+void WriteRemixSettingsKind(uint8_t kind, uint8_t captureSource, const uint32_t* values, size_t count)
 {
     if (count == 0)
     {
         RemixSettingsEvent emptyEvent{};
-        emptyEvent.kind       = kind;
-        emptyEvent.totalCount = 0;
-        emptyEvent.offset     = 0;
+        emptyEvent.kind          = kind;
+        emptyEvent.captureSource = captureSource;
+        emptyEvent.totalCount    = 0;
+        emptyEvent.offset        = 0;
         WriteEvent(EventCode::RemixSettings, emptyEvent);
         return;
     }
@@ -1113,9 +1116,10 @@ void WriteRemixSettingsKind(uint8_t kind, const uint32_t* values, size_t count)
     for (size_t offset = 0; offset < count; offset += kRemixSettingsChunkElements)
     {
         RemixSettingsEvent chunkEvent{};
-        chunkEvent.kind       = kind;
-        chunkEvent.totalCount = totalCount;
-        chunkEvent.offset     = static_cast<uint32_t>(offset);
+        chunkEvent.kind          = kind;
+        chunkEvent.captureSource = captureSource;
+        chunkEvent.totalCount    = totalCount;
+        chunkEvent.offset        = static_cast<uint32_t>(offset);
         const size_t chunkLen = std::min<size_t>(kRemixSettingsChunkElements, count - offset);
         std::memcpy(chunkEvent.data, values + offset, chunkLen * sizeof(uint32_t));
         WriteEvent(EventCode::RemixSettings, chunkEvent);
@@ -1470,24 +1474,24 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
         {
             if (pendingRemix)
             {
-                WriteRemixSettingsKind(0, pendingRemix->toggles.data(), pendingRemix->toggles.size());
-                WriteRemixSettingsKind(1, pendingRemix->cssPanel.data(), pendingRemix->cssPanel.size());
-                WriteRemixSettingsKind(2, pendingRemix->modeGlobals.data(), pendingRemix->modeGlobals.size());
+                WriteRemixSettingsKind(0, /*captureSource=*/0, pendingRemix->toggles.data(), pendingRemix->toggles.size());
+                WriteRemixSettingsKind(1, /*captureSource=*/0, pendingRemix->cssPanel.data(), pendingRemix->cssPanel.size());
+                WriteRemixSettingsKind(2, /*captureSource=*/0, pendingRemix->modeGlobals.data(), pendingRemix->modeGlobals.size());
             }
             else
             {
                 // No 0x16 screen switch observed (e.g. Salty Runback or mid-match state load):
-                // fall back to reading live memory at file open.
+                // fall back to reading live memory at file open (captureSource = 1).
                 const std::vector<uint32_t> toggles = ReplayMemory::ReadRemixTogglesList();
-                WriteRemixSettingsKind(0, toggles.data(), toggles.size());
+                WriteRemixSettingsKind(0, /*captureSource=*/1, toggles.data(), toggles.size());
 
                 const std::array<uint32_t, ReplayMemory::kRemixCssPanelElementCount> cssPanel =
                     ReplayMemory::ReadRemixCssPanelSettings();
-                WriteRemixSettingsKind(1, cssPanel.data(), cssPanel.size());
+                WriteRemixSettingsKind(1, /*captureSource=*/1, cssPanel.data(), cssPanel.size());
 
                 const std::array<uint32_t, ReplayMemory::kRemixModeGlobalCount> modeGlobals =
                     ReplayMemory::ReadRemixModeGlobals();
-                WriteRemixSettingsKind(2, modeGlobals.data(), modeGlobals.size());
+                WriteRemixSettingsKind(2, /*captureSource=*/1, modeGlobals.data(), modeGlobals.size());
             }
         }
     }
