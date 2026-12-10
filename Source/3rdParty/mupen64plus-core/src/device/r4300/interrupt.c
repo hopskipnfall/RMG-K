@@ -725,8 +725,10 @@ void gen_interrupt(struct r4300_core* r4300)
          * return, so the CPU re-dispatches cleanly from the restored PC. */
         if (savestates_has_pending_rollback_load())
         {
+            int ret;
             DebugMessage(M64MSG_INFO, "RMGK-DEFER: deferred rollback load drained");
-            savestates_run_pending_rollback_load();
+            ret = savestates_run_pending_rollback_load();
+            StateChanged(M64CORE_STATE_LOADCOMPLETE, ret);
             return;
         }
 

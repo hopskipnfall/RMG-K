@@ -16,6 +16,7 @@
 #include "Library.hpp"
 #include "RomSettings.hpp"
 #include "Cheats.hpp"
+#include "NetplaySave.hpp"
 #include "Version.hpp"
 #include "m64p/Api.hpp"
 #ifdef RMGK_HAVE_P2P_TRANSPORT
@@ -26,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -94,9 +96,10 @@ enum class EventCode : uint8_t
     // Core (always present, any recognized-or-not N64 ROM):
     MatchStart = 0x02,
     InputFrame = 0x03,
-    MatchEnd   = 0x05,
+    MatchEnd        = 0x05,
     SessionSettings = 0x0A,
     CheatCode       = 0x0B,
+    SaveData        = 0x0E,
     // smash64 game-family extension (present only when gameFamily ==
     // "smash64" - see IsSmash64() below):
     StateFrame        = 0x04,
@@ -162,7 +165,7 @@ struct SessionSettingsEvent
     uint8_t  expansionPak;        // 1 = 4MB expansion pak installed, 0 = disabled
     uint8_t  saveType;            // m64p_rom_save_type: 0 EEPROM 4K, 1 EEPROM 16K, 2 SRAM, 3 FlashRAM, 4 Controller Pak, 5 none
     uint8_t  randomizeInterrupt;  // 1 = the core randomized interrupt timing
-    uint8_t  saveLoadingDisabled; // 1 = the session started from blank saves
+    uint8_t  saveSource;          // 0 = own save files, 1 = blank, 2 = session-supplied save, 3 = emulator state
 };
 static_assert(sizeof(SessionSettingsEvent) == 16, "SessionSettingsEvent must be 16 bytes");
 static_assert(offsetof(SessionSettingsEvent, countPerOp) == 0x00, "SessionSettingsEvent::countPerOp must be at 0x00");
@@ -171,7 +174,7 @@ static_assert(offsetof(SessionSettingsEvent, siDmaDuration) == 0x08, "SessionSet
 static_assert(offsetof(SessionSettingsEvent, expansionPak) == 0x0C, "SessionSettingsEvent::expansionPak must be at 0x0C");
 static_assert(offsetof(SessionSettingsEvent, saveType) == 0x0D, "SessionSettingsEvent::saveType must be at 0x0D");
 static_assert(offsetof(SessionSettingsEvent, randomizeInterrupt) == 0x0E, "SessionSettingsEvent::randomizeInterrupt must be at 0x0E");
-static_assert(offsetof(SessionSettingsEvent, saveLoadingDisabled) == 0x0F, "SessionSettingsEvent::saveLoadingDisabled must be at 0x0F");
+static_assert(offsetof(SessionSettingsEvent, saveSource) == 0x0F, "SessionSettingsEvent::saveSource must be at 0x0F");
 
 // Core event, code 0x0B. One GameShark code of the cheats in effect, from
 // `frame` on. docs/RMGR_SPEC.md section 4.5.
@@ -189,6 +192,27 @@ static_assert(offsetof(CheatCodeEvent, address) == 0x06, "CheatCodeEvent::addres
 static_assert(offsetof(CheatCodeEvent, value) == 0x0A, "CheatCodeEvent::value must be at 0x0A");
 
 constexpr uint16_t kCheatIndexNone = 0xFFFF;
+
+constexpr size_t kSaveDataChunkSize = 256;
+
+// Core event, code 0x0E. One 256-byte chunk of one save memory kind in effect
+// from `frame` on. docs/RMGR_SPEC.md section 4.6.
+struct SaveDataEvent
+{
+    int32_t  frame;                  // 0x00 first frame these contents apply from; 0 at match start
+    uint8_t  kind;                   // 0x04 0 EEPROM, 1 SRAM, 2 FlashRAM, 3-6 Controller Pak 1-4
+    uint8_t  reserved[3];            // 0x05 always zero
+    uint32_t totalSize;              // 0x08 total byte size of this kind's contents
+    uint32_t offset;                 // 0x0C chunk offset in bytes, multiple of 256
+    uint8_t  data[kSaveDataChunkSize]; // 0x10 chunk bytes; bytes past totalSize are zero
+};
+static_assert(sizeof(SaveDataEvent) == 272, "SaveDataEvent must be 272 bytes");
+static_assert(offsetof(SaveDataEvent, frame) == 0x00, "SaveDataEvent::frame must be at 0x00");
+static_assert(offsetof(SaveDataEvent, kind) == 0x04, "SaveDataEvent::kind must be at 0x04");
+static_assert(offsetof(SaveDataEvent, reserved) == 0x05, "SaveDataEvent::reserved must be at 0x05");
+static_assert(offsetof(SaveDataEvent, totalSize) == 0x08, "SaveDataEvent::totalSize must be at 0x08");
+static_assert(offsetof(SaveDataEvent, offset) == 0x0C, "SaveDataEvent::offset must be at 0x0C");
+static_assert(offsetof(SaveDataEvent, data) == 0x10, "SaveDataEvent::data must be at 0x10");
 
 // smash64 extension event, code 0x08. Written exactly once, after
 // MatchStart (and the SessionSettings/CheatCode events that follow it) - the game-family-specific counterpart split out of what
@@ -568,6 +592,13 @@ bool                          s_HasRecordedAtBaseOverride = false;
 uint64_t                      s_RecordedAtBaseEpochSeconds = 0;
 Replay::FrameIndexProvider    s_RecordedAtFrameIndexProvider = nullptr;
 
+// Set by MarkLoadedFromState() when this emulation session loaded an external
+// emulator state that replaced cartridge save memory (rollback late join or
+// spectate keyframe; regular mupen64plus disk savestates do not carry
+// EEPROM/SRAM/FlashRAM contents). Cleared on OnEmulationStart() and
+// OnEmulationStop().
+bool                          s_LoadedFromEmulatorState = false;
+
 // Supported smash64 builds, keyed by mupen64plus-core's ROM database GoodName
 // (Source/3rdParty/mupen64plus-core/data/mupen64plus.ini, resolved by MD5
 // first and CRC fallback in rom.c). Never invent custom goodName strings:
@@ -793,8 +824,8 @@ size_t WriteEvent(EventCode code, const T& payload)
 // The Event Payloads event (0x01) is always first: it declares the exact
 // payload size of every other event code THIS file uses, so a parser
 // reading an unfamiliar/old-version file can skip unknown or resized events
-// instead of breaking. Declares only the 5 core codes for a core-only
-// (unrecognized game) recording; declares all 12 for a smash64 recording
+// instead of breaking. Declares only the 6 core codes for a core-only
+// (unrecognized game) recording; declares all 13 for a smash64 recording
 // (including PauseFrame even when no pauses occur) - see docs/RMGR_SPEC.md
 // section 5.0.
 void WriteEventPayloadsEvent(bool familyRecognized)
@@ -808,11 +839,12 @@ void WriteEventPayloadsEvent(bool familyRecognized)
         {EventCode::MatchStart, static_cast<uint16_t>(sizeof(MatchStartEvent))},
         {EventCode::InputFrame, static_cast<uint16_t>(sizeof(InputFrameEvent))},
         {EventCode::MatchEnd,   static_cast<uint16_t>(sizeof(MatchEndEvent))},
-        // Always declared, even when no cheats are active: a file that
-        // declares CheatCode but holds none means "no cheats", while one
-        // that doesn't declare it predates cheat recording (unknown).
+        // Always declared, even when no cheats or save data are written: a
+        // file that declares CheatCode/SaveData tells a reader the writer
+        // supports those events, while absence means the file predates them.
         {EventCode::SessionSettings, static_cast<uint16_t>(sizeof(SessionSettingsEvent))},
         {EventCode::CheatCode,       static_cast<uint16_t>(sizeof(CheatCodeEvent))},
+        {EventCode::SaveData,        static_cast<uint16_t>(sizeof(SaveDataEvent))},
     };
     static constexpr EventSize kSmash64Sizes[] = {
         {EventCode::StateFrame,        static_cast<uint16_t>(sizeof(StateFrameEvent))},
@@ -909,7 +941,27 @@ SessionSettingsEvent ReadSessionSettings(const CoreRomSettings& romSettings)
 
     settings.saveType = static_cast<uint8_t>(romSettings.SaveType);
     settings.randomizeInterrupt = CoreSettingsGetBoolValue(SettingsID::Core_RandomizeInterrupt) ? 1 : 0;
-    settings.saveLoadingDisabled = CoreSettingsGetBoolValue(SettingsID::Core_DisableSaveFileLoading) ? 1 : 0;
+    if (settings.saveType == 5)
+    {
+        // docs/RMGR_SPEC.md section 4.4: write 1 when the ROM has no save.
+        settings.saveSource = 1;
+    }
+    else if (s_LoadedFromEmulatorState)
+    {
+        settings.saveSource = 3;
+    }
+    else
+    {
+        const int coreSaveSource = CoreGetRunningSaveSource();
+        if (coreSaveSource >= 0)
+        {
+            settings.saveSource = static_cast<uint8_t>(coreSaveSource);
+        }
+        else
+        {
+            settings.saveSource = CoreSettingsGetBoolValue(SettingsID::Core_DisableSaveFileLoading) ? 1 : 0;
+        }
+    }
     return settings;
 }
 
@@ -1164,6 +1216,62 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
         cheatEvent.address    = cheatCode.Address;
         cheatEvent.value      = cheatCode.Value;
         WriteEvent(EventCode::CheatCode, cheatEvent);
+    }
+
+    // Snapshot the cartridge save memories (EEPROM, SRAM, FlashRAM) as the
+    // running core holds them when the match opens, split into 256-byte chunks
+    // in cartridge byte order (docs/RMGR_SPEC.md section 4.6). Always emit
+    // blank/0xFF saves too; if a kind has totalSize == 0, emit exactly one
+    // event with offset 0 and all-zero data.
+    //
+    // mupen64plus-core stores SRAM and FlashRAM in host 32-bit word order
+    // (accessed via `^ S8`, i.e. `^ 3` on little-endian hosts; see sram.c and
+    // flashram.c), while EEPROM is already in cartridge byte order (eeprom.c).
+    CoreNetplaySaveData runningSaveData;
+    uint32_t runningSaveGeneration = 0;
+    if (CoreGetRunningSaveData(runningSaveData, runningSaveGeneration))
+    {
+        for (int kind = 0; kind < CoreSaveDataKindCount; kind++)
+        {
+            const std::vector<uint8_t>& bytes = runningSaveData.Kinds[kind];
+            if (bytes.empty())
+            {
+                SaveDataEvent emptyEvent{};
+                emptyEvent.frame     = 0;
+                emptyEvent.kind      = static_cast<uint8_t>(kind);
+                emptyEvent.totalSize = 0;
+                emptyEvent.offset    = 0;
+                WriteEvent(EventCode::SaveData, emptyEvent);
+                continue;
+            }
+            const bool unswizzle32 = (kind == static_cast<int>(CoreSaveDataKind::Sram) ||
+                                      kind == static_cast<int>(CoreSaveDataKind::FlashRam));
+            const uint32_t totalSize = static_cast<uint32_t>(bytes.size());
+            for (size_t offset = 0; offset < bytes.size(); offset += kSaveDataChunkSize)
+            {
+                SaveDataEvent saveEvent{};
+                saveEvent.frame     = 0;
+                saveEvent.kind      = static_cast<uint8_t>(kind);
+                saveEvent.totalSize = totalSize;
+                saveEvent.offset    = static_cast<uint32_t>(offset);
+                const size_t chunkLen = std::min<size_t>(kSaveDataChunkSize, bytes.size() - offset);
+                if (unswizzle32)
+                {
+                    static_assert(std::endian::native == std::endian::little,
+                        "SaveData ^3 unswizzle assumes a little-endian host");
+                    for (size_t i = 0; i < chunkLen; i++)
+                    {
+                        const size_t srcIdx = (offset + i) ^ 3u;
+                        saveEvent.data[i] = (srcIdx < bytes.size()) ? bytes[srcIdx] : 0;
+                    }
+                }
+                else
+                {
+                    std::memcpy(saveEvent.data, bytes.data() + offset, chunkLen);
+                }
+                WriteEvent(EventCode::SaveData, saveEvent);
+            }
+        }
     }
 
     if (s_FamilyRecognized)
@@ -2006,6 +2114,7 @@ CORE_EXPORT void OnEmulationStart(void)
     s_LastRngSeed = 0;
     s_PauseIndex = 0;
     s_InvalidatedSawNonCountdown = false;
+    s_LoadedFromEmulatorState = false;
 }
 
 CORE_EXPORT void SetEnabledOverride(bool enabled)
@@ -2077,6 +2186,13 @@ CORE_EXPORT void OnEmulationStop(void)
     s_HasRecordedAtBaseOverride = false;
     s_RecordedAtBaseEpochSeconds = 0;
     s_RecordedAtFrameIndexProvider = nullptr;
+    s_LoadedFromEmulatorState = false;
+}
+
+CORE_EXPORT void MarkLoadedFromState(void)
+{
+    std::lock_guard<std::mutex> lock(s_Mutex);
+    s_LoadedFromEmulatorState = true;
 }
 
 CORE_EXPORT void OnFrame(void)

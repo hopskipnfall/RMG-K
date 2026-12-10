@@ -152,6 +152,13 @@ void SetRecordedAtBaseOverride(uint64_t krecBaseEpochSeconds, FrameIndexProvider
 // to call when nothing is open/recording.
 void OnEmulationStop(void);
 
+// Marks the current emulation session as started from / loaded from an
+// external emulator state that replaced cartridge save memory (rollback late
+// join or spectate keyframe; regular disk savestates do not carry cartridge
+// save memory) so SessionSettings.saveSource records 3. Cleared on
+// OnEmulationStart() and OnEmulationStop().
+void MarkLoadedFromState(void);
+
 // Call once per real emulated frame when not running under GekkoNet rollback
 // execution. Owns the whole "waiting for a match to start" / "recording" state
 // machine; safe to call every frame regardless of current state.

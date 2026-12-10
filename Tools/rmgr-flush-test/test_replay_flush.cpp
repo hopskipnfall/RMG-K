@@ -4,7 +4,7 @@
  * Compiles directly against Source/RMG-Core/Replay.cpp with minimal in-process
  * stubs (zero emulator processes required):
  *
- *   g++ -std=c++17 -O2 -Wall -Wextra -DRMGK_GAME_STATS \
+ *   g++ -std=c++20 -O2 -Wall -Wextra -DRMGK_GAME_STATS \
  *     -ISource/RMG-Core \
  *     -ISource/3rdParty/mupen64plus-core/src/api \
  *     Tools/rmgr-flush-test/test_replay_flush.cpp \
@@ -14,6 +14,7 @@
 #include "Callback.hpp"
 #include "Cheats.hpp"
 #include "File.hpp"
+#include "NetplaySave.hpp"
 #include "Replay.hpp"
 #include "ReplayMemory.hpp"
 #include "RomSettings.hpp"
@@ -192,6 +193,8 @@ bool CoreGetAppliedCheatCodes(std::vector<CoreAppliedCheatCode>& codes)
     return true;
 }
 std::string CoreGetVersion(void) { return "test"; }
+bool CoreGetRunningSaveData(CoreNetplaySaveData&, uint32_t&) { return false; }
+int CoreGetRunningSaveSource(void) { return -1; }
 
 namespace ReplayMemory
 {
