@@ -27,6 +27,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1212,8 +1213,31 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
 // of OnEmulationStop()/OnFrame() - frequently the UI thread via
 // CoreStopEmulation(). Needs no locking of its own since nothing it touches
 // is shared with any other thread.
+// Tracks in-flight CompressAndWriteFile() worker threads so headless export
+// and process shutdown can wait for every file to finish flushing via
+// Replay::FlushPendingWrites(). Separate from s_Mutex so FlushPendingWrites()
+// never contends with frame recording or callbacks.
+std::mutex              s_WriteTrackMutex;
+std::condition_variable s_WriteTrackCv;
+int                     s_ActiveWriteCount = 0;
+
+struct ActiveWriteGuard
+{
+    ~ActiveWriteGuard(void)
+    {
+        std::lock_guard<std::mutex> lock(s_WriteTrackMutex);
+        s_ActiveWriteCount--;
+        if (s_ActiveWriteCount == 0)
+        {
+            s_WriteTrackCv.notify_all();
+        }
+    }
+};
+
 void CompressAndWriteFile(std::vector<uint8_t> eventBuffer, FileHeader header, std::filesystem::path outputPath)
 {
+    ActiveWriteGuard writeGuard;
+
     const std::vector<uint8_t> compressed = DeflateCompress(eventBuffer);
     if (compressed.empty() && !eventBuffer.empty())
     {
@@ -1324,15 +1348,39 @@ void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo)
         WriteEvent(EventCode::MatchResult, resultEvent);
     }
 
-    // Hand the buffer off to a detached worker thread for compression +
-    // writing (see CompressAndWriteFile()'s doc comment) and reset our own
-    // state immediately - the caller (often the UI thread) doesn't wait for
-    // either to finish.
-    std::thread(CompressAndWriteFile, std::move(s_EventBuffer), s_PendingHeader, s_PendingOutputPath).detach();
+    // Move the finished match data out and reset recorder state before
+    // spawning the worker thread so even a thread-creation failure leaves no
+    // half-moved pending recording behind. Increment s_ActiveWriteCount before
+    // spawning so a concurrent FlushPendingWrites() can never miss this write.
+    std::vector<uint8_t> eventBuffer = std::move(s_EventBuffer);
+    const FileHeader header = s_PendingHeader;
+    std::filesystem::path outputPath = std::move(s_PendingOutputPath);
 
     s_HasPendingRecording = false;
     s_EventBuffer.clear();
     s_CountdownFrameOffsets.clear();
+    s_PendingOutputPath.clear();
+
+    {
+        std::lock_guard<std::mutex> writeLock(s_WriteTrackMutex);
+        s_ActiveWriteCount++;
+    }
+    try
+    {
+        std::thread(CompressAndWriteFile, std::move(eventBuffer), header, std::move(outputPath)).detach();
+    }
+    catch (...)
+    {
+        {
+            std::lock_guard<std::mutex> writeLock(s_WriteTrackMutex);
+            s_ActiveWriteCount--;
+            if (s_ActiveWriteCount == 0)
+            {
+                s_WriteTrackCv.notify_all();
+            }
+        }
+        throw;
+    }
 }
 
 void RecordFrame(const ReplayMemory::MatchInfo& matchInfo, bool isCountdown)
@@ -1793,5 +1841,11 @@ CORE_EXPORT void OnFrame(void)
     {
         RecordPauseFrame();
     }
+}
+
+CORE_EXPORT void FlushPendingWrites(void)
+{
+    std::unique_lock<std::mutex> lock(s_WriteTrackMutex);
+    s_WriteTrackCv.wait(lock, []() { return s_ActiveWriteCount == 0; });
 }
 } // namespace Replay

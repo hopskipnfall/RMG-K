@@ -75,6 +75,11 @@ void ReplayOnEmulationStop()
     Replay::OnEmulationStop();
 }
 
+void ReplayFlushPendingWrites()
+{
+    Replay::FlushPendingWrites();
+}
+
 #else // !RMGK_GAME_STATS
 
 bool HookReplayCoreApi(void*)
@@ -100,6 +105,7 @@ void ReplaySetRecordedAtBaseOverride(uint64_t, int (*)(void)) {}
 void ReplayOnEmulationStart() {}
 void ReplayOnFrame() {}
 void ReplayOnEmulationStop() {}
+void ReplayFlushPendingWrites() {}
 
 #endif
 

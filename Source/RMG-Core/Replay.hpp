@@ -156,6 +156,13 @@ void OnEmulationStop(void);
 // Owns the whole "waiting for a match to start" / "recording" state
 // machine; safe to call every frame regardless of current state.
 void OnFrame(void);
+
+// Blocks until all background compression/write worker threads spawned by
+// FinalizeFile() have finished writing and closing their .rmgr files.
+// Intended for headless CLI export and process shutdown so the process never
+// exits while a detached writer is still flushing to disk; normal GUI play
+// stays non-blocking. Safe to call when no writes are in flight.
+void FlushPendingWrites(void);
 } // namespace Replay
 
 #endif // REPLAY_HPP
