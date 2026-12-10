@@ -8,10 +8,12 @@
  *  along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 #include "ReplayMemory.hpp"
+#include "Callback.hpp"
 #include "m64p/Api.hpp"
 
 #include <cmath>
 #include <cstring>
+#include <string>
 
 namespace
 {
@@ -83,6 +85,9 @@ constexpr uint32_t MI_HANDICAP_MODE      = 0x08;
 // MI_TEAMS_ENABLED is also set. Remix 2.0.1 keeps it here (Global.asm).
 constexpr uint32_t MI_TEAM_ATTACK        = 0x09;
 constexpr uint32_t MI_DAMAGE_RATIO       = 0x0B;
+// SCBattleState.item_toggles (u32 bitmask of enabled items; identical offset
+// on vanilla NA/JP, 19XXTE, and Smash Remix).
+constexpr uint32_t MI_ITEM_TOGGLES       = 0x0C;
 constexpr uint32_t MI_GAME_STATUS        = 0x11;
 constexpr uint32_t MI_ITEM_FREQUENCY     = 0x1C;
 constexpr uint32_t MI_PORT_STRUCT_BASE   = 0x20;
@@ -141,10 +146,21 @@ constexpr uint32_t PS_ATTRIBUTES_PTR       = 0x9C8;
 // independently comments this exact read ("t0 = max jumps").
 constexpr uint32_t FT_ATTR_MAX_JUMPS       = 0x64;
 constexpr uint32_t PS_KINETIC_STATE        = 0x14C;
+// u32, FTStruct+0x18C: packed status flag bitfield; bit 0 is fp->is_hitstun.
+// Verified identical across vanilla NA/JP, 19XXTE, and Smash Remix.
+constexpr uint32_t PS_STATUS_FLAGS         = 0x18C;
 constexpr uint32_t PS_PROCESSED_BUTTONS    = 0x1BC;
 constexpr uint32_t PS_STICK_X              = 0x1C2;
 constexpr uint32_t PS_STICK_Y              = 0x1C3;
 constexpr uint32_t PS_HURTBOX_STATE        = 0x5BB;
+// f32 (read as u32 bits), FTStruct+0x7EC: fp->damage_knockback_stack. Set on
+// damage/wall-bounce hitstun (where vanilla clears fp->is_hitstun while
+// hitstun_tics at +0xB1A is still live) and unconditionally cleared to 0.0F in
+// ftMainSetStatus() on every action-state change.
+constexpr uint32_t PS_KNOCKBACK            = 0x7EC;
+// u16, FTStruct+0xB1A: low 16 bits of the fp->status_vars union (+0xB18).
+// Only holds hitstun_timer while in hitstun; outside hitstun it aliases other
+// status fields (including GObj* heap pointers such as Pikachu Down-B).
 constexpr uint32_t PS_HITSTUN_COUNTER      = 0xB1A;
 // FTStruct+0x8E8: joints[0] (TopN, the fighter's root joint) - already a DObj*,
 // no extra GObj+0x74 hop. Its scale (DObj+0x40/+0x44, the same field
@@ -385,6 +401,75 @@ constexpr uint32_t ADDR_REMIX_POKEMON_ANNOUNCER     = 0x80466FB8;
 constexpr uint32_t ADDR_REMIX_DRAGON_KING_HUD       = 0x80466FF4;
 constexpr uint32_t ADDR_REMIX_CAMERA_MODE           = 0x8046702C;
 constexpr uint32_t ADDR_REMIX_YOSHI_ISLAND_CLOUD_ANIMS = 0x80467060;
+
+// Smash Remix Global.frame_counter (monotonic VI-rate counter read by
+// Global.get_random_int_safe_ and Rage smoke particles).
+constexpr uint32_t ADDR_REMIX_GLOBAL_FRAME_COUNTER  = 0x8003CB30;
+
+// Smash Remix Item.EXTENDED_ENABLED_BITMASK (high 32 bits of the 64-bit item
+// switch bitmask; bit 0 = Stopwatch).
+constexpr uint32_t ADDR_REMIX_EXTENDED_ITEM_TOGGLES = 0x8044571C;
+
+// Toggles.block_head_table[0..4] on Smash Remix 2.0.1: head pointers for the
+// five saved toggle lists (block_remix, block_gameplay, block_music,
+// block_stage, block_pokemon). Each Menu.entry node stores u32 type at +0x00,
+// u32 curr_value at +0x04, and u32 next_ptr at +0x1C.
+constexpr uint32_t ADDR_REMIX_BLOCK_HEAD_TABLE      = 0x80469DEC;
+constexpr size_t   REMIX_BLOCK_HEAD_COUNT           = 5;
+constexpr uint32_t REMIX_MENU_ENTRY_TYPE            = 0x00;
+constexpr uint32_t REMIX_MENU_ENTRY_VALUE           = 0x04;
+constexpr uint32_t REMIX_MENU_ENTRY_NEXT            = 0x1C;
+constexpr uint32_t REMIX_MENU_TYPE_TITLE            = 0;
+constexpr uint32_t REMIX_MENU_TYPE_INPUT            = 11;
+constexpr size_t   REMIX_TOGGLES_MAX_NODES          = 4096;
+
+// Valid 4-byte-aligned KSEG0 RDRAM address with room for a 0x20-byte node
+// header (reads up to node + 0x1F).
+bool IsValidAlignedMenuNode(uint32_t ptr)
+{
+    return ptr >= 0x80000000u && ptr <= 0x807FFFE0u && (ptr & 3u) == 0u;
+}
+
+// Smash Remix 2.0.1 CharacterSelectDebugMenu per-port u32[4] override arrays
+// (19 VS items, in fixed RemixSettings kind 1 order; docs/RMGR_SPEC.md 5.8).
+constexpr std::array<uint32_t, 19> kRemixCssPanelAddrs = {
+    0x804E0808, // 0: Shield (Shield.state_table)
+    0x8050ECCC, // 1: PlayerTag (PlayerTag.enable_for_port)
+    0x80506904, // 2: Visibility (CharEnvColor.state_table)
+    0x804EA154, // 3: Skeleton (Skeleton.enable_for_port)
+    0x80528334, // 4: ModelDisplay (Costumes.model_display_for_port)
+    0x8050BEAC, // 5: InputDisplay (InputDisplay.state_table)
+    0x80504F74, // 6: Size (Size.state_table)
+    0x8050CD40, // 7: StockMode (StockMode.stockmode_table)
+    0x8050AB20, // 8: Knockback (Knockback.state_table)
+    0x8050BE9C, // 9: InputDelay (InputDelay.delay_table)
+    0x8048B178, // 10: Handicap (Handicap.override_table)
+    0x80453A48, // 11: StartWith (Item.start_with_item)
+    0x80453CA8, // 12: TauntItem (Item.taunt_spawn_item)
+    0x80443424, // 13: TauntButton (Joypad.taunt_mask_per_port)
+    0x8058EF10, // 14: KirbyHat (KirbyHats.spawn_with_hat)
+    0x80526D0C, // 15: DpadFunctions (DpadFunctions.dpad_macro_table)
+    0x80527410, // 16: DpadControl (DpadControl.dpad_controls_table)
+    0x80527438, // 17: Damage (Damage.state_table)
+    0x805275D4, // 18: PoisonDmg (PoisonDmg.state_table)
+};
+
+// Smash Remix 2.0.1 scalar mode/match globals (RemixSettings kind 2).
+constexpr uint32_t ADDR_REMIX_SRAM_REVISION              = 0x80444970;
+constexpr uint32_t ADDR_REMIX_VS_MODE_FLAG               = 0x804F7568;
+constexpr uint32_t ADDR_REMIX_TWELVE_CB_FLAG             = 0x804F7F58;
+constexpr uint32_t ADDR_REMIX_KOTH_TIME                  = 0x80502304;
+constexpr uint32_t ADDR_REMIX_KOTH_TEAMS                 = 0x80502308;
+constexpr uint32_t ADDR_REMIX_STAMINA_TOTAL_HP           = 0x8050CE6C;
+constexpr uint32_t ADDR_REMIX_STOCK_MODE_COUNT           = 0x8050CD50; // u8[4]
+constexpr uint32_t ADDR_REMIX_STOCK_MODE_PREV_COUNT      = 0x8050CD54; // u8[4]
+constexpr uint32_t ADDR_REMIX_TAG_TEAM_STOCKS            = 0x804FD228;
+constexpr uint32_t ADDR_REMIX_SMASHKETBALL_TYPE          = 0x80503804;
+constexpr uint32_t ADDR_REMIX_SMASHKETBALL_SPAWN_GOLDEN  = 0x80503808;
+constexpr uint32_t ADDR_REMIX_SMASHKETBALL_WINNING_SCORE = 0x8050380C;
+constexpr uint32_t ADDR_REMIX_TUG_OF_WAR_STOCKS          = 0x80504760;
+constexpr uint32_t ADDR_REMIX_TUG_OF_WAR_TEAMS           = 0x80504764;
+constexpr uint32_t ADDR_REMIX_TUG_OF_WAR_IS_1V1          = 0x80504788;
 } // namespace
 
 namespace ReplayMemory
@@ -450,6 +535,7 @@ MatchInfo ReadMatchInfo(void)
     info.timeLimitMinutes    = m64p::Core.DebugMemRead8(matchInfoPtr + MI_TIME_LIMIT);
     info.stockCountSetting   = m64p::Core.DebugMemRead8(matchInfoPtr + MI_STOCK_COUNT);
     info.damageRatio         = m64p::Core.DebugMemRead8(matchInfoPtr + MI_DAMAGE_RATIO);
+    info.itemToggles         = m64p::Core.DebugMemRead32(matchInfoPtr + MI_ITEM_TOGGLES);
     info.itemFrequency       = m64p::Core.DebugMemRead8(matchInfoPtr + MI_ITEM_FREQUENCY);
     info.gameStatus          = m64p::Core.DebugMemRead8(matchInfoPtr + MI_GAME_STATUS);
     info.matchWasReset       = m64p::Core.DebugMemRead8(Addrs().matchResetFlag) != 0;
@@ -504,7 +590,11 @@ PortPlayerState ReadPortPlayerState(uint32_t matchInfoPtr, int port)
     state.stickX                       = static_cast<int8_t>(m64p::Core.DebugMemRead8(playerStruct + PS_STICK_X));
     state.stickY                        = static_cast<int8_t>(m64p::Core.DebugMemRead8(playerStruct + PS_STICK_Y));
     state.hurtboxState                   = m64p::Core.DebugMemRead8(playerStruct + PS_HURTBOX_STATE);
-    state.hitstunCounter                  = m64p::Core.DebugMemRead16(playerStruct + PS_HITSTUN_COUNTER);
+    const uint32_t statusFlags           = m64p::Core.DebugMemRead32(playerStruct + PS_STATUS_FLAGS);
+    const uint32_t knockback             = m64p::Core.DebugMemRead32(playerStruct + PS_KNOCKBACK);
+    state.hitstunCounter                 = ((statusFlags & 1u) != 0u || knockback != 0u)
+                                               ? m64p::Core.DebugMemRead16(playerStruct + PS_HITSTUN_COUNTER)
+                                               : 0;
     state.damagePercent                    = m64p::Core.DebugMemRead32(playerStruct + PS_DAMAGE_PERCENT);
     state.characterSpecific                    = static_cast<int32_t>(m64p::Core.DebugMemRead32(playerStruct + PS_PASSIVE_VAR));
     state.shieldHealth                         = static_cast<int32_t>(m64p::Core.DebugMemRead32(playerStruct + PS_SHIELD_HEALTH));
@@ -684,5 +774,117 @@ RemixSettings ReadRemixSettings(void)
     settings.cameraMode           = static_cast<uint8_t>(m64p::Core.DebugMemRead32(ADDR_REMIX_CAMERA_MODE));
     settings.yoshiIslandCloudAnims = static_cast<uint8_t>(m64p::Core.DebugMemRead32(ADDR_REMIX_YOSHI_ISLAND_CLOUD_ANIMS));
     return settings;
+}
+
+uint32_t ReadGlobalFrameCounter(void)
+{
+    if (s_RomVariantInternal != RomVariant::Remix)
+    {
+        return 0;
+    }
+    return m64p::Core.DebugMemRead32(ADDR_REMIX_GLOBAL_FRAME_COUNTER);
+}
+
+uint32_t ReadExtendedItemToggles(void)
+{
+    if (s_RomVariantInternal != RomVariant::Remix)
+    {
+        return 0;
+    }
+    return m64p::Core.DebugMemRead32(ADDR_REMIX_EXTENDED_ITEM_TOGGLES);
+}
+
+std::vector<uint32_t> ReadRemixTogglesList(void)
+{
+    std::vector<uint32_t> values;
+    if (s_RomVariantInternal != RomVariant::Remix)
+    {
+        return values;
+    }
+
+    size_t walkedNodes = 0;
+    for (size_t listIdx = 0; listIdx < REMIX_BLOCK_HEAD_COUNT; listIdx++)
+    {
+        uint32_t node = m64p::Core.DebugMemRead32(
+            ADDR_REMIX_BLOCK_HEAD_TABLE + static_cast<uint32_t>(listIdx) * 4u);
+        while (node != 0)
+        {
+            if (!IsValidAlignedMenuNode(node))
+            {
+                CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+                    "Replay: Remix Toggles.asm walk aborted on invalid node pointer in list " +
+                    std::to_string(listIdx) + "; emitting empty RemixSettings kind 0");
+                return {};
+            }
+            if (walkedNodes >= REMIX_TOGGLES_MAX_NODES)
+            {
+                CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+                    "Replay: Remix Toggles.asm walk hit node limit (" +
+                    std::to_string(REMIX_TOGGLES_MAX_NODES) +
+                    ") in list " + std::to_string(listIdx) + "; emitting empty RemixSettings kind 0");
+                return {};
+            }
+            walkedNodes++;
+
+            const uint32_t type = m64p::Core.DebugMemRead32(node + REMIX_MENU_ENTRY_TYPE);
+            const uint32_t val  = m64p::Core.DebugMemRead32(node + REMIX_MENU_ENTRY_VALUE);
+            const uint32_t next = m64p::Core.DebugMemRead32(node + REMIX_MENU_ENTRY_NEXT);
+            if (type != REMIX_MENU_TYPE_TITLE && type != REMIX_MENU_TYPE_INPUT)
+            {
+                values.push_back(val);
+            }
+            node = next;
+        }
+    }
+    return values;
+}
+
+std::array<uint32_t, kRemixCssPanelElementCount> ReadRemixCssPanelSettings(void)
+{
+    std::array<uint32_t, kRemixCssPanelElementCount> values{};
+    if (s_RomVariantInternal != RomVariant::Remix)
+    {
+        return values;
+    }
+
+    size_t outIdx = 0;
+    for (uint32_t baseAddr : kRemixCssPanelAddrs)
+    {
+        for (uint32_t port = 0; port < 4; port++)
+        {
+            values[outIdx++] = m64p::Core.DebugMemRead32(baseAddr + port * 4u);
+        }
+    }
+    return values;
+}
+
+std::array<uint32_t, kRemixModeGlobalCount> ReadRemixModeGlobals(void)
+{
+    std::array<uint32_t, kRemixModeGlobalCount> values{};
+    if (s_RomVariantInternal != RomVariant::Remix)
+    {
+        return values;
+    }
+
+    values[0]  = m64p::Core.DebugMemRead32(ADDR_REMIX_SRAM_REVISION);
+    values[1]  = m64p::Core.DebugMemRead32(ADDR_REMIX_VS_MODE_FLAG);
+    values[2]  = m64p::Core.DebugMemRead32(ADDR_REMIX_TWELVE_CB_FLAG);
+    values[3]  = m64p::Core.DebugMemRead32(ADDR_REMIX_KOTH_TIME);
+    values[4]  = m64p::Core.DebugMemRead32(ADDR_REMIX_KOTH_TEAMS);
+    values[5]  = m64p::Core.DebugMemRead32(ADDR_REMIX_STAMINA_TOTAL_HP);
+    for (uint32_t port = 0; port < 4; port++)
+    {
+        values[6 + port]  = static_cast<uint32_t>(m64p::Core.DebugMemRead8(ADDR_REMIX_STOCK_MODE_COUNT + port));
+        values[10 + port] = static_cast<uint32_t>(m64p::Core.DebugMemRead8(ADDR_REMIX_STOCK_MODE_PREV_COUNT + port));
+    }
+    values[14] = m64p::Core.DebugMemRead32(ADDR_REMIX_TAG_TEAM_STOCKS);
+    values[15] = m64p::Core.DebugMemRead32(ADDR_REMIX_SMASHKETBALL_TYPE);
+    values[16] = m64p::Core.DebugMemRead32(ADDR_REMIX_SMASHKETBALL_SPAWN_GOLDEN);
+    values[17] = m64p::Core.DebugMemRead32(ADDR_REMIX_SMASHKETBALL_WINNING_SCORE);
+    values[18] = m64p::Core.DebugMemRead32(ADDR_REMIX_TUG_OF_WAR_STOCKS);
+    values[19] = m64p::Core.DebugMemRead32(ADDR_REMIX_TUG_OF_WAR_TEAMS);
+    values[20] = m64p::Core.DebugMemRead32(ADDR_REMIX_TUG_OF_WAR_IS_1V1);
+    values[21] = m64p::Core.DebugMemRead32(ADDR_SALTY_RUNBACK);
+    return values;
 }
 } // namespace ReplayMemory

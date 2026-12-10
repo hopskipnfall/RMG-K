@@ -310,6 +310,11 @@ uint8_t ReadPausingPort(void) { return g_Mock.pausingPort; }
 std::vector<ItemObject> ReadItemObjects(void) { return {}; }
 StageHazards ReadStageHazards(uint8_t) { return StageHazards{false, false}; }
 RemixSettings ReadRemixSettings(void) { return RemixSettings{}; }
+uint32_t ReadGlobalFrameCounter(void) { return 0; }
+uint32_t ReadExtendedItemToggles(void) { return 0; }
+std::vector<uint32_t> ReadRemixTogglesList(void) { return {}; }
+std::array<uint32_t, kRemixCssPanelElementCount> ReadRemixCssPanelSettings(void) { return {}; }
+std::array<uint32_t, kRemixModeGlobalCount> ReadRemixModeGlobals(void) { return {}; }
 } // namespace ReplayMemory
 
 // ---------------------------------------------------------------------------
@@ -606,8 +611,9 @@ void TestRollbackAcrossGo(const std::filesystem::path& tmpDir)
     Replay::OnEmulationStop();
 
     const ParsedRmgr rm = ParseRmgr(tmpDir / "go_test-1.rmgr");
-    CHECK(rm.version == 6 && rm.familyVersion == 4);
+    CHECK(rm.version == 6 && rm.familyVersion == 5);
     CHECK(rm.eventSizes.at(0x0D) == 14);
+    CHECK(rm.eventSizes.at(0x0F) == 268);
     VerifyExpectedMatchSaveData(rm);
     CHECK(rm.finalFrame == 4 && rm.endReason == 1);
     CHECK(rm.pauses.empty());
