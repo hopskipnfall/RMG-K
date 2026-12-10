@@ -59,8 +59,17 @@ def load(path):
             pos += ln
         else:
             break
+    game_name = d[132:260].split(b"\0", 1)[0].decode("utf-8", "replace")
+    rom_settings = None
+    if 0x18 in extra and extra[0x18][:8] == b"RMGKROM1" and len(extra[0x18]) >= 20:
+        save_type, dis_extra, tpak, cpo, sidma = struct.unpack_from("<HBBII", extra[0x18], 8)
+        rom_settings = {
+            "save_type": save_type, "disable_extra_mem": bool(dis_extra),
+            "transfer_pak": bool(tpak), "count_per_op": cpo, "si_dma_duration": sidma,
+        }
     return {"cheats": cheats, "nplayers": nplayers, "records": recs, "delay_frames": delay,
-            "extra": extra, "local_player": pnum,
+            "extra": extra, "rom_settings": rom_settings, "local_player": pnum,
+            "timestamp": ts, "game_name": game_name,
             "names": [d[272 + i * 32:272 + i * 32 + 32].split(b"\0")[0] for i in range(4)]
             if magic == b"KRC1" else []}
 

@@ -65,8 +65,8 @@ def diff(match, rm, max_report=5):
             if len(res["detail"]) < max_report + 2:
                 res["detail"].append((f, "-", "whispy", fr["haz"], eh))
         # items (kind + position; object address ignored)
-        got_items = sorted((k, x, y, z) for _, _, k, x, y, z in fr["items"])
-        exp_items = sorted((k, x, y, z) for _, _, k, x, y, z in rm.items.get(f, []))
+        got_items = sorted((it[2], it[3], it[4], it[5]) for it in fr["items"])
+        exp_items = sorted((it[2], it[3], it[4], it[5]) for it in rm.items.get(f, []))
         if got_items != exp_items:
             fbad = True
             res["per_field"].setdefault("items", f)
@@ -121,8 +121,8 @@ def diff_match(match, ref, max_report=5):
         if a["haz"] != b["haz"]:
             fbad = True
             res["per_field"].setdefault("whispy", f)
-        ia = sorted((k, x, y, z) for _, _, k, x, y, z in a["items"])
-        ib = sorted((k, x, y, z) for _, _, k, x, y, z in b["items"])
+        ia = sorted((it[2], it[3], it[4], it[5]) for it in a["items"])
+        ib = sorted((it[2], it[3], it[4], it[5]) for it in b["items"])
         if ia != ib:
             fbad = True
             res["per_field"].setdefault("items", f)

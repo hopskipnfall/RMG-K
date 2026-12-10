@@ -183,9 +183,10 @@ def read_items(m):
                 dobj = m.r32(cur + 0x74)
                 if valid_ptr(dobj):
                     x, y, z = m.rf(dobj + DOBJ_X), m.rf(dobj + DOBJ_Y), m.rf(dobj + DOBJ_Z)
+                    sx, sy = m.rf(dobj + DOBJ_SX), m.rf(dobj + DOBJ_SY)
                     held = link == 4 and abs(x) < 10 and abs(y) < 10 and abs(z) < 10
                     if not held:
-                        out.append((cur, link, kind, x, y, z))
+                        out.append((cur, link, kind, x, y, z, sx, sy))
             cur = nxt
     return out
 
@@ -295,7 +296,7 @@ class Recorder:
     def _record(self, mi):
         m = self.m
         mp = mi["ptr"]
-        fr = {"ports": {}, "items": None, "haz": 0}
+        fr = {"ports": {}, "items": None, "haz": 0, "seed": mi["seed"]}
         for port in range(4):
             pi = read_port_info(m, mp, port)
             if not pi["seated"]:
@@ -317,6 +318,12 @@ class Recorder:
 
     def _finalize(self, reason, cbn):
         if self.cur is not None and self.cur["end"] is None:
+            mp = self.cur["mem_ptr"]
+            placements = []
+            for port in range(4):
+                pi = read_port_info(self.m, mp, port)
+                placements.append(pi["stocks"] if pi["seated"] else -1)
+            self.cur["placements"] = placements
             self.cur["end"] = (reason, cbn, len(self.cur["frames"]))
             if "on_close" in self.hooks:
                 self.hooks["on_close"](self.cur)
