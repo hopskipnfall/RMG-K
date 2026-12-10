@@ -2439,7 +2439,7 @@ static void copy_save_storage(void* storage, const struct storage_backend_interf
 
     if (storage != NULL && istorage != NULL && istorage->data != NULL && istorage->size != NULL)
         length = istorage->size(storage);
-    if (out == NULL || length > (size_t)*size) {
+    if (length == 0 || out == NULL || length > (size_t)*size) {
         *size = 0;
         return;
     }
@@ -2460,6 +2460,19 @@ m64p_error main_get_save_data(m64p_save_data* save)
         save->data[M64SAVEDATA_FLASHRAM], &save->size[M64SAVEDATA_FLASHRAM]);
     save->generation = l_save_generation;
     return M64ERR_SUCCESS;
+}
+
+int main_get_save_source(void)
+{
+    if (l_save_sandbox) {
+        size_t i;
+        for (i = 0; i < M64SAVEDATA_KINDS; ++i) {
+            if (l_save_sandbox_data[i] != NULL && l_save_sandbox_size[i] > 0)
+                return 2; /* save supplied by the session */
+        }
+        return 1; /* blank sandboxed save */
+    }
+    return ConfigGetParamBool(g_CoreConfig, "DisableSaveFileLoading") ? 1 : 0;
 }
 
 int main_save_sandbox_active(void)

@@ -14,6 +14,7 @@
 #include "Callback.hpp"
 #include "Cheats.hpp"
 #include "File.hpp"
+#include "NetplaySave.hpp"
 #include "Replay.hpp"
 #include "ReplayMemory.hpp"
 #include "RomSettings.hpp"
@@ -192,6 +193,8 @@ bool CoreGetAppliedCheatCodes(std::vector<CoreAppliedCheatCode>& codes)
     return true;
 }
 std::string CoreGetVersion(void) { return "test"; }
+bool CoreGetRunningSaveData(CoreNetplaySaveData&, uint32_t&) { return false; }
+int CoreGetRunningSaveSource(void) { return -1; }
 
 namespace ReplayMemory
 {
