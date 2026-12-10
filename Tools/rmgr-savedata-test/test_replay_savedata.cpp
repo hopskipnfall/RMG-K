@@ -527,6 +527,7 @@ int main(void)
         Replay::MarkLoadedFromState();
         RecordOneShortMatch(tmpDir / "src3_prestart_cleared.rmgr", false);
         CHECK(ParseRmgr(tmpDir / "src3_prestart_cleared-1.rmgr").saveSource == 0);
+
         // Spec 4.4: saveType == 5 (none) must always write saveSource == 1.
         ResetMock();
         g_Mock.hasRunningSaveData = false;

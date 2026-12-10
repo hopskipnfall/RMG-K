@@ -637,9 +637,6 @@ static void KailleraPifSyncCallback(struct pif* pif)
                     return;
                 }
                 s_SpectateKeyframeLoaded = true;
-#ifdef RMGK_GAME_STATS
-                Replay::MarkLoadedFromState();
-#endif
 
                 if (kSpectateProbeEnabled)
                 {

@@ -245,7 +245,7 @@ The contents are the emulated save memory when the recorder opened the file, whi
 
 ## 5. `smash64` game-family extension events
 
-Present only when `FileHeader.gameFamily == "smash64"`, except `EventPayloads` (§5.0), which every file has. The events below are `smash64` family version `5` (`FileHeader.familyVersion == 5`). Readers must also accept earlier versions (including `familyVersion` 4, which lacks `RemixSettings` and `sceneFrameCounter`, and `familyVersion` 3, which also lacks negative countdown frames and `PauseFrame` events); see §6.
+Present only when `FileHeader.gameFamily == "smash64"`, except `EventPayloads` (§5.0), which every file has. The events below are `smash64` family version `5` (`FileHeader.familyVersion == 5`). Readers must also accept earlier versions (including `familyVersion` 4, which lacks `RemixSettings`, `sceneFrameCounter`, and `itemToggles`, and `familyVersion` 3, which also lacks negative countdown frames and `PauseFrame` events); see §6.
 
 **Recognized builds.** All recognized builds are matched by mupen64plus-core's ROM database `GoodName` (`mupen64plus.ini`, written verbatim to `FileHeader.goodName` per §3.1):
 
