@@ -70,8 +70,55 @@ GLOBAL_FRAME_COUNTER = REGIONS["jp"]["GLOBAL_FRAME_COUNTER"]
 # Smash Remix 2.0.1 only (ReplayMemory.cpp:73, 346-387; StockMode.asm; Item.asm)
 ADDR_SALTY_RUNBACK = 0x8048B174
 ADDR_ITEM_TOGGLES_EXT = 0x8044571C  # Item.EXTENDED_ENABLED_BITMASK (u32, bits 32+: bit 0 = Stopwatch)
+ADDR_TOGGLES_BLOCK_HEAD_TABLE = 0x80469DEC  # 5 list-head pointers: remix, gameplay, music, stage, pokemon
+ADDR_SRAM_REVISION = 0x80444970
 STOCKMODE_TABLE = 0x8050CD40      # 4 u32s: 0 default, 1 last, 2 manual
 STOCK_COUNT_TABLE = 0x8050CD50    # 4 u8s: manual starting stocks per port
+REMIX_CSS_ARRAYS = (
+    0x804E0808,  # 0: Shield
+    0x8050ECCC,  # 1: PlayerTag
+    0x80506904,  # 2: Visibility
+    0x804EA154,  # 3: Skeleton
+    0x80528334,  # 4: ModelDisplay
+    0x8050BEAC,  # 5: InputDisplay
+    0x80504F74,  # 6: Size
+    0x8050CD40,  # 7: StockMode
+    0x8050AB20,  # 8: Knockback
+    0x8050BE9C,  # 9: InputDelay
+    0x8048B178,  # 10: Handicap
+    0x80453A48,  # 11: StartWith
+    0x80453CA8,  # 12: TauntItem
+    0x80443424,  # 13: TauntButton
+    0x8058EF10,  # 14: KirbyHat
+    0x80526D0C,  # 15: DpadFunctions
+    0x80527410,  # 16: DpadControl
+    0x80527438,  # 17: Damage
+    0x805275D4,  # 18: PoisonDmg
+)
+REMIX_SCALAR_GLOBALS = (
+    # index 0 is sramRevision (read-only schema check at ADDR_SRAM_REVISION)
+    (0x804F7568, 4),  # 1: VsRemixMenu.vs_mode_flag
+    (0x804F7F58, 4),  # 2: TwelveCharBattle.twelve_cb_flag
+    (0x80502304, 4),  # 3: KingOfTheHill.time
+    (0x80502308, 4),  # 4: KingOfTheHill.teams
+    (0x8050CE6C, 4),  # 5: Stamina.TOTAL_HP
+    (0x8050CD50, 1),  # 6: StockMode.stock_count_table[0]
+    (0x8050CD51, 1),  # 7: StockMode.stock_count_table[1]
+    (0x8050CD52, 1),  # 8: StockMode.stock_count_table[2]
+    (0x8050CD53, 1),  # 9: StockMode.stock_count_table[3]
+    (0x8050CD54, 1),  # 10: StockMode.previous_stock_count_table[0]
+    (0x8050CD55, 1),  # 11: StockMode.previous_stock_count_table[1]
+    (0x8050CD56, 1),  # 12: StockMode.previous_stock_count_table[2]
+    (0x8050CD57, 1),  # 13: StockMode.previous_stock_count_table[3]
+    (0x804FD228, 4),  # 14: TagTeam.stocks
+    (0x80503804, 4),  # 15: Smashketball.type
+    (0x80503808, 4),  # 16: Smashketball.spawn_golden
+    (0x8050380C, 4),  # 17: Smashketball.winning_score
+    (0x80504760, 4),  # 18: TugOfWar.stocks
+    (0x80504764, 4),  # 19: TugOfWar.teams
+    (0x80504788, 4),  # 20: TugOfWar.is_1v1
+    (0x80477554, 4),  # 21: GameEnd.is_salty_runback
+)
 REMIX_TOGGLE_ADDRS = (
     # 31 Gameplay Settings (Toggles.asm, MatchSettings 0x24..0x42)
     0x804623F8, 0x80462428, 0x80462458, 0x80462484, 0x804624BC, 0x804624F8, 0x80462530, 0x80462564,
@@ -104,6 +151,7 @@ PS_ACTION_FRAME, PS_ACTION_STATE, PS_DAMAGE, PS_FACING = 0x1C, 0x24, 0x2C, 0x44
 PS_VX, PS_VY, PS_POS_PTR, PS_JUMPS_USED, PS_ATTR_PTR = 0x48, 0x4C, 0x78, 0x148, 0x9C8
 PS_KINETIC, PS_BUTTONS, PS_STICK_X, PS_STICK_Y = 0x14C, 0x1BC, 0x1C2, 0x1C3
 PS_HURTBOX, PS_HITSTUN, PS_HANDICAP, PS_CPU_LEVEL = 0x5BB, 0xB1A, 0x12, 0x13
+PS_HITSTUN_FLAGS, PS_KNOCKBACK = 0x18C, 0x7EC
 PS_TOP_JOINT, PS_PASSIVE, PS_SHIELD, PS_SPECIAL_HIT, PS_KB_RESIST = 0x8E8, 0xADC, 0x34, 0x5AF, 0x7E8
 FT_ATTR_MAX_JUMPS = 0x64
 DOBJ_X, DOBJ_Y, DOBJ_Z, DOBJ_SX, DOBJ_SY = 0x1C, 0x20, 0x24, 0x40, 0x44
@@ -230,6 +278,47 @@ def write_toggles(m, toggles):
         m.w32(addr, v & 0xFF)
 
 
+def write_remix_settings(m, remix_settings):
+    """Apply fv5 RemixSettings (0x0F) kinds 0 (Toggles.asm walk), 1 (CSS debug menu),
+    and 2 (scalar Remix mode/match globals) to Smash Remix 2.0.1 RDRAM."""
+    if REGION != "remix" or not remix_settings:
+        return
+    if 0 in remix_settings:
+        vals = remix_settings[0]
+        idx = 0
+        steps = 0
+        for head_idx in range(5):
+            node = m.r32(ADDR_TOGGLES_BLOCK_HEAD_TABLE + head_idx * 4)
+            while node != 0 and steps < 4096:
+                if not valid_ptr(node) or (node & 3) != 0:
+                    break
+                steps += 1
+                typ = m.r32(node)
+                nxt = m.r32(node + 0x1C)
+                if typ != 0 and typ != 11:  # skip TITLE (0) and INPUT (11)
+                    if idx < len(vals):
+                        m.w32(node + 0x04, vals[idx])
+                    idx += 1
+                node = nxt
+    if 1 in remix_settings:
+        vals = remix_settings[1]
+        for i, base_addr in enumerate(REMIX_CSS_ARRAYS):
+            for port in range(4):
+                pos = i * 4 + port
+                if pos < len(vals):
+                    m.w32(base_addr + port * 4, vals[pos])
+    if 2 in remix_settings:
+        vals = remix_settings[2]
+        # index 0 is sramRevision (read-only schema check)
+        for i, (addr, width) in enumerate(REMIX_SCALAR_GLOBALS, start=1):
+            if i >= len(vals):
+                break
+            if width == 1:
+                m.w8(addr, vals[i] & 0xFF)
+            else:
+                m.w32(addr, vals[i])
+
+
 def read_frame_counter(m):
     if GLOBAL_FRAME_COUNTER is None:
         return None
@@ -264,7 +353,7 @@ def read_port_info(m, mp, port):
     }
 
 
-def read_player(m, mp, port):
+def read_player(m, mp, port, mask_hitstun=False):
     """Returns None if the player struct isn't reachable (ReadPortPlayerState)."""
     base = mp + MI_PORT_BASE + port * MI_PORT_STRIDE
     pobj = m.r32(base + PORT_PLAYER_OBJ)
@@ -273,6 +362,11 @@ def read_player(m, mp, port):
     ps = m.r32(pobj + 0x84)
     if not valid_ptr(ps):
         return None
+    hitstun = m.r16(ps + PS_HITSTUN)
+    if mask_hitstun:
+        in_hs = (m.r32(ps + PS_HITSTUN_FLAGS) & 1) != 0 or m.r32(ps + PS_KNOCKBACK) != 0
+        if not in_hs:
+            hitstun = 0
     d = {
         "action": m.r32(ps + PS_ACTION_STATE) & 0xFFFF,
         "action_frame": m.r32(ps + PS_ACTION_FRAME),
@@ -281,7 +375,7 @@ def read_player(m, mp, port):
         "grounded": m.r32(ps + PS_KINETIC) & 0xFF,
         "buttons": m.r16(ps + PS_BUTTONS), "sx": s8(m.r8(ps + PS_STICK_X)),
         "sy": s8(m.r8(ps + PS_STICK_Y)),
-        "hurtbox": m.r8(ps + PS_HURTBOX), "hitstun": m.r16(ps + PS_HITSTUN),
+        "hurtbox": m.r8(ps + PS_HURTBOX), "hitstun": hitstun,
         "damage": m.r32(ps + PS_DAMAGE), "handicap": m.r8(ps + PS_HANDICAP),
         "cpu_level": m.r8(ps + PS_CPU_LEVEL),
         "char_specific": s32(m.r32(ps + PS_PASSIVE)), "shield": s32(m.r32(ps + PS_SHIELD)),
@@ -371,7 +465,7 @@ class Recorder:
       - records per-frame RngSeed changes in cur["rng_seeds"]
     """
 
-    def __init__(self, mem, hooks=None, v4=False):
+    def __init__(self, mem, hooks=None, v4=False, v5=False):
         self.m = mem
         self.state = "waiting"
         self.matches = []
@@ -380,6 +474,7 @@ class Recorder:
         self.cb_index = 0
         self.prev_salty = False
         self.v4 = v4
+        self.v5 = v5
 
     def _open(self, mi, cbn):
         m = self.m
@@ -472,7 +567,7 @@ class Recorder:
             pi = read_port_info(m, mp, port)
             if not pi["seated"]:
                 continue
-            ps = read_player(m, mp, port)
+            ps = read_player(m, mp, port, mask_hitstun=self.v5)
             if ps is None:
                 continue
             row = (pi["char"], ps["action"], ps["x"], ps["y"], ps["facing"], ps["vx"], ps["vy"],

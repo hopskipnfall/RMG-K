@@ -5,6 +5,7 @@ One Emu instance per process (the core is a singleton).
 """
 import ctypes as C
 import os
+import sys
 
 M64ERR_SUCCESS = 0
 M64TYPE_INT, M64TYPE_FLOAT, M64TYPE_BOOL, M64TYPE_STRING = 1, 2, 3, 4
@@ -145,6 +146,7 @@ class Emu:
     @staticmethod
     def swizzle_s8(data):
         """Apply or undo mupen64plus-core's ^ S8 byte swizzle for SRAM/FlashRAM."""
+        assert sys.byteorder == "little", "^ 3 S8 swizzle assumes little-endian host"
         n = len(data)
         out = bytearray(n)
         for i in range(n):

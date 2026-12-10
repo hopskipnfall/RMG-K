@@ -60,6 +60,8 @@ class Match:
         self.session_settings = {}
         self.save_data = {}         # kind (0=EEPROM, 1=SRAM, 2=FlashRAM, ...) -> bytes (cartridge byte order)
         self.has_save_data_event = False
+        self.remix_settings = {}    # kind (0=Toggles, 1=CSS Debug, 2=Mode globals) -> list[int] of u32
+        self.has_remix_settings_event = False
         self.settings = {}
         self.inputs = {}            # port -> list of (frame, buttons, sx, sy) for frame >= 0
         self.countdown_inputs = {}  # frame (<0) -> {port: (buttons, sx, sy)}
@@ -108,6 +110,7 @@ def parse(data, path=None):
         pos += 3
     n = len(ev)
     m.has_save_data_event = (0x0E in sizes)
+    m.has_remix_settings_event = (0x0F in sizes)
     ssz = sizes.get(4, 0)
     sfields = [(nm, o, st) for nm, o, st in _STATE_ST if o + st.size <= ssz]
     # Reassemble SaveData (0x0E) groups per RMGR_SPEC.md 4.6: consecutive chunks
@@ -115,17 +118,35 @@ def parse(data, path=None):
     # chunk when totalSize == 0. Earliest valid group per kind applies at match start.
     save_groups = {}      # kind -> list of (frame, bytes_or_None)
     cur_save = None       # (frame, kind, total_size, next_offset, buf, valid)
+    # Reassemble RemixSettings (0x0F) groups: consecutive chunks per kind in
+    # ascending offset (step 64 u32s), totalCount == 0 is 1 all-zero chunk.
+    remix_groups = {}     # kind -> list of u32s or None (invalid)
+    cur_remix = None      # [kind, total_count, next_offset, vals, valid]
 
     def _finish_save_group():
         nonlocal cur_save
         if cur_save is None:
             return
         frame, kind, total_size, next_off, buf, valid = cur_save
-        if valid and ((total_size == 0 and next_off == 256) or (total_size > 0 and next_off >= total_size)):
+        exp_chunks = 1 if total_size == 0 else (total_size + 255) // 256
+        if valid and next_off == exp_chunks * 256:
             save_groups.setdefault(kind, []).append((frame, bytes(buf[:total_size])))
         else:
             save_groups.setdefault(kind, []).append((frame, None))
         cur_save = None
+
+    def _finish_remix_group():
+        nonlocal cur_remix
+        if cur_remix is None:
+            return
+        kind, total_count, next_off, vals, valid = cur_remix
+        exp_chunks = 1 if total_count == 0 else (total_count + 63) // 64
+        ok = valid and next_off == exp_chunks * 64
+        if kind in remix_groups:
+            remix_groups[kind] = None  # duplicate non-consecutive group -> invalid
+        else:
+            remix_groups[kind] = vals[:total_count] if ok else None
+        cur_remix = None
 
     while pos < n:
         code = ev[pos]
@@ -133,6 +154,8 @@ def parse(data, path=None):
         pos += 1
         if code != 0x0E and cur_save is not None:
             _finish_save_group()
+        if code != 0x0F and cur_remix is not None:
+            _finish_remix_group()
         if code == 3:
             frame, port, buttons, sx, sy = struct.unpack_from("<iBHbb", ev, pos)
             if frame < 0:
@@ -164,6 +187,10 @@ def parse(data, path=None):
             if size >= 0x57:
                 s["scene_seed_draws"] = struct.unpack_from("<H", ev, pos + 0x51)[0]
                 s["scene_seed_prev"] = struct.unpack_from("<i", ev, pos + 0x53)[0]
+            if size >= 0x5B:
+                s["scene_frame_counter"] = struct.unpack_from("<I", ev, pos + 0x57)[0]
+            if size >= 0x63:
+                s["item_toggles"] = struct.unpack_from("<Q", ev, pos + 0x5B)[0]
             m.settings = s
         elif code == 6:
             f, addr, link, kind, x, y, z = struct.unpack_from("<iIBifff", ev, pos)
@@ -204,20 +231,43 @@ def parse(data, path=None):
                 buf = bytearray(chunk[:min(256, total_size)]) if total_size > 0 else bytearray()
                 cur_save = [f, kind, total_size, 256, buf, valid]
             else:
-                if total_size != cur_save[2] or offset != cur_save[3] or cur_save[2] == 0:
+                exp_bytes = 256 if cur_save[2] == 0 else ((cur_save[2] + 255) // 256) * 256
+                if total_size != cur_save[2] or offset != cur_save[3] or cur_save[2] == 0 or offset >= exp_bytes:
                     cur_save[5] = False
                 else:
                     take = min(256, max(0, total_size - offset))
                     cur_save[4].extend(chunk[:take])
                     cur_save[3] += 256
+        elif code == 0x0F:
+            kind, total_count, offset = struct.unpack_from("<B3xII", ev, pos)
+            words = struct.unpack_from("<64I", ev, pos + 0x0C)
+            if cur_remix is not None and cur_remix[0] != kind:
+                _finish_remix_group()
+            if cur_remix is None:
+                valid = (offset == 0) and (total_count > 0 or not any(words))
+                take = min(64, total_count)
+                vals = list(words[:take]) if total_count > 0 else []
+                cur_remix = [kind, total_count, 64, vals, valid]
+            else:
+                exp_elems = 64 if cur_remix[1] == 0 else ((cur_remix[1] + 63) // 64) * 64
+                if total_count != cur_remix[1] or offset != cur_remix[2] or cur_remix[1] == 0 or offset >= exp_elems:
+                    cur_remix[4] = False
+                else:
+                    take = min(64, max(0, total_count - offset))
+                    cur_remix[3].extend(words[:take])
+                    cur_remix[2] += 64
         pos += size
     _finish_save_group()
+    _finish_remix_group()
     for kind, groups in save_groups.items():
         # Earliest group with frame <= 0 (or earliest overall per spec 4.6)
         le0 = [g for g in groups if g[0] <= 0]
         chosen = max(le0, key=lambda g: g[0]) if le0 else min(groups, key=lambda g: g[0])
         if chosen[1] is not None:
             m.save_data[kind] = chosen[1]
+    for kind, vals in remix_groups.items():
+        if vals is not None:
+            m.remix_settings[kind] = vals
     return m
 
 

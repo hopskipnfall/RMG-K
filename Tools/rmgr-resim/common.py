@@ -26,7 +26,7 @@ def add_common_args(ap):
     ap.add_argument("--count-per-op", type=int, default=1,
                     help="CountPerOp (the J/US/Remix ROM database value is 1)")
     ap.add_argument("--sram", default="blank",
-                    help="starting SRAM image path (core byte order) or 'blank' (default; .rmgr SaveData is used when present)")
+                    help="starting SRAM image path (core byte order), 'blank' (default; uses .rmgr SaveData when present), or 'force-blank' (ignore SaveData)")
     ap.add_argument("--seedtrace", help="log (callback, pc, ra) of every seed write here (json); needs a DEBUGGER core and --cpu 0")
     ap.add_argument("--trace", help="write a per-callback trace of the stage timers (json) here")
     ap.add_argument("--verbose", action="store_true")
@@ -57,6 +57,8 @@ def make_emu(args, nplayers, save_data=None):
     e = emu.Emu(args.core, args.data, os.path.join(args.workdir, "cfg"), args.rom, args.gfx, args.rsp,
                 args.input, core_config(args), verbose=args.verbose, nplayers=nplayers)
     sram_arg = args.sram
+    if sram_arg == "force-blank":
+        return e
     if sram_arg not in ("blank", "auto", None, ""):
         with open(sram_arg, "rb") as f:
             e.set_sram(f.read())

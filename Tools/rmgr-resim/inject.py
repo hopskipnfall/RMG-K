@@ -174,13 +174,16 @@ def poke_settings(mem, mp, s, full_ports=False):
                 mem.w8(base + ssb.PORT_HANDICAP, s["port_handicap"][port])
 
 
-def apply_remix_state(mem, s, first_stocks=None):
-    """Apply Remix-only state: Toggles.asm live values and per-port starting stocks."""
+def apply_remix_state(mem, s, first_stocks=None, remix_settings=None):
+    """Apply Remix-only state: fv5 RemixSettings (0x0F) kinds 0/1/2 when present,
+    falling back to legacy 39 toggles and first_stocks for fv <= 4."""
     if ssb.REGION != "remix":
         return
-    if s.get("toggles"):
+    if remix_settings:
+        ssb.write_remix_settings(mem, remix_settings)
+    if (not remix_settings or 0 not in remix_settings) and s.get("toggles"):
         ssb.write_toggles(mem, s["toggles"])
-    if first_stocks:
+    if (not remix_settings or 1 not in remix_settings or 2 not in remix_settings) and first_stocks:
         for port, stocks in first_stocks.items():
             if stocks is not None and stocks >= 0:
                 mem.w32(ssb.STOCKMODE_TABLE + port * 4, 2)  # manual
@@ -274,6 +277,18 @@ def main():
 
     full_ports = (region == "remix") or (driver is not None)
     use_v4_recorder = args.v4_feed or (rm.family_version >= 4)
+    use_v5_recorder = rm.family_version >= 5
+    fc_inject = args.frame_counter
+    if (fc_inject is None and ssb.GLOBAL_FRAME_COUNTER is not None
+            and rm.settings.get("scene_seed_valid") and "scene_frame_counter" in rm.settings):
+        fc_inject = rm.settings["scene_frame_counter"]
+    it_lo_inject = args.item_toggles
+    it_hi_inject = args.item_toggles_ext
+    if "item_toggles" in rm.settings:
+        if it_lo_inject is None:
+            it_lo_inject = rm.settings["item_toggles"] & 0xFFFFFFFF
+        if it_hi_inject is None and ssb.REGION == "remix":
+            it_hi_inject = (rm.settings["item_toggles"] >> 32) & 0xFFFFFFFF
 
     st = {
         "n": 0, "rec": None, "opened": 0, "injected": False, "result": None, "t": time.time(),
@@ -355,7 +370,7 @@ def main():
         st["n"] += 1
         if st["rec"] is None:
             st["mem"] = ssb.Mem(e.map_rdram())
-            st["rec"] = ssb.Recorder(st["mem"], {"on_close": finish}, v4=use_v4_recorder)
+            st["rec"] = ssb.Recorder(st["mem"], {"on_close": finish}, v4=use_v4_recorder, v5=use_v5_recorder)
         rec = st["rec"]
         mem = st["mem"]
         scr = mem.r8(ssb.CURRENT_SCREEN)
@@ -366,18 +381,18 @@ def main():
                     st["scene_natural"] = mem.r32(ssb.RNG_SEED)
                     st["scene_frame_counter"] = ssb.read_frame_counter(mem)
                     mem.w32(ssb.RNG_SEED, args.scene_seed & 0xFFFFFFFF)
-                    if args.frame_counter is not None and ssb.GLOBAL_FRAME_COUNTER is not None:
-                        mem.w32(ssb.GLOBAL_FRAME_COUNTER, args.frame_counter & 0xFFFFFFFF)
+                    if fc_inject is not None and ssb.GLOBAL_FRAME_COUNTER is not None:
+                        mem.w32(ssb.GLOBAL_FRAME_COUNTER, fc_inject & 0xFFFFFFFF)
                     st["scene_cb"] = st["n"]
                     mi0 = ssb.read_match_info(mem)
                     if mi0 is not None and not args.no_settings:
                         if not args.no_toggles:
-                            apply_remix_state(mem, s, first_stocks)
+                            apply_remix_state(mem, s, first_stocks, remix_settings=rm.remix_settings)
                         poke_settings(mem, mi0["ptr"], s, full_ports=full_ports)
-                        if args.item_toggles is not None:
-                            mem.w32(mi0["ptr"] + ssb.MI_ITEM_TOGGLES, args.item_toggles & 0xFFFFFFFF)
-                        if args.item_toggles_ext is not None and ssb.REGION == "remix":
-                            mem.w32(ssb.ADDR_ITEM_TOGGLES_EXT, args.item_toggles_ext & 0xFFFFFFFF)
+                        if it_lo_inject is not None:
+                            mem.w32(mi0["ptr"] + ssb.MI_ITEM_TOGGLES, it_lo_inject & 0xFFFFFFFF)
+                        if it_hi_inject is not None and ssb.REGION == "remix":
+                            mem.w32(ssb.ADDR_ITEM_TOGGLES_EXT, it_hi_inject & 0xFFFFFFFF)
         st["pscr"] = scr
         # Recorder open point: first VS-match-screen callback with status 0/1
         if rec.state == "waiting" and scr == ssb.SCREEN_VS_MATCH:
@@ -391,8 +406,12 @@ def main():
                     rr_mode.value = 1
                     if not args.no_settings:
                         if not args.no_toggles:
-                            apply_remix_state(mem, s, first_stocks)
+                            apply_remix_state(mem, s, first_stocks, remix_settings=rm.remix_settings)
                         poke_settings(mem, mi["ptr"], s, full_ports=full_ports)
+                        if it_lo_inject is not None:
+                            mem.w32(mi["ptr"] + ssb.MI_ITEM_TOGGLES, it_lo_inject & 0xFFFFFFFF)
+                        if it_hi_inject is not None and ssb.REGION == "remix":
+                            mem.w32(ssb.ADDR_ITEM_TOGGLES_EXT, it_hi_inject & 0xFFFFFFFF)
                     if not args.no_seed and args.seed_phase == "capture":
                         mem.w32(ssb.RNG_SEED, s["rng_seed"])
                         st["seed_written_cb"] = st["n"]
