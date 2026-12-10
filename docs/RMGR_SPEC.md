@@ -157,7 +157,7 @@ Payload size: **9 bytes.**
 | 0x07 | 1 | `i8` | `stickX` | Stick X, signed. |
 | 0x08 | 1 | `i8` | `stickY` | Stick Y, signed. |
 
-**Countdown frame numbering (`smash64` `familyVersion` 4).** `N` is not a fixed constant: a full vanilla VS countdown is roughly 390 frames (90 entry frames plus 300 countdown frames), while Smash Remix, Sudden Death, or mid-countdown recording starts produce different counts. Recording begins at the first `game_status == 0` frame the recorder sees (once seated fighters exist); **readers must not assume any particular value of `N`**. Because the recorder only learns `N` when `game_status` transitions to `1` ("GO"), it buffers countdown frames in memory and renumbers them `-N`..`-1` at GO. If a match aborts before GO ever arrives, the `M` recorded countdown frames are numbered `-M`..`-1` and `MatchEnd.finalFrame` is `-1` (§4.3).
+**Countdown frame numbering (`smash64` `familyVersion` 4).** `N` is not a fixed constant: a full vanilla VS countdown is roughly 390 frames (90 entry frames plus 300 countdown frames), while Smash Remix, Sudden Death, or mid-countdown recording starts produce different counts. Recording begins at the first `game_status == 0` frame the recorder sees (once seated fighters exist); **readers must not assume any particular value of `N`**. Because the recorder only learns `N` when `game_status` transitions to `1` ("GO"), it buffers countdown frames in memory and renumbers them `-N`..`-1` at GO. If emulation stops or the session ends before GO ever arrives (START does nothing during the countdown, so a match cannot be quit in-game before GO), the `M` recorded countdown frames are numbered `-M`..`-1` and `MatchEnd.finalFrame` is `-1` (§4.3).
 
 **Raw device state vs. processed fighter inputs (`smash64`).** Ongoing frames (`frame >= 1`, and `frame == 0` in `familyVersion` 3 and earlier) read `FTStruct->input.pl`, the game's processed fighter input struct — the one representation available uniformly for both human and CPU ports. For human ports (`ftMainProcUpdateInterrupt`, `src/ft/ftmain.c`), `input.pl` differs from raw controller state (`gSYControllerDevices[port]`): holding `R` (`0x0010`) also sets `A|Z` (`0x8000 | 0x2000`), and `stickX`/`stickY` are clamped to `[-80, +80]` (and halved if the anti-piracy `LBBACKUP_ERROR_HALFSTICKRANGE` flag is set). For CPU ports, `input.pl` carries the AI's synthesized inputs (`ftComputerProcessAll`).
 
@@ -171,7 +171,7 @@ Payload size: **5 bytes.**
 
 | Offset | Size | Type | Field | Notes |
 | --: | --: | --- | --- | --- |
-| 0x00 | 4 | `i32` | `finalFrame` | The last ongoing `frame` (`>= 0`) recorded for this match (the ongoing-frame count minus 1, even if no `InputFrame` was written on that frame), or `-1` if the match ended/aborted before reaching frame `0` ("GO") — unaffected by negative countdown frames or `PauseFrame` events. (Writers before `smash64` `familyVersion` 4 wrote `0` when zero frames were recorded.) |
+| 0x00 | 4 | `i32` | `finalFrame` | The last ongoing `frame` (`>= 0`) recorded for this match (the ongoing-frame count minus 1, even if no `InputFrame` was written on that frame), or `-1` if emulation stopped or the session ended before reaching frame `0` ("GO") — unaffected by negative countdown frames or `PauseFrame` events. (Writers before `smash64` `familyVersion` 4 wrote `0` when zero frames were recorded.) |
 | 0x04 | 1 | `u8` | `endReason` | `0` aborted (match reset, screen exit, or the emulator/process stopped mid-match — these causes are not currently distinguished), `1` normal end. |
 
 Final per-port results (e.g. Smash's stocks-remaining placements) are not a universal concept across N64 titles and are **not** part of this event — see `MatchResult` (§5.5) for the `smash64` extension equivalent.
@@ -271,7 +271,7 @@ Payload size: **87 bytes** (76 in `familyVersion` 2, which lacks the four `scene
 | 0x02 | 1 | `u8` | `stockCountSetting` | 0-based (i.e. `2` means "3 stocks"). |
 | 0x03 | 1 | `u8` | `timeLimitMinutes` | `100` = infinite. |
 | 0x04 | 1 | `u8` | `damageRatio` | `50` = 50%, `200` = 200%. |
-| 0x05 | 1 | `u8` | `itemFrequency` | `0` none .. `5` high. |
+| 0x05 | 1 | `u8` | `itemFrequency` | `0` none, `1` very low, `2` low, `3` medium, `4` high, `5` very high. |
 | 0x06 | 1 | `u8` | `teamsEnabled` | `0` off, `1` on. |
 | 0x07 | 1 | `u8` | `handicapMode` | `0` off, `1` on, `2` auto. |
 | 0x08 | 4 | `u8[4]` | `characterId` | Per port 0-3. See §8.1. Meaningless for a port whose `MatchStart.slotType == 2` (empty). |
@@ -321,9 +321,9 @@ Payload size: **87 bytes** (76 in `familyVersion` 2, which lacks the four `scene
 | 0x49 | 1 | `u8` | `cameraMode` | Stage setting. |
 | 0x4A | 1 | `u8` | `yoshiIslandCloudAnims` | Stage setting. |
 | 0x4B | 1 | `u8` | `teamAttack` | `0` off, `1` on. Whether teammates can hurt each other; only applies when `teamsEnabled` is `1`. Added in `familyVersion` 2. |
-| 0x4C | 4 | `i32` | `sceneSeed` | `sSYUtilsRandomSeed` read on the first frame callback where the current-screen id became the VS battle screen (`0x16`), before stage setup ran. The seed a replayer must load; see the note below the table. `0` when `sceneSeedValid` is `0`. Added in `familyVersion` 3. |
-| 0x50 | 1 | `u8` | `sceneSeedValid` | `1` if `sceneSeed` was captured at the screen switch and passed the recorder's self-check; `0` if unknown (see the note below). When `0`, `sceneSeed`, `sceneSeedDraws` and `sceneSeedPrev` are `0`. Added in `familyVersion` 3. |
-| 0x51 | 2 | `u16` | `sceneSeedDraws` | Number of RNG draws from `sceneSeed` to `rngSeed`: stepping `sceneSeed` through the LCG this many times gives `rngSeed`. These are the stage-setup draws plus any before the recorder opened the file. Added in `familyVersion` 3. |
+| 0x4C | 4 | `i32` | `sceneSeed` | `sSYUtilsRandomSeed` read on the first frame callback where the current-screen id became the VS battle screen (`0x16`), before stage setup ran. The seed a replayer must load; see the note below the table. Written whenever a screen switch was observed (`0` when no switch was seen). Added in `familyVersion` 3. |
+| 0x50 | 1 | `u8` | `sceneSeedValid` | `1` if `sceneSeed` was captured at the screen switch and passed the recorder's self-check; `0` if no switch was seen (in which case `sceneSeed`, `sceneSeedDraws` and `sceneSeedPrev` are `0`) or if the self-check did not verify reachability (`sceneSeed` and `sceneSeedPrev` are still written, `sceneSeedDraws` is `0`). Added in `familyVersion` 3. |
+| 0x51 | 2 | `u16` | `sceneSeedDraws` | Number of RNG draws from `sceneSeed` to `rngSeed`: stepping `sceneSeed` through the LCG this many times gives `rngSeed`, saturated at `65535` (`0xFFFF`) if the verified count exceeds `u16` range, and `0` when `sceneSeedValid` is `0`. These are the stage-setup and fighter-spawn draws plus any before the recorder opened the file. Added in `familyVersion` 3. |
 | 0x53 | 4 | `i32` | `sceneSeedPrev` | The seed on the last frame callback before the switch (the last callback on the previous screen). Added in `familyVersion` 3. |
 
 **RNG seed and determinism.** The game has one RNG: `sSYUtilsRandomSeed` (`0x8003B940` on US/Remix, `0x8003BD50` on JP; big-endian `s32`), a classic LCG. Every "random" draw anywhere — item spawns, CPU decisions, hit-effect variance, damage rolls, Whispy Woods' timing, and more — advances it via `seed = (seed * 214013 + 2531011) mod 2^32`. There's no per-mechanic seed, and any 32-bit value is valid state. It is never reset; it keeps advancing from power-on, including on menus.
@@ -339,7 +339,7 @@ Payload size: **87 bytes** (76 in `familyVersion` 2, which lacks the four `scene
 
 It must not write the seed any later, and it must not use `rngSeed`. Verified on a real session: injecting only this seed, the recorded inputs and settings reproduced all 11681 frames of a Dream Land match exactly.
 
-Self-check. When the file is opened, the recorder steps `sceneSeed` through the LCG up to 256 times looking for the live seed. If it finds it, the step count is stored as `sceneSeedDraws`. If not, the capture was stale or wrong and the recorder writes `sceneSeedValid = 0` instead of a bad value. Because `rngSeed` is read at the same moment, `sceneSeedDraws` also relates an old-style `rngSeed` to `sceneSeed`: the stage-setup draws already happened by the time it was read.
+Self-check. When the file is opened, the recorder always stores the captured `sceneSeed` and `sceneSeedPrev` whenever a screen switch was observed, and steps `sceneSeed` through the LCG up to 1,000,000 times looking for the live seed (Smash Remix draws roughly 970 times per fighter during battle load, so 4-player matches exceed older 256-draw limits). If it finds the live seed, `sceneSeedValid` is set to `1` and the step count is stored as `sceneSeedDraws` (saturated at `65535` if larger than `u16`). If not, `sceneSeedValid` stays `0` and `sceneSeedDraws` is `0` to mark the capture as unverified without discarding `sceneSeed`. Because `rngSeed` is read at the same moment, `sceneSeedDraws` also relates an old-style `rngSeed` to `sceneSeed`: the stage-setup and fighter-spawn draws already happened by the time it was read.
 
 `sceneSeedPrev` is the seed one callback earlier. It equals `sceneSeed` unless a draw fell between the last callback on the previous screen and the switch callback. `sceneSeed` is the value to use; the recorder logs a warning if the two differ, and a replayer that sees them differ should treat the capture as less certain.
 
@@ -527,7 +527,7 @@ Payload size: **4 bytes.**
 
 | Offset | Size | Type | Field | Notes |
 | --: | --: | --- | --- | --- |
-| 0x00 | 4 | `i8[4]` | `placements` | Final stocks remaining, per port 0-3. `-1` for any port that was never seated. |
+| 0x00 | 4 | `i8[4]` | `placements` | Final stocks remaining, per port 0-3 (0-based, same convention as `StateFrame.stocksRemaining`). `-1` for any port that was eliminated (0 stocks left) as well as any port that was never seated. |
 
 ### 5.6 RNG Seed — code `0x0C`
 
@@ -992,7 +992,7 @@ No Japanese names exist for any of the states below — like `ItemUpdate`'s `kin
 
 Governs the recorder's own state machine (not written to the file directly, but explains the `frame` counter's range, `PauseFrame` emission, and `MatchEnd.endReason`):
 
-- `0` (`nSCBattleGameStatusWait`): pre-match countdown. From `smash64` `familyVersion` 4, recording begins at the first `game_status == 0` frame the recorder sees (once seated fighters exist); these frames produce normal `InputFrame`/`StateFrame`/`RngSeed`/`ItemUpdate`/`StageHazardUpdate` events, buffered and renumbered `-N`..`-1` at GO (`-M`..`-1` if aborted before GO). `N` varies (~390 frames for a full vanilla countdown, ~90 entry + 300 countdown; loading a savestate to rewind during the countdown inflates `N` because previously buffered frames remain); readers must not assume a fixed `N`. (In `familyVersion` 3 and earlier, `game_status == 0` frames were not recorded.)
+- `0` (`nSCBattleGameStatusWait`): pre-match countdown. From `smash64` `familyVersion` 4, recording begins at the first `game_status == 0` frame the recorder sees (once seated fighters exist); these frames produce normal `InputFrame`/`StateFrame`/`RngSeed`/`ItemUpdate`/`StageHazardUpdate` events, buffered and renumbered `-N`..`-1` at GO (`-M`..`-1` if emulation stops or the session ends before GO). `N` varies (~390 frames for a full vanilla countdown, ~90 entry + 300 countdown; loading a savestate to rewind during the countdown inflates `N` because previously buffered frames remain); readers must not assume a fixed `N`. (In `familyVersion` 3 and earlier, `game_status == 0` frames were not recorded.)
 - `1` (`nSCBattleGameStatusGo`): ongoing match. `frame == 0` is the first frame this state is observed ("GO"), and each ongoing frame advances `frame` by `1` (`0, 1, 2, ...`).
 - `2` (`nSCBattleGameStatusPause`): paused. From `smash64` `familyVersion` 4, produces `PauseFrame` events for all 4 ports (§5.7) without advancing `frame` and without `StateFrame`/`RngSeed`/`ItemUpdate`/`StageHazardUpdate`. (Skipped in `familyVersion` 3 and earlier.)
 - `3` (`nSCBattleGameStatusUnpause`): unpausing (the unpause START frame plus 20 camera-restore frames for a normal pause, or 0 extra restore frames for `nIFPauseKindPlayerNA`, while `gcRunAll()` remains halted). From `smash64` `familyVersion` 4, continues emitting `PauseFrame` events (§5.7) with `pauseIndex` incrementing until `game_status` returns to `1`.
