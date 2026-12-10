@@ -15,11 +15,11 @@
 
 namespace
 {
-// The seven absolute addresses that move between regions. Everything
+// The nine absolute addresses that move between regions. Everything
 // pointer-relative (MI_*, PORT_*, PS_*, GOBJ_*, ...) is identical on US and
 // JP. Remix and the US builds share the US set; JP values come from the
-// smashremix docs ram-map-vanilla-jp.md / ram-map-19xxte-jp.md (decomp JP
-// symbols + ROM reference scan; not yet confirmed against a live emulator).
+// smashremix docs ram-map-vanilla-jp.md / ram-map-19xxte-jp.md and direct
+// verification against the JP ROM / ssb-decomp-re.
 struct RegionAddrs
 {
     uint32_t currentScreen;
@@ -29,14 +29,27 @@ struct RegionAddrs
     uint32_t gcCommonLinks;
     uint32_t whispyStatus;
     uint32_t whispyLr;
+    uint32_t controllerDevices; // gSYControllerDevices[4] (stride 0x0A)
+    uint32_t pausePlayer;       // sIFCommonBattlePausePlayer (u8, 0-3)
 };
 
-// screen, reset flag, match info ptr, RNG seed, gGCCommonLinks[0], then
-// gGRCommonStruct (0x801313F0) + 0x26 / + 0x2A (Dream Land's Whispy view).
+// screen, reset flag, match info ptr, RNG seed, gGCCommonLinks[0],
+// gGRCommonStruct (0x801313F0 US / 0x8012EF80 JP) + 0x26 / + 0x2A,
+// gSYControllerDevices[0], sIFCommonBattlePausePlayer.
 constexpr RegionAddrs kUsAddrs = {0x800A4AD0, 0x800A4AE2, 0x800A50E8, 0x8003B940,
-                                  0x800466F0, 0x80131416, 0x8013141A};
+                                  0x800466F0, 0x80131416, 0x8013141A,
+                                  0x80045228, 0x801317E4};
 constexpr RegionAddrs kJpAddrs = {0x800A2A90, 0x800A2AA2, 0x800A30A8, 0x8003BD50,
-                                  0x800466E0, 0x8012EFA6, 0x8012EFAA};
+                                  0x800466E0, 0x8012EFA6, 0x8012EFAA,
+                                  0x80045218, 0x8012F374};
+
+// SYController layout (src/sys/controller.h, size 0x0A):
+// +0x00 u16 button_hold, +0x02 u16 button_tap, +0x04 u16 button_update,
+// +0x06 u16 button_release, +0x08 s8 stick_range.x, +0x09 s8 stick_range.y.
+constexpr uint32_t SY_CONTROLLER_STRIDE      = 0x0A;
+constexpr uint32_t SY_CONTROLLER_BUTTON_HOLD = 0x00;
+constexpr uint32_t SY_CONTROLLER_STICK_X     = 0x08;
+constexpr uint32_t SY_CONTROLLER_STICK_Y     = 0x09;
 
 ReplayMemory::RomVariant s_RomVariantInternal = ReplayMemory::RomVariant::Unknown;
 
@@ -530,6 +543,26 @@ PortPlayerState ReadPortPlayerState(uint32_t matchInfoPtr, int port)
     }
 
     return state;
+}
+
+ControllerInput ReadControllerDevice(int port)
+{
+    ControllerInput input{};
+    if (port < 0 || port >= 4)
+    {
+        return input;
+    }
+
+    const uint32_t base = Addrs().controllerDevices + static_cast<uint32_t>(port) * SY_CONTROLLER_STRIDE;
+    input.buttons = m64p::Core.DebugMemRead16(base + SY_CONTROLLER_BUTTON_HOLD);
+    input.stickX  = static_cast<int8_t>(m64p::Core.DebugMemRead8(base + SY_CONTROLLER_STICK_X));
+    input.stickY  = static_cast<int8_t>(m64p::Core.DebugMemRead8(base + SY_CONTROLLER_STICK_Y));
+    return input;
+}
+
+uint8_t ReadPausingPort(void)
+{
+    return m64p::Core.DebugMemRead8(Addrs().pausePlayer);
 }
 
 std::vector<ItemObject> ReadItemObjects(void)
