@@ -18,6 +18,12 @@
 #include <string>
 #include <vector>
 
+// The largest prediction window a GekkoNet session can have. GekkoNet keeps
+// window + 2 states, so a load goes back at most window + 1 frames before its
+// newest save. Shared with Replay.cpp so its rollback checkpoint ring is
+// statically guaranteed to cover the full rollback depth.
+constexpr int kGekkoMaxPredictionWindow = 10;
+
 // Describes one remote peer in a lobby-driven session. Each non-local
 // slot needs its own endpoint — GekkoNet's gekko_add_actor takes a
 // per-actor address, and in a 3-/4-player room every remote talks to
@@ -219,6 +225,7 @@ class rmgk_gekko
     // it and connects to the players.
     static void provide_join_state(std::vector<unsigned char> state);
     static bool execute();
+    static bool is_executing();
     // Rollback presentation pacer. The core invokes this through the video
     // plugin rendering callback immediately before OpenGL or Vulkan presents.
     static void pace_before_present();
