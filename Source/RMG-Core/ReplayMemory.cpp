@@ -83,6 +83,9 @@ constexpr uint32_t MI_HANDICAP_MODE      = 0x08;
 // MI_TEAMS_ENABLED is also set. Remix 2.0.1 keeps it here (Global.asm).
 constexpr uint32_t MI_TEAM_ATTACK        = 0x09;
 constexpr uint32_t MI_DAMAGE_RATIO       = 0x0B;
+// SCBattleState.item_toggles (u32 bitmask of enabled items; identical offset
+// on vanilla NA/JP, 19XXTE, and Smash Remix).
+constexpr uint32_t MI_ITEM_TOGGLES       = 0x0C;
 constexpr uint32_t MI_GAME_STATUS        = 0x11;
 constexpr uint32_t MI_ITEM_FREQUENCY     = 0x1C;
 constexpr uint32_t MI_PORT_STRUCT_BASE   = 0x20;
@@ -400,6 +403,10 @@ constexpr uint32_t ADDR_REMIX_YOSHI_ISLAND_CLOUD_ANIMS = 0x80467060;
 // Global.get_random_int_safe_ and Rage smoke particles).
 constexpr uint32_t ADDR_REMIX_GLOBAL_FRAME_COUNTER  = 0x8003CB30;
 
+// Smash Remix Item.EXTENDED_ENABLED_BITMASK (high 32 bits of the 64-bit item
+// switch bitmask; bit 0 = Stopwatch).
+constexpr uint32_t ADDR_REMIX_EXTENDED_ITEM_TOGGLES = 0x8044571C;
+
 // Toggles.block_head_table[0..4] on Smash Remix 2.0.1: head pointers for the
 // five saved toggle lists (block_remix, block_gameplay, block_music,
 // block_stage, block_pokemon). Each Menu.entry node stores u32 type at +0x00,
@@ -525,6 +532,7 @@ MatchInfo ReadMatchInfo(void)
     info.timeLimitMinutes    = m64p::Core.DebugMemRead8(matchInfoPtr + MI_TIME_LIMIT);
     info.stockCountSetting   = m64p::Core.DebugMemRead8(matchInfoPtr + MI_STOCK_COUNT);
     info.damageRatio         = m64p::Core.DebugMemRead8(matchInfoPtr + MI_DAMAGE_RATIO);
+    info.itemToggles         = m64p::Core.DebugMemRead32(matchInfoPtr + MI_ITEM_TOGGLES);
     info.itemFrequency       = m64p::Core.DebugMemRead8(matchInfoPtr + MI_ITEM_FREQUENCY);
     info.gameStatus          = m64p::Core.DebugMemRead8(matchInfoPtr + MI_GAME_STATUS);
     info.matchWasReset       = m64p::Core.DebugMemRead8(Addrs().matchResetFlag) != 0;
@@ -772,6 +780,15 @@ uint32_t ReadGlobalFrameCounter(void)
         return 0;
     }
     return m64p::Core.DebugMemRead32(ADDR_REMIX_GLOBAL_FRAME_COUNTER);
+}
+
+uint32_t ReadExtendedItemToggles(void)
+{
+    if (s_RomVariantInternal != RomVariant::Remix)
+    {
+        return 0;
+    }
+    return m64p::Core.DebugMemRead32(ADDR_REMIX_EXTENDED_ITEM_TOGGLES);
 }
 
 std::vector<uint32_t> ReadRemixTogglesList(void)

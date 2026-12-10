@@ -268,6 +268,7 @@ std::vector<ItemObject> ReadItemObjects(void) { return {}; }
 StageHazards ReadStageHazards(uint8_t) { return StageHazards{false, false}; }
 RemixSettings ReadRemixSettings(void) { return RemixSettings{}; }
 uint32_t ReadGlobalFrameCounter(void) { return 0; }
+uint32_t ReadExtendedItemToggles(void) { return 0; }
 std::vector<uint32_t> ReadRemixTogglesList(void) { return {}; }
 std::array<uint32_t, kRemixCssPanelElementCount> ReadRemixCssPanelSettings(void) { return {}; }
 std::array<uint32_t, kRemixModeGlobalCount> ReadRemixModeGlobals(void) { return {}; }

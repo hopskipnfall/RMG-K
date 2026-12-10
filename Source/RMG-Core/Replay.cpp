@@ -301,8 +301,13 @@ struct MatchSettingsEvent
     // (0x8003CB30) read at the exact 0x16 screen-switch callback together with
     // sceneSeed. Zero when no switch was observed or on non-Remix builds.
     uint32_t sceneFrameCounter;
+    // Added in smash64 familyVersion 5. Per-item enabled bitmask: low 32 bits
+    // are *MATCH_INFO_PTR + 0x0C (SCBattleState.item_toggles) on all smash64
+    // builds; high 32 bits are Smash Remix Item.EXTENDED_ENABLED_BITMASK
+    // (0x8044571C), 0 on non-Remix builds.
+    uint64_t itemToggles;
 };
-static_assert(sizeof(MatchSettingsEvent) == 91, "MatchSettingsEvent must be 91 bytes");
+static_assert(sizeof(MatchSettingsEvent) == 99, "MatchSettingsEvent must be 99 bytes");
 static_assert(offsetof(MatchSettingsEvent, rngSeed) == 0x20, "MatchSettingsEvent::rngSeed must be at 0x20");
 static_assert(offsetof(MatchSettingsEvent, teamAttack) == 0x4B, "MatchSettingsEvent::teamAttack must be at 0x4B");
 static_assert(offsetof(MatchSettingsEvent, sceneSeed) == 0x4C, "MatchSettingsEvent::sceneSeed must be at 0x4C");
@@ -310,6 +315,7 @@ static_assert(offsetof(MatchSettingsEvent, sceneSeedValid) == 0x50, "MatchSettin
 static_assert(offsetof(MatchSettingsEvent, sceneSeedDraws) == 0x51, "MatchSettingsEvent::sceneSeedDraws must be at 0x51");
 static_assert(offsetof(MatchSettingsEvent, sceneSeedPrev) == 0x53, "MatchSettingsEvent::sceneSeedPrev must be at 0x53");
 static_assert(offsetof(MatchSettingsEvent, sceneFrameCounter) == 0x57, "MatchSettingsEvent::sceneFrameCounter must be at 0x57");
+static_assert(offsetof(MatchSettingsEvent, itemToggles) == 0x5B, "MatchSettingsEvent::itemToggles must be at 0x5B");
 
 constexpr size_t kRemixSettingsChunkElements = 64;
 
@@ -1342,6 +1348,9 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
         settingsEvent.timeLimitMinutes  = matchInfo.timeLimitMinutes;
         settingsEvent.damageRatio       = matchInfo.damageRatio;
         settingsEvent.itemFrequency     = matchInfo.itemFrequency;
+        settingsEvent.itemToggles       =
+            static_cast<uint64_t>(matchInfo.itemToggles) |
+            (static_cast<uint64_t>(ReplayMemory::ReadExtendedItemToggles()) << 32);
         settingsEvent.teamsEnabled      = matchInfo.teamsEnabled ? 1 : 0;
         settingsEvent.handicapMode      = matchInfo.handicapMode;
         settingsEvent.teamAttack        = matchInfo.teamAttack ? 1 : 0;

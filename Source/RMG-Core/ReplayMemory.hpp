@@ -142,6 +142,7 @@ struct MatchInfo
     uint8_t  timeLimitMinutes; // 100 = infinite
     uint8_t  stockCountSetting;
     uint8_t  damageRatio;      // 50 = 50%, 200 = 200%
+    uint32_t itemToggles;      // SCBattleState.item_toggles (+0x0C), low 32 bits of item switch bitmask
     uint8_t  itemFrequency;
     uint8_t  gameStatus;       // 0 pre-match countdown, 1 ongoing, 2 paused, 5 ended
     bool     matchWasReset;
@@ -319,6 +320,10 @@ RemixSettings ReadRemixSettings(void);
 // by Global.get_random_int_safe_ and Rage smoke). Returns 0 on non-Remix
 // builds (vanilla NA/JP and 19XXTE do not read it for gameplay or RNG).
 uint32_t ReadGlobalFrameCounter(void);
+
+// Smash Remix Item.EXTENDED_ENABLED_BITMASK (0x8044571C, high 32 bits of the
+// 64-bit item switch bitmask; bit 0 = Stopwatch). Returns 0 on non-Remix builds.
+uint32_t ReadExtendedItemToggles(void);
 
 // Walks Smash Remix's Toggles.block_head_table[0..4] (0x80469DEC on Remix
 // 2.0.1) in list order, skipping TITLE (0) and INPUT (11) entries, and returns

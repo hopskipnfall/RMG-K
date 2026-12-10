@@ -268,6 +268,7 @@ struct ParsedRmgr
     std::map<uint8_t, uint16_t> eventSizes;
     std::vector<uint8_t> eventOrder;
     uint32_t sceneFrameCounter = 0;
+    uint64_t itemToggles = 0;
     uint8_t  sceneSeedValid = 0;
     int32_t  sceneSeed = 0;
     std::vector<ParsedRemixChunk> remixChunks;
@@ -324,10 +325,11 @@ ParsedRmgr ParseRmgr(const std::filesystem::path& path)
         const uint8_t* p = ev.data() + pos;
         if (code == 0x08) // MatchSettings
         {
-            CHECK(sz >= 91);
+            CHECK(sz == 99);
             out.sceneSeed         = ReadLE<int32_t>(p + 0x4C);
             out.sceneSeedValid    = p[0x50];
             out.sceneFrameCounter = ReadLE<uint32_t>(p + 0x57);
+            out.itemToggles       = ReadLE<uint64_t>(p + 0x5B);
         }
         else if (code == 0x0F) // RemixSettings
         {
@@ -553,6 +555,10 @@ int main(void)
         WriteBE32(0x80504788, 1u);          // 20: tugOfWarIs1v1
         WriteBE32(0x8048B174, 0u);          // 21: isSaltyRunback (keep 0 so match doesn't trigger runback end)
 
+        // Populate low 32b (*MATCH_INFO_PTR + 0x0C) and high 32b (Remix 0x8044571C) item toggles
+        WriteBE32(kMatchInfoAddr + 0x0C, 0x000F1234u);
+        WriteBE32(0x8044571C, 0x00000001u);
+
         const std::vector<uint32_t> expectedKind2 = {
             0x00F7u, 3u, 1u, 45u, 1u, 250u,
             0xFFu, 0x05u, 0xFEu, 0x03u,
@@ -564,10 +570,11 @@ int main(void)
 
         const ParsedRmgr rm = ParseRmgr(tmpDir / "remix_full-1.rmgr");
         CHECK(rm.familyVersion == 5);
-        CHECK(rm.eventSizes.at(0x08) == 91);
+        CHECK(rm.eventSizes.at(0x08) == 99);
         CHECK(rm.eventSizes.at(0x0F) == 268);
         CHECK(rm.sceneSeedValid == 1);
         CHECK(rm.sceneFrameCounter == 707u);
+        CHECK(rm.itemToggles == 0x00000001000F1234ull);
 
         // RemixSettings must appear immediately after MatchSettings (0x08) and
         // before the first InputFrame (0x03).
@@ -675,13 +682,16 @@ int main(void)
             ClearRdram();
             g_GoodName = tc.goodName;
             SetupBasicMatchRdram(tc.addrs);
+            WriteBE32(kMatchInfoAddr + 0x0C, 0x000A55AAu);
+            WriteBE32(0x8044571C, 0xDEADBEEFu); // must be ignored on non-Remix
             RunShortMatch(tmpDir / (std::string(tc.fileTag) + ".rmgr"), tc.addrs, true, 999u, 1020u);
             const ParsedRmgr rm = ParseRmgr(tmpDir / (std::string(tc.fileTag) + "-1.rmgr"));
             CHECK(rm.familyVersion == 5);
-            CHECK(rm.eventSizes.at(0x08) == 91);
+            CHECK(rm.eventSizes.at(0x08) == 99);
             CHECK(rm.eventSizes.at(0x0F) == 268);
             CHECK(rm.remixChunks.empty());
             CHECK(rm.sceneFrameCounter == 0u);
+            CHECK(rm.itemToggles == 0x00000000000A55AAull);
         }
     }
 
@@ -813,6 +823,6 @@ int main(void)
 
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
-    std::cout << "ALL FV5 COMMIT-1 UNIT TESTS PASSED" << std::endl;
+    std::cout << "ALL FV5 UNIT TESTS PASSED" << std::endl;
     return 0;
 }
