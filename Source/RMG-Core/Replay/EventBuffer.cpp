@@ -108,36 +108,19 @@ std::vector<std::uint8_t> EventBuffer::CopyToVector() const
     return out;
 }
 
-void EventBuffer::DetachedBuffer::ForEachSlice(
-    std::size_t begin, std::size_t end,
-    const std::function<void(const std::uint8_t*, std::size_t)>& fn) const
-{
-    assert(this->size <= this->slabs.size() * kSlabSize);
-    const std::size_t clampedEnd = std::min(end, this->size);
-    std::size_t pos = std::min(begin, clampedEnd);
-    while (pos < clampedEnd)
-    {
-        const std::size_t slabIdx = pos / kSlabSize;
-        const std::size_t slabOff = pos % kSlabSize;
-        const std::size_t chunk = std::min(clampedEnd - pos, kSlabSize - slabOff);
-        fn(this->slabs[slabIdx]->data() + slabOff, chunk);
-        pos += chunk;
-    }
-}
-
 EventBuffer::DetachedBuffer EventBuffer::Detach() noexcept
 {
     assert(this->size_ <= this->slabs_.size() * kSlabSize);
     if (this->failed_)
     {
         this->size_ = 0;
-        this->failed_ = false;
-        return {};
+        return {{}, 0u, true};
     }
     DetachedBuffer out;
     out.slabs = std::move(this->slabs_);
     this->slabs_.clear();
     out.size = std::exchange(this->size_, 0u);
+    out.failed = false;
     assert(this->size_ <= this->slabs_.size() * kSlabSize);
     return out;
 }

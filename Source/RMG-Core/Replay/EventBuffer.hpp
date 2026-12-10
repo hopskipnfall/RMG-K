@@ -10,10 +10,11 @@
 #ifndef CORE_REPLAY_EVENTBUFFER_HPP
 #define CORE_REPLAY_EVENTBUFFER_HPP
 
+#include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <vector>
 
@@ -34,10 +35,23 @@ class EventBuffer
     {
         std::vector<std::unique_ptr<Slab>> slabs;
         std::size_t size = 0;
+        bool failed = false;
 
-        // Invokes fn(ptr, len) for each contiguous slice covering [begin, end).
-        void ForEachSlice(std::size_t begin, std::size_t end,
-                          const std::function<void(const std::uint8_t*, std::size_t)>& fn) const;
+        // Invokes fn(ptr, len) for each contiguous slab slice covering [0, size).
+        template <typename Fn>
+        void ForEachSlice(Fn&& fn) const
+        {
+            assert(this->size <= this->slabs.size() * kSlabSize);
+            std::size_t pos = 0;
+            while (pos < this->size)
+            {
+                const std::size_t slabIdx = pos / kSlabSize;
+                const std::size_t slabOff = pos % kSlabSize;
+                const std::size_t chunk = std::min(this->size - pos, kSlabSize - slabOff);
+                fn(this->slabs[slabIdx]->data() + slabOff, chunk);
+                pos += chunk;
+            }
+        }
     };
 
     // Constructs an empty buffer.
@@ -72,8 +86,8 @@ class EventBuffer
     // Copies the full buffer into a flat vector (off-thread / test-only; never call on the emulation thread).
     std::vector<std::uint8_t> CopyToVector() const;
 
-    // Moves slab storage out in O(1) (noexcept) and leaves this buffer empty and reusable.
-    // Returns an empty buffer and clears Failed() if this buffer was in a failed state.
+    // Moves slab storage out in O(1) (noexcept) and leaves this buffer empty.
+    // Does not clear Failed() (only Clear() does); if failed, returns an empty failed handle.
     DetachedBuffer Detach() noexcept;
 
   private:

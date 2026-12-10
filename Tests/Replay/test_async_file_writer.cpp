@@ -9,9 +9,11 @@
  */
 #include "Callback.hpp"
 #include "Replay/AsyncFileWriter.hpp"
+#include "Replay/RmgrWriter.hpp"
 
 #include <zlib.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -20,7 +22,9 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -38,6 +42,15 @@ std::vector<std::string> GetWarnings()
 {
     std::lock_guard<std::mutex> lock(g_WarnMutex);
     return g_Warnings;
+}
+
+bool HasWarningContaining(const char* needle)
+{
+    for (const std::string& msg : GetWarnings())
+    {
+        if (msg.find(needle) != std::string::npos) { return true; }
+    }
+    return false;
 }
 
 int g_Failures = 0;
@@ -61,11 +74,32 @@ std::uint32_t ReadLe32(const std::uint8_t* p)
            (static_cast<std::uint32_t>(p[3]) << 24);
 }
 
+std::int32_t ReadLeS32(const std::uint8_t* p)
+{
+    return static_cast<std::int32_t>(ReadLe32(p));
+}
+
 std::vector<std::uint8_t> ReadFileBytes(const std::filesystem::path& path)
 {
     std::ifstream in(path, std::ios::binary);
     return std::vector<std::uint8_t>(
         std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+bool DecompressRmgrFile(const std::filesystem::path& path, std::vector<std::uint8_t>& outStream)
+{
+    const auto fileBytes = ReadFileBytes(path);
+    if (fileBytes.size() < rmgk::replay::kHeaderSize) { return false; }
+    if (std::memcmp(fileBytes.data(), "RMGR", 4) != 0) { return false; }
+    if (fileBytes[0x04] != rmgk::replay::kContainerVersion) { return false; }
+    const std::uint32_t uncompLen = ReadLe32(fileBytes.data() + 0x80);
+    const std::uint32_t compLen = ReadLe32(fileBytes.data() + 0x84);
+    if (fileBytes.size() != rmgk::replay::kHeaderSize + compLen) { return false; }
+    outStream.resize(uncompLen);
+    uLongf destLen = uncompLen;
+    return uncompress(outStream.data(), &destLen,
+                      fileBytes.data() + rmgk::replay::kHeaderSize, compLen) == Z_OK &&
+           destLen == uncompLen;
 }
 
 std::filesystem::path MakeTempDir(const std::string& tag)
@@ -77,161 +111,195 @@ std::filesystem::path MakeTempDir(const std::string& tag)
     return dir;
 }
 
+std::vector<std::uint8_t> MakeIncompressiblePayload(std::size_t bytes, std::uint32_t seed)
+{
+    std::vector<std::uint8_t> out(bytes);
+    std::uint32_t state = seed;
+    for (std::uint8_t& b : out)
+    {
+        state = state * 1664525u + 1013904223u;
+        b = static_cast<std::uint8_t>(state >> 24);
+    }
+    return out;
+}
+
 void TestDetachAndReuse()
 {
     using namespace rmgk::replay;
 
-    // 1. EventBuffer::Detach leaves the buffer empty and safely reusable across slabs.
     EventBuffer buf;
     std::vector<std::uint8_t> data(EventBuffer::kSlabSize + 32u, 0x42u);
     CHECK(buf.Append(data.data(), data.size()));
     const auto detached = buf.Detach();
-    CHECK(detached.size == data.size());
-    CHECK(buf.Size() == 0u);
-    CHECK(!buf.Failed());
+    CHECK(!detached.failed && detached.size == data.size());
+    CHECK(buf.Size() == 0u && !buf.Failed());
 
     const std::array<std::uint8_t, 5> next = {1, 2, 3, 4, 5};
     CHECK(buf.Append(next.data(), next.size()));
-    CHECK(buf.Size() == 5u);
     const auto flat = buf.CopyToVector();
     CHECK(flat.size() == 5u && std::memcmp(flat.data(), next.data(), 5u) == 0);
 
-    // 2. Detaching a failed buffer returns empty and clears Failed().
+    // Detach() must NOT clear Failed(); only Clear()/Reset() clears it.
     buf.MarkFailed();
-    const auto emptyDetached = buf.Detach();
-    CHECK(emptyDetached.size == 0u);
-    CHECK(!buf.Failed());
-    CHECK(buf.Append(next.data(), next.size()));
+    const auto failedDetached = buf.Detach();
+    CHECK(failedDetached.failed && failedDetached.size == 0u);
+    CHECK(buf.Failed());
+    CHECK(!buf.Append(next.data(), next.size()));
+    buf.Clear();
+    CHECK(!buf.Failed() && buf.Append(next.data(), next.size()));
 
-    // 3. RmgrWriter::Detach resets eventPayloadsWritten_ so the next match can write EventPayloads.
     RmgrWriter w;
     CHECK(w.WriteEventPayloads({}));
     CHECK(w.WriteMatchEnd({10, MatchEndReason::Normal}));
     const auto detachedMatch = w.Detach();
-    CHECK(detachedMatch.size > 0u);
-    CHECK(w.WriteEventPayloads({}));
-    CHECK(!w.Failed());
+    CHECK(!detachedMatch.failed && detachedMatch.size > 0u);
+    CHECK(w.WriteEventPayloads({}) && !w.Failed());
+
+    // Failed RmgrWriter stays failed across Detach() until Reset().
+    CHECK(!w.WriteInputFrame({0, 99u, 0u, 0, 0}));
+    CHECK(w.Failed());
+    const auto failedMatch = w.Detach();
+    CHECK(failedMatch.failed && failedMatch.size == 0u);
+    CHECK(w.Failed());
+    CHECK(!w.WriteEventPayloads({}));
+    w.Reset();
+    CHECK(!w.Failed() && w.WriteEventPayloads({}));
 }
 
-void TestDeflateRoundTripAndDeferredSaves()
+void TestDeflateRoundTrip()
 {
     using namespace rmgk::replay;
 
     const std::filesystem::path dir = MakeTempDir("roundtrip");
     ClearWarnings();
 
-    // Build expected stream inline with SaveData between CheatCode and InputFrames.
-    const RawSaveKind eeprom{SaveKind::Eeprom, std::vector<std::uint8_t>(512u, 0x5Au)};
-    const RawSaveKind sram{SaveKind::Sram, {0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05}};
-
+    RmgrWriter w;
+    CHECK(w.WriteEventPayloads({}));
     MatchStartData start;
     start.playerNames = {"Alice", "Bob", "", ""};
     start.slotType = {SlotType::Human, SlotType::Human, SlotType::Empty, SlotType::Empty};
-    SessionSettingsData sess{1u, 0u, -1, 1u, 2u, 0u, 1u};
-    CheatCodeData cheat{0, 0u, 0x80112233u, 0x00001234u};
-
-    RmgrWriter expectedWriter;
-    CHECK(expectedWriter.WriteEventPayloads({}));
-    CHECK(expectedWriter.WriteMatchStart(start));
-    CHECK(expectedWriter.WriteSessionSettings(sess));
-    CHECK(expectedWriter.WriteCheatCode(cheat));
-    CHECK(expectedWriter.WriteSaveData(eeprom, 0));
-    CHECK(expectedWriter.WriteSaveData(sram, 0));
-    // Write enough InputFrames to span past one 256 KiB slab (> 27,000 * 10 B).
+    CHECK(w.WriteMatchStart(start));
+    CHECK(w.WriteSessionSettings({1u, 0u, -1, 1u, 2u, 0u, 1u}));
+    CHECK(w.WriteCheatCode({0, 0u, 0x80112233u, 0x00001234u}));
+    CHECK(w.WriteSaveData({SaveKind::Eeprom, std::vector<std::uint8_t>(512u, 0x5Au)}, 0));
+    CHECK(w.WriteSaveData({SaveKind::Sram, {0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05}}, 0));
     for (int f = 0; f < 28000; ++f)
     {
-        CHECK(expectedWriter.WriteInputFrame({f, 0u, static_cast<std::uint16_t>(f & 0xFFFF), 10, -10}));
+        CHECK(w.WriteInputFrame({f, 0u, static_cast<std::uint16_t>(f & 0xFFFF), 10, -10}));
     }
-    CHECK(expectedWriter.WriteMatchEnd({27999, MatchEndReason::Normal}));
-    const std::vector<std::uint8_t> expectedStream = expectedWriter.CopyBytes();
-
-    // Build the same match using deferred off-thread SaveData expansion.
-    RmgrWriter deferredWriter;
-    CHECK(deferredWriter.WriteEventPayloads({}));
-    CHECK(deferredWriter.WriteMatchStart(start));
-    CHECK(deferredWriter.WriteSessionSettings(sess));
-    CHECK(deferredWriter.WriteCheatCode(cheat));
-    const std::size_t saveOffset = deferredWriter.CopyBytes().size();
-    for (int f = 0; f < 28000; ++f)
-    {
-        CHECK(deferredWriter.WriteInputFrame({f, 0u, static_cast<std::uint16_t>(f & 0xFFFF), 10, -10}));
-    }
-    CHECK(deferredWriter.WriteMatchEnd({27999, MatchEndReason::Normal}));
+    CHECK(w.WriteMatchEnd({27999, MatchEndReason::Normal}));
+    const std::vector<std::uint8_t> expectedStream = w.CopyBytes();
 
     WriteJob job;
     job.targetPath = dir / "sub" / "match.rmgr";
-    job.header.familyVersion = 0;
     job.header.goodName = "Super Smash Bros. (U) [!]";
     job.header.clientName = "RMG-K test";
     job.header.recordedAtEpochMillis = 1796157856283ull;
-    job.events = deferredWriter.Detach();
-    job.deferredSaves = {eeprom, sram};
-    job.deferredSavesOffset = saveOffset;
-    job.deferredSavesFrame = 0;
+    job.events = w.Detach();
 
     AsyncFileWriter writer;
+    CHECK(writer.Start());
     CHECK(writer.Enqueue(std::move(job)));
     CHECK(writer.Flush(std::chrono::seconds(10)));
     CHECK(GetWarnings().empty());
 
-    const std::vector<std::uint8_t> fileBytes = ReadFileBytes(dir / "sub" / "match.rmgr");
-    CHECK(fileBytes.size() > kHeaderSize);
-    CHECK(std::memcmp(fileBytes.data(), "RMGR", 4) == 0);
-    CHECK(fileBytes[0x04] == kContainerVersion);
-    const std::uint32_t uncompLen = ReadLe32(fileBytes.data() + 0x80);
-    const std::uint32_t compLen = ReadLe32(fileBytes.data() + 0x84);
-    CHECK(uncompLen == expectedStream.size());
-    CHECK(fileBytes.size() == kHeaderSize + compLen);
-
-    std::vector<std::uint8_t> decompressed(uncompLen);
-    uLongf destLen = uncompLen;
-    CHECK(uncompress(decompressed.data(), &destLen,
-                     fileBytes.data() + kHeaderSize, compLen) == Z_OK);
-    CHECK(destLen == expectedStream.size());
+    std::vector<std::uint8_t> decompressed;
+    CHECK(DecompressRmgrFile(dir / "sub" / "match.rmgr", decompressed));
     CHECK(decompressed == expectedStream);
 
     std::filesystem::remove_all(dir);
 }
 
-void TestCollisionAvoidanceAndDestructorDrain()
+void TestValidationLifecycleAndConcurrentShutdown()
 {
     using namespace rmgk::replay;
 
-    const std::filesystem::path dir = MakeTempDir("collision");
-    ClearWarnings();
-    const std::filesystem::path preferred = dir / "20261211-010000.rmgr";
+    const std::filesystem::path dir = MakeTempDir("lifecycle");
 
+    // 1. Enqueue before Start() warns and rejects.
+    ClearWarnings();
     {
         AsyncFileWriter writer;
-        for (int i = 0; i < 3; ++i)
-        {
-            RmgrWriter w;
-            CHECK(w.WriteEventPayloads({}));
-            CHECK(w.WriteMatchEnd({i, MatchEndReason::Normal}));
-            WriteJob job;
-            job.targetPath = preferred;
-            job.events = w.Detach();
-            CHECK(writer.Enqueue(std::move(job)));
-        }
-        // Let ~AsyncFileWriter() drain all 3 jobs without calling Flush().
+        RmgrWriter w;
+        CHECK(w.WriteEventPayloads({}));
+        CHECK(!writer.Enqueue({dir / "early.rmgr", {}, w.Detach()}));
+        CHECK(HasWarningContaining("not started"));
     }
 
-    CHECK(GetWarnings().empty());
-    CHECK(std::filesystem::exists(dir / "20261211-010000.rmgr"));
-    CHECK(std::filesystem::exists(dir / "20261211-010000-2.rmgr"));
-    CHECK(std::filesystem::exists(dir / "20261211-010000-3.rmgr"));
-    CHECK(!std::filesystem::exists(dir / "20261211-010000.rmgr.tmp"));
+    // 2. Empty and failed streams rejected with warning.
+    ClearWarnings();
+    {
+        AsyncFileWriter writer;
+        CHECK(writer.Start());
+        CHECK(!writer.Enqueue({dir / "empty.rmgr", {}, {}}));
+        CHECK(HasWarningContaining("empty event stream"));
+
+        ClearWarnings();
+        RmgrWriter bad;
+        CHECK(!bad.WriteInputFrame({0, 99u, 0u, 0, 0}));
+        CHECK(!writer.Enqueue({dir / "failed.rmgr", {}, bad.Detach()}));
+        CHECK(HasWarningContaining("failed event stream"));
+
+        // 3. Concurrent Shutdown() calls both wait for the in-flight job to complete.
+        const auto noisy = MakeIncompressiblePayload(EventBuffer::kSlabSize * 4u, 0x1111u);
+        EventBuffer eb;
+        CHECK(eb.Append(noisy.data(), noisy.size()));
+        const std::filesystem::path target = dir / "concurrent_shutdown.rmgr";
+        CHECK(writer.Enqueue({target, {}, eb.Detach()}));
+
+        bool t1SawFile = false;
+        bool t2SawFile = false;
+        std::thread t1([&]() {
+            writer.Shutdown(std::chrono::seconds(10));
+            t1SawFile = std::filesystem::exists(target);
+        });
+        std::thread t2([&]() {
+            writer.Shutdown(std::chrono::seconds(10));
+            t2SawFile = std::filesystem::exists(target);
+        });
+        t1.join();
+        t2.join();
+        CHECK(t1SawFile && t2SawFile);
+
+        // 4. Enqueue after Shutdown() warns and rejects.
+        ClearWarnings();
+        RmgrWriter after;
+        CHECK(after.WriteEventPayloads({}));
+        CHECK(!writer.Enqueue({dir / "after.rmgr", {}, after.Detach()}));
+        CHECK(HasWarningContaining("shutting down"));
+    }
 
     std::filesystem::remove_all(dir);
 }
 
-void TestQueueOverflowAndBadPathWarnings()
+void TestPreExistingTempAndFailureCleanup()
 {
     using namespace rmgk::replay;
 
-    const std::filesystem::path dir = MakeTempDir("errors");
+    const std::filesystem::path dir = MakeTempDir("cleanup");
 
-    // 1. Uncreatable parent directory (parent path is a regular file) emits warning and leaves no file.
+    // 1. Pre-existing .tmp file in target directory is untouched and does not break writing.
+    ClearWarnings();
+    const std::filesystem::path strayTmp = dir / "match.rmgr.tmp";
+    {
+        std::ofstream f(strayTmp, std::ios::binary);
+        f << "other-process-tmp";
+    }
+    {
+        AsyncFileWriter writer;
+        CHECK(writer.Start());
+        RmgrWriter w;
+        CHECK(w.WriteEventPayloads({}));
+        CHECK(w.WriteMatchEnd({5, MatchEndReason::Normal}));
+        CHECK(writer.Enqueue({dir / "match.rmgr", {}, w.Detach()}));
+        CHECK(writer.Flush(std::chrono::seconds(5)));
+    }
+    CHECK(GetWarnings().empty());
+    CHECK(std::filesystem::exists(dir / "match.rmgr"));
+    const auto tmpBytes = ReadFileBytes(strayTmp);
+    CHECK(tmpBytes.size() == 17u);
+
+    // 2. Uncreatable parent directory warns and leaves no stray files.
     ClearWarnings();
     const std::filesystem::path blocker = dir / "not_a_dir";
     {
@@ -240,54 +308,149 @@ void TestQueueOverflowAndBadPathWarnings()
     }
     {
         AsyncFileWriter writer;
+        CHECK(writer.Start());
         RmgrWriter w;
         CHECK(w.WriteEventPayloads({}));
-        WriteJob job;
-        job.targetPath = blocker / "match.rmgr";
-        job.events = w.Detach();
-        CHECK(writer.Enqueue(std::move(job)));
+        CHECK(writer.Enqueue({blocker / "fail.rmgr", {}, w.Detach()}));
         CHECK(writer.Flush(std::chrono::seconds(5)));
     }
     CHECK(!GetWarnings().empty());
-    CHECK(!std::filesystem::exists(blocker / "match.rmgr"));
+    CHECK(!std::filesystem::exists(blocker / "fail.rmgr"));
 
-    // 2. Bounded queue overflow emits user-visible warning rather than dropping silently.
+#ifndef _WIN32
+    // 3. Unwritable directory fails temp creation / finalize cleanly with zero stray .tmp files.
+    ClearWarnings();
+    const std::filesystem::path roDir = dir / "readonly";
+    std::filesystem::create_directories(roDir);
+    std::filesystem::permissions(roDir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    {
+        AsyncFileWriter writer;
+        CHECK(writer.Start());
+        RmgrWriter w;
+        CHECK(w.WriteEventPayloads({}));
+        CHECK(writer.Enqueue({roDir / "cant_write.rmgr", {}, w.Detach()}));
+        CHECK(writer.Flush(std::chrono::seconds(5)));
+    }
+    CHECK(!GetWarnings().empty());
+    CHECK(std::filesystem::is_empty(roDir));
+    std::filesystem::permissions(roDir, std::filesystem::perms::owner_all);
+#endif
+
+    std::filesystem::remove_all(dir);
+}
+
+void TestTwoWritersRacing()
+{
+    using namespace rmgk::replay;
+
+    const std::filesystem::path dir = MakeTempDir("race");
+    ClearWarnings();
+    const std::filesystem::path sharedTarget = dir / "race.rmgr";
+    constexpr int kPerWriter = 200;
+
+    AsyncFileWriter wA(kPerWriter);
+    AsyncFileWriter wB(kPerWriter);
+    CHECK(wA.Start() && wB.Start());
+
+    auto runWriter = [&](AsyncFileWriter& writer, int baseId) {
+        for (int i = 0; i < kPerWriter; ++i)
+        {
+            RmgrWriter rw;
+            CHECK(rw.WriteEventPayloads({}));
+            CHECK(rw.WriteMatchEnd({baseId + i, MatchEndReason::Normal}));
+            CHECK(writer.Enqueue({sharedTarget, {}, rw.Detach()}));
+        }
+    };
+
+    std::thread tA(runWriter, std::ref(wA), 0);
+    std::thread tB(runWriter, std::ref(wB), kPerWriter);
+    tA.join();
+    tB.join();
+    CHECK(wA.Flush(std::chrono::seconds(60)));
+    CHECK(wB.Flush(std::chrono::seconds(60)));
+    CHECK(GetWarnings().empty());
+
+    std::set<std::int32_t> seenIds;
+    int rmgrCount = 0;
+    int tmpCount = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir))
+    {
+        if (entry.path().extension() == ".tmp")
+        {
+            ++tmpCount;
+            continue;
+        }
+        if (entry.path().extension() == ".rmgr")
+        {
+            ++rmgrCount;
+            std::vector<std::uint8_t> stream;
+            CHECK(DecompressRmgrFile(entry.path(), stream));
+            // EventPayloads (20 B) + MatchEnd code (1 B) + finalFrame (4 B) + endReason (1 B) = 26 B.
+            CHECK(stream.size() == 26u);
+            if (stream.size() == 26u)
+            {
+                seenIds.insert(ReadLeS32(stream.data() + 21u));
+            }
+        }
+    }
+    CHECK(tmpCount == 0);
+    CHECK(rmgrCount == 2 * kPerWriter);
+    CHECK(seenIds.size() == static_cast<std::size_t>(2 * kPerWriter));
+
+    std::filesystem::remove_all(dir);
+}
+
+void TestOverflowAndBoundedShutdownTimeout()
+{
+    using namespace rmgk::replay;
+
+    const std::filesystem::path dir = MakeTempDir("overflow_timeout");
+    const auto bigPayload = MakeIncompressiblePayload(EventBuffer::kSlabSize * 12u, 0xCAFEBABEu);
+
+    // 1. Bounded queue overflow emits user-visible warning deterministically.
     ClearWarnings();
     {
         AsyncFileWriter smallWriter(1u);
-        std::vector<std::uint8_t> noisy(EventBuffer::kSlabSize * 4u);
-        std::uint32_t state = 0x12345678u;
-        for (std::uint8_t& b : noisy)
-        {
-            state = state * 1664525u + 1013904223u;
-            b = static_cast<std::uint8_t>(state >> 24);
-        }
-
+        CHECK(smallWriter.Start());
         int dropped = 0;
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < 6; ++i)
         {
             EventBuffer eb;
-            CHECK(eb.Append(noisy.data(), noisy.size()));
-            WriteJob job;
-            job.targetPath = dir / ("burst_" + std::to_string(i) + ".rmgr");
-            job.events = eb.Detach();
-            if (!smallWriter.Enqueue(std::move(job)))
+            CHECK(eb.Append(bigPayload.data(), bigPayload.size()));
+            if (!smallWriter.Enqueue({dir / ("ovf_" + std::to_string(i) + ".rmgr"), {}, eb.Detach()}))
             {
                 ++dropped;
             }
         }
-        CHECK(dropped > 0);
+        CHECK(dropped >= 3);
         CHECK(smallWriter.Flush(std::chrono::seconds(30)));
     }
-    bool sawQueueFull = false;
-    for (const std::string& msg : GetWarnings())
+    CHECK(HasWarningContaining("write queue full"));
+
+    // 2. Bounded Shutdown(1ms) drops remaining queued matches and warns with count.
+    ClearWarnings();
     {
-        if (msg.find("write queue full") != std::string::npos)
+        AsyncFileWriter writer(8u);
+        CHECK(writer.Start());
+        for (int i = 0; i < 4; ++i)
         {
-            sawQueueFull = true;
+            EventBuffer eb;
+            CHECK(eb.Append(bigPayload.data(), bigPayload.size()));
+            CHECK(writer.Enqueue({dir / ("to_" + std::to_string(i) + ".rmgr"), {}, eb.Detach()}));
+        }
+        writer.Shutdown(std::chrono::milliseconds(1));
+    }
+    CHECK(HasWarningContaining("shutdown timed out"));
+
+    int writtenTimeoutFiles = 0;
+    for (int i = 0; i < 4; ++i)
+    {
+        if (std::filesystem::exists(dir / ("to_" + std::to_string(i) + ".rmgr")))
+        {
+            ++writtenTimeoutFiles;
         }
     }
-    CHECK(sawQueueFull);
+    CHECK(writtenTimeoutFiles < 4);
 
     std::filesystem::remove_all(dir);
 }
@@ -302,9 +465,11 @@ void CoreAddCallbackMessage(CoreDebugMessageType /*type*/, std::string message)
 int main()
 {
     TestDetachAndReuse();
-    TestDeflateRoundTripAndDeferredSaves();
-    TestCollisionAvoidanceAndDestructorDrain();
-    TestQueueOverflowAndBadPathWarnings();
+    TestDeflateRoundTrip();
+    TestValidationLifecycleAndConcurrentShutdown();
+    TestPreExistingTempAndFailureCleanup();
+    TestTwoWritersRacing();
+    TestOverflowAndBoundedShutdownTimeout();
 
     if (g_Failures != 0)
     {

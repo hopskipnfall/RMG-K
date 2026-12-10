@@ -168,11 +168,14 @@ class RmgrWriter
     // Copies the buffered event stream into a flat vector (off-thread / test-only).
     std::vector<std::uint8_t> CopyBytes() const { return this->buffer_.CopyToVector(); }
 
-    // Detaches the finished event stream in O(1) (noexcept) and resets the writer for reuse.
-    // Returns an empty buffer if the writer is in the Failed() state.
+    // Detaches the finished event stream in O(1) (noexcept) and leaves the writer empty.
+    // Does not clear Failed() (call Reset() before starting a new match after failure).
     EventBuffer::DetachedBuffer Detach() noexcept
     {
-        this->eventPayloadsWritten_ = false;
+        if (!this->buffer_.Failed())
+        {
+            this->eventPayloadsWritten_ = false;
+        }
         return this->buffer_.Detach();
     }
 

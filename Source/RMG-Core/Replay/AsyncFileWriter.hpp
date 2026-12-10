@@ -10,57 +10,58 @@
 #ifndef CORE_REPLAY_ASYNCFILEWRITER_HPP
 #define CORE_REPLAY_ASYNCFILEWRITER_HPP
 
-#include "Replay/RmgrWriter.hpp"
+#include "Replay/EventBuffer.hpp"
+#include "Replay/RmgrFormat.hpp"
 
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
-#include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <mutex>
 #include <thread>
-#include <vector>
 
 namespace rmgk::replay
 {
 // Completed match payload moved from the emulation thread to AsyncFileWriter.
-// Raw deferredSaves (when non-empty) are unswizzled and chunked off-thread at
-// deferredSavesOffset so match start stays cheap on the emulation thread.
 struct WriteJob
 {
     std::filesystem::path targetPath;
     HeaderInfo header;
     EventBuffer::DetachedBuffer events;
-    std::vector<RawSaveKind> deferredSaves;
-    std::size_t deferredSavesOffset = 0;
-    std::int32_t deferredSavesFrame = 0;
 };
 
 // Persistent single-thread worker that deflate-compresses and atomically writes
 // completed .rmgr files without blocking or throwing on the emulation thread.
+// Call Start() when a session begins; Enqueue() never spawns a thread.
 class AsyncFileWriter
 {
   public:
     static constexpr std::size_t kDefaultMaxQueuedJobs = 8;
+    static constexpr std::chrono::seconds kDefaultShutdownTimeout{10};
 
-    // Constructs a writer with bounded queue capacity; worker starts lazily on first Enqueue().
+    // Constructs a writer whose waiting queue holds at most maxQueuedJobs pending matches
+    // (plus at most 1 match currently being compressed and written by the worker).
     explicit AsyncFileWriter(std::size_t maxQueuedJobs = kDefaultMaxQueuedJobs) noexcept;
 
-    // Drains pending jobs and joins the worker thread.
+    // Drains pending jobs up to the default timeout and joins the worker thread.
     ~AsyncFileWriter();
 
     AsyncFileWriter(const AsyncFileWriter&) = delete;
     AsyncFileWriter& operator=(const AsyncFileWriter&) = delete;
 
-    // Queues a match for off-thread compression and write; returns false and warns on overflow or error.
+    // Starts the background worker thread; returns false and warns if thread creation fails.
+    bool Start() noexcept;
+
+    // Queues a match for off-thread compression and write; returns false and warns on error or overflow.
     bool Enqueue(WriteJob job) noexcept;
 
-    // Waits until all queued and in-flight jobs finish, or returns false on timeout.
+    // Waits until queued and in-flight jobs finish, or returns false if timeout expires first.
     bool Flush(std::chrono::milliseconds timeout);
 
-    // Stops accepting new jobs, drains queued work, and joins the worker thread.
-    void Shutdown();
+    // Stops accepting new jobs, waits up to timeout for queued work to drain, warns on
+    // unwritten matches if timeout expires, and joins the worker thread.
+    void Shutdown(std::chrono::milliseconds timeout = kDefaultShutdownTimeout);
 
   private:
     void WorkerLoop();
@@ -68,11 +69,14 @@ class AsyncFileWriter
 
     std::size_t maxQueuedJobs_ = kDefaultMaxQueuedJobs;
     std::mutex mutex_;
+    std::mutex joinMutex_;
     std::condition_variable workCv_;
     std::condition_variable doneCv_;
     std::deque<WriteJob> queue_;
+    bool started_ = false;
     bool writing_ = false;
     bool stopping_ = false;
+    bool abandonQueued_ = false;
     std::thread worker_;
 };
 } // namespace rmgk::replay
