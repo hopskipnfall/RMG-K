@@ -1205,14 +1205,6 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
     return true;
 }
 
-// Compresses `eventBuffer` and writes `header` + the compressed blob to
-// `outputPath` - the actual disk I/O for a finished match. Deliberately a
-// free function taking everything by value/move rather than touching any
-// s_* state: it runs on a detached worker thread (see FinalizeFile()) so
-// compressing a multi-MB buffer and writing it out never blocks the caller
-// of OnEmulationStop()/OnFrame() - frequently the UI thread via
-// CoreStopEmulation(). Needs no locking of its own since nothing it touches
-// is shared with any other thread.
 // Tracks in-flight CompressAndWriteFile() worker threads so headless export
 // and process shutdown can wait for every file to finish flushing via
 // Replay::FlushPendingWrites(). Separate from s_Mutex so FlushPendingWrites()
@@ -1234,6 +1226,13 @@ struct ActiveWriteGuard
     }
 };
 
+// Compresses `eventBuffer` and writes `header` + the compressed blob to
+// `outputPath` - the actual disk I/O for a finished match. Deliberately a
+// free function taking everything by value/move rather than touching any
+// recorder state: it runs on a detached worker thread (see FinalizeFile()) so
+// compressing a multi-MB buffer and writing it out never blocks the caller
+// of OnEmulationStop()/OnFrame() - frequently the UI thread via
+// CoreStopEmulation(). Only synchronizes via ActiveWriteGuard on exit.
 void CompressAndWriteFile(std::vector<uint8_t> eventBuffer, FileHeader header, std::filesystem::path outputPath)
 {
     ActiveWriteGuard writeGuard;
@@ -1847,5 +1846,11 @@ CORE_EXPORT void FlushPendingWrites(void)
 {
     std::unique_lock<std::mutex> lock(s_WriteTrackMutex);
     s_WriteTrackCv.wait(lock, []() { return s_ActiveWriteCount == 0; });
+}
+
+CORE_EXPORT bool FlushPendingWrites(std::chrono::milliseconds timeout)
+{
+    std::unique_lock<std::mutex> lock(s_WriteTrackMutex);
+    return s_WriteTrackCv.wait_for(lock, timeout, []() { return s_ActiveWriteCount == 0; });
 }
 } // namespace Replay

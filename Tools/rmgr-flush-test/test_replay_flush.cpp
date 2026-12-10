@@ -23,6 +23,7 @@
 
 #include <zlib.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +32,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #define CHECK(cond)                                                                           \
@@ -71,9 +73,7 @@ struct MockState
 MockState g_Mock;
 std::mutex g_MsgMutex;
 int g_WroteCount = 0;
-int g_WarnCount = 0;
-bool g_ForceUnwritablePath = false;
-std::filesystem::path g_UnwritableTarget;
+int g_FailedForWritingCount = 0;
 
 void ResetMock(void)
 {
@@ -161,9 +161,9 @@ void VerifyValidRmgr(const std::filesystem::path& path, int32_t expectedFinalFra
 void CoreAddCallbackMessage(CoreDebugMessageType type, std::string message)
 {
     std::lock_guard<std::mutex> lock(g_MsgMutex);
-    if (type == CoreDebugMessageType::Warning)
+    if (type == CoreDebugMessageType::Warning && message.find(" for writing") != std::string::npos)
     {
-        g_WarnCount++;
+        g_FailedForWritingCount++;
     }
     if (message.rfind("Replay: wrote ", 0) == 0)
     {
@@ -175,7 +175,7 @@ bool CoreSettingsGetBoolValue(SettingsID id) { return id == SettingsID::GameStat
 int CoreSettingsGetIntValue(SettingsID) { return 0; }
 std::filesystem::path CoreFindCollisionFreePath(std::filesystem::path desiredPath)
 {
-    return g_ForceUnwritablePath ? g_UnwritableTarget : desiredPath;
+    return desiredPath;
 }
 bool CoreGetCurrentRomSettings(CoreRomSettings& s)
 {
@@ -216,13 +216,17 @@ RemixSettings ReadRemixSettings(void) { return RemixSettings{}; }
 
 int main(void)
 {
-    const auto tmpDir = std::filesystem::temp_directory_path() / "rmgr_flush_unit_test";
+    std::string tmpl = (std::filesystem::temp_directory_path() / "rmgr_flush_unit_test_XXXXXX").string();
+    std::vector<char> tmplBuf(tmpl.begin(), tmpl.end());
+    tmplBuf.push_back('\0');
+    char* created = ::mkdtemp(tmplBuf.data());
+    CHECK(created != nullptr);
+    const std::filesystem::path tmpDir(created);
     std::error_code ec;
-    std::filesystem::remove_all(tmpDir, ec);
-    std::filesystem::create_directories(tmpDir);
 
     // 1. FlushPendingWrites with no active writes returns immediately.
     Replay::FlushPendingWrites();
+    CHECK(Replay::FlushPendingWrites(std::chrono::seconds(5)));
 
     // 2. Large match (~15,000 frames -> ~2.5 MB uncompressed) finalized inside
     // OnEmulationStop(), immediately followed by FlushPendingWrites() with NO sleep.
@@ -295,15 +299,14 @@ int main(void)
         std::cout << "[Test 2] Five concurrent matches + FlushPendingWrites: PASS" << std::endl;
     }
 
-    // 4. Error path: CompressAndWriteFile early return when output path cannot be opened
-    // (a directory) still decrements active count via RAII guard and never hangs.
+    // 4. Error path: OpenNewFile() succeeds on a normal file path, then the
+    // destination is replaced with a directory before FinalizeFile() spawns
+    // CompressAndWriteFile(). The worker thread must hit the "for writing"
+    // early-return path, decrement active count via ActiveWriteGuard, and
+    // let FlushPendingWrites() return without hanging.
     {
-        const auto dirAsFile = tmpDir / "already_a_directory";
-        std::filesystem::create_directories(dirAsFile);
-        g_ForceUnwritablePath = true;
-        g_UnwritableTarget = dirAsFile;
         g_WroteCount = 0;
-        g_WarnCount = 0;
+        g_FailedForWritingCount = 0;
 
         Replay::SetEnabledOverride(true);
         Replay::SetOutputPathOverride((tmpDir / "unwritable.rmgr").string());
@@ -312,12 +315,18 @@ int main(void)
         g_Mock.screen = ReplayMemory::kVsBattleScreenId;
         g_Mock.matchInfo.gameStatus = 1;
         Replay::OnFrame();
-        Replay::OnEmulationStop();
-        Replay::FlushPendingWrites();
 
-        g_ForceUnwritablePath = false;
+        // OpenNewFile() has now succeeded and created the 0-byte placeholder.
+        const auto targetPath = tmpDir / "unwritable-1.rmgr";
+        CHECK(std::filesystem::is_regular_file(targetPath));
+        std::filesystem::remove(targetPath);
+        std::filesystem::create_directories(targetPath);
+
+        Replay::OnEmulationStop();
+        CHECK(Replay::FlushPendingWrites(std::chrono::seconds(10)));
+
         CHECK(g_WroteCount == 0);
-        CHECK(g_WarnCount >= 1);
+        CHECK(g_FailedForWritingCount == 1);
         std::cout << "[Test 3] Failed write early-return RAII guard (no hang): PASS" << std::endl;
     }
 

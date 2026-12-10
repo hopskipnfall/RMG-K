@@ -24,6 +24,7 @@
 #include "m64p/Api.hpp"
 #include "m64p/api/version.h"
 
+#include <chrono>
 #include <filesystem>
 #include <string>
 #include <cstring>
@@ -191,7 +192,11 @@ CORE_EXPORT bool CoreUserFilesReadOnly(void)
 CORE_EXPORT void CoreShutdown(void)
 {
 #ifdef RMGK_GAME_STATS
-    Replay::FlushPendingWrites();
+    if (!Replay::FlushPendingWrites(std::chrono::seconds(30)))
+    {
+        CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+            "Replay: timed out waiting for background replay writes during shutdown");
+    }
 #endif
     CorePluginsShutdown();
 
