@@ -20,6 +20,8 @@ namespace ReplayMemory
 {
 struct PortMatchInfo
 {
+    uint8_t  cpuLevel;   // SCPlayerData.level (+0x00), 1-9 vanilla / 1-10 Remix; meaningless for human ports
+    uint8_t  handicap;   // SCPlayerData.handicap (+0x01), 1-9 (default 9); meaningful when handicapMode != 0
     uint8_t  slotType;   // 0 human, 1 CPU, 2 empty (raw value read from memory)
     bool     seated;     // slotType != 2
     bool     isCpu;      // slotType == 1
@@ -67,8 +69,6 @@ struct PortPlayerState
     uint8_t  hurtboxState;
     uint16_t hitstunCounter;
     uint32_t damagePercent;
-    uint8_t  handicap;  // this port's handicap value (meaningful when MatchInfo::handicapMode != 0)
-    uint8_t  cpuLevel;  // CPU difficulty; meaningless for human ports
     // Render scale of the fighter's root joint (DObj scale x/y) - 1.0 x
     // Remix's Giant/Tiny setting normally; 0 if unreadable. See
     // PS_TOP_JOINT_PTR in the .cpp.

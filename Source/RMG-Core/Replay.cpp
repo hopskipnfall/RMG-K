@@ -200,7 +200,7 @@ struct MatchSettingsEvent
     uint8_t stockCountSetting; // 0-based (i.e. 2 means "3 stocks")
     uint8_t timeLimitMinutes;  // 100 = infinite
     uint8_t damageRatio;       // 50 = 50%, 200 = 200%
-    uint8_t itemFrequency;     // 0 none .. 5 high
+    uint8_t itemFrequency;     // 0 none, 1 very low, 2 low, 3 medium, 4 high, 5 very high
     uint8_t teamsEnabled;      // 0 off, 1 on
     uint8_t handicapMode;      // 0 off, 1 on, 2 auto
     uint8_t characterId[4];    // per port 0-3
@@ -259,13 +259,14 @@ struct MatchSettingsEvent
     // Added in smash64 familyVersion 3. sSYUtilsRandomSeed on the frame the
     // current screen switched to the VS battle scene, before stage setup
     // draws from it. This (not rngSeed) is what a replayer must load.
-    // Meaningful only when sceneSeedValid is 1. See docs/RMGR_SPEC.md 5.1.
+    // Stored whenever a screen switch was observed; sceneSeedValid is 1 when
+    // the self-check verified rngSeed is reachable from it. See docs/RMGR_SPEC.md 5.1.
     int32_t sceneSeed;
-    uint8_t sceneSeedValid;    // 1 captured at the screen switch and verified, 0 unknown (the three fields are then 0)
+    uint8_t sceneSeedValid;    // 1 captured at the screen switch and verified, 0 unverified or no switch seen
     // Number of RNG draws between sceneSeed and rngSeed (rngSeed ==
-    // sceneSeed stepped this many times through the LCG): the stage-setup
-    // draws, plus any since. Found by stepping up to kSceneSeedMaxDraws; if
-    // rngSeed isn't reachable, sceneSeed is not trusted and sceneSeedValid is 0.
+    // sceneSeed stepped this many times through the LCG): the stage-setup and
+    // fighter-spawn draws, plus any since. Exact count up to kSceneSeedMaxDraws
+    // (65535); 0 when sceneSeedValid is 0.
     uint16_t sceneSeedDraws;
     // sSYUtilsRandomSeed on the last frame callback BEFORE the switch (the
     // last callback on the previous screen). Equal to sceneSeed whenever no
@@ -410,7 +411,7 @@ constexpr uint8_t kHazardFlagWhispyBlowingRight = 0x02;
 // remaining" is a Smash concept, not a universal one.
 struct MatchResultEvent
 {
-    int8_t placements[4]; // final stocks remaining per port, -1 if never seated
+    int8_t placements[4]; // final stocks remaining per port (0-based; -1 if eliminated or never seated)
 };
 static_assert(sizeof(MatchResultEvent) == 4, "MatchResultEvent must be 4 bytes");
 
@@ -612,19 +613,31 @@ int32_t s_PendingSceneSeedPrev = 0; // seed at the last callback before the swit
 int32_t s_PrevCallbackSeed = 0;     // seed read on the previous callback
 
 // SSB64's RNG step (sySetRandomSeed/syUtilsRandom: seed = seed * 214013 + 2531011, mod 2^32).
-constexpr uint32_t kSceneSeedMaxDraws = 256;
+// Smash Remix draws ~970 times per fighter during battle load (~3900 for 4 players),
+// so accept up to 65535 draws (exact u16 range, no saturation needed).
+constexpr uint32_t kSceneSeedMaxDraws = 65535;
 int StepsToReachSeed(int32_t from, int32_t to)
 {
-    uint32_t v = static_cast<uint32_t>(from);
-    for (uint32_t n = 0; n <= kSceneSeedMaxDraws; n++)
+    // O(32) PCG LCG distance: since a = 214013 == 1 (mod 4) and c = 2531011 is
+    // odd, the LCG has full period 2^32 and reaches `to` in a unique step count.
+    uint32_t cur = static_cast<uint32_t>(from);
+    const uint32_t target = static_cast<uint32_t>(to);
+    uint32_t a = 214013u;
+    uint32_t c = 2531011u;
+    uint32_t mask = 1u;
+    uint32_t dist = 0u;
+    while (cur != target)
     {
-        if (v == static_cast<uint32_t>(to))
+        if ((cur ^ target) & mask)
         {
-            return static_cast<int>(n);
+            cur = cur * a + c;
+            dist |= mask;
         }
-        v = v * 214013u + 2531011u;
+        c = (a + 1u) * c;
+        a *= a;
+        mask <<= 1;
     }
-    return -1;
+    return (dist <= kSceneSeedMaxDraws) ? static_cast<int>(dist) : -1;
 }
 
 // Whether `goodName` is one of the recognized smash64-family builds, and
@@ -1167,16 +1180,16 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
         settingsEvent.rngSeed           = matchInfo.rngSeed;
         if (s_HasPendingSceneSeed)
         {
-            // Self-check: the live seed must be reachable from the scene seed
-            // in a handful of draws (stage setup and the countdown). If not,
-            // the capture was stale or wrong, so say "unknown" instead.
+            // Always record the captured screen-switch seed so an unverified
+            // seed is not discarded; sceneSeedValid indicates whether the
+            // self-check confirmed rngSeed is reachable from sceneSeed.
+            settingsEvent.sceneSeed     = s_PendingSceneSeed;
+            settingsEvent.sceneSeedPrev = s_PendingSceneSeedPrev;
             const int draws = StepsToReachSeed(s_PendingSceneSeed, matchInfo.rngSeed);
             if (draws >= 0)
             {
-                settingsEvent.sceneSeed      = s_PendingSceneSeed;
                 settingsEvent.sceneSeedValid = 1;
                 settingsEvent.sceneSeedDraws = static_cast<uint16_t>(draws);
-                settingsEvent.sceneSeedPrev  = s_PendingSceneSeedPrev;
                 if (s_PendingSceneSeedPrev != s_PendingSceneSeed)
                 {
                     CoreAddCallbackMessage(CoreDebugMessageType::Warning,
@@ -1186,7 +1199,8 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
             else
             {
                 CoreAddCallbackMessage(CoreDebugMessageType::Warning,
-                    "Replay: scene seed does not lead to the match's seed within 256 draws, recording it as unknown");
+                    "Replay: scene seed does not lead to the match's seed within " +
+                    std::to_string(kSceneSeedMaxDraws) + " draws, marking sceneSeedValid=0");
             }
         }
         s_HasPendingSceneSeed = false; // one match per screen switch
@@ -1240,15 +1254,14 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFram
             settingsEvent.teamColor[port]   = portInfo.teamColor;
             settingsEvent.portTeam[port]    = portInfo.team;
 
-            // handicap/cpuLevel need the player-object/player-struct
-            // chase, which can be unpopulated if the file opened during the
-            // pre-match countdown (game_status == 0) before characters have
-            // spawned. Left at their zero-initialized default in that case.
-            ReplayMemory::PortPlayerState playerState = ReplayMemory::ReadPortPlayerState(matchInfo.matchInfoPtr, port);
-            if (playerState.valid)
+            // Read handicap and cpuLevel from SCPlayerData (+0x01/+0x00),
+            // which CSS populates before the battle scene loads, so they are
+            // valid even when the file opens at game_status == 0 before
+            // fighters spawn. Leave unseated ports at 0.
+            if (portInfo.seated)
             {
-                settingsEvent.portHandicap[port] = playerState.handicap;
-                settingsEvent.portCpuLevel[port] = playerState.cpuLevel;
+                settingsEvent.portHandicap[port] = portInfo.handicap;
+                settingsEvent.portCpuLevel[port] = portInfo.cpuLevel;
             }
         }
 
