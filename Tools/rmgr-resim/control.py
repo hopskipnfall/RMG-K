@@ -27,6 +27,7 @@ def main():
                     help="experiment: delay (+) or advance (-) the whole input stream by this many records")
     ap.add_argument("--present", type=int, default=None, help="controller ports present (default: krec players)")
     args = ap.parse_args()
+    common.resolve_region(args)
     os.makedirs(args.out, exist_ok=True)
 
     k = krec.load(args.krec)

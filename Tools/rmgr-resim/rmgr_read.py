@@ -1,7 +1,7 @@
-"""Full-fidelity .rmgr reader (format version 6, smash64 family) for rmgr-resim.
+"""Full-fidelity .rmgr reader (format version 5/6, smash64 family v1..v4) for rmgr-resim.
 
-Unlike a summary reader this keeps every StateFrame field, every MatchSettings
-field the spec lists up to teamAttack, ItemUpdate and StageHazardUpdate events.
+Reads every StateFrame field, MatchSettings (including Remix toggles and v3 sceneSeed),
+ItemUpdate, StageHazardUpdate, RngSeed (0x0C), and v4 countdown/PauseFrame (0x0D) events.
 Event sizes always come from the file's own EventPayloads event.
 """
 import struct
@@ -35,20 +35,37 @@ SETTINGS_ARR = (
     ("characters", 0x08), ("costumes", 0x0C), ("team_color", 0x10),
     ("port_team", 0x14), ("port_handicap", 0x18), ("port_cpu_level", 0x1C),
 )
+TOGGLE_NAMES = (
+    "hitstun", "hitlag", "di", "japanese_sounds", "japanese_stun_sleep", "momentum_slide",
+    "shield_stun", "z_cancel", "punish_failed_z_cancel", "improved_ai", "tripping", "rage",
+    "footstool_jumping", "air_dodging", "jab_locking", "edge_c_jumping", "perfect_shielding",
+    "parrying", "spot_dodging", "fast_fall_aerials", "ledge_trumping", "wall_teching",
+    "charge_smashes", "item_containers", "game_speed", "special_zoom", "blastzone_warp",
+    "single_button_mode", "all_items_r_drop_aerial", "move_staling", "stopwatch_item",
+    "stage_select_layout", "hazard_mode", "whispy_mode", "saffron_pokemon_rate",
+    "pokemon_announcer", "dragon_king_hud", "camera_mode", "yoshi_island_cloud_anims",
+)
+TOGGLE_OFF = 0x24
 
 
 class Match:
     def __init__(self):
         self.path = None
+        self.version = 0
+        self.family_version = 0
         self.client_name = ""
         self.good_name = ""
         self.player_names = ["", "", "", ""]
         self.slot_types = [2, 2, 2, 2]
         self.settings = {}
-        self.inputs = {}      # port -> list of (frame, buttons, sx, sy)
-        self.states = {}      # port -> list of tuples in STATE_NAMES order
-        self.items = {}       # frame -> list of (addr, linkid, kind, x, y, z)
-        self.hazards = {}     # frame -> flags
+        self.inputs = {}            # port -> list of (frame, buttons, sx, sy) for frame >= 0
+        self.countdown_inputs = {}  # frame (<0) -> {port: (buttons, sx, sy)}
+        self.states = {}            # port -> list of tuples in STATE_NAMES order for frame >= 0
+        self.countdown_states = {}  # frame (<0) -> {port: tuple}
+        self.pauses = {}            # frame -> {pauseIndex: {port: (buttons, sx, sy, pausingPort)}}
+        self.rng_seeds = []         # list of (frame, seed_u32)
+        self.items = {}             # frame -> list of (addr, linkid, kind, x, y, z)
+        self.hazards = {}           # frame -> flags
         self.final_frame = None
         self.end_reason = None
         self.placements = None
@@ -70,10 +87,12 @@ def parse(data, path=None):
     m.good_name = _cstr(data[0x18:0x58])
     if data[4] == 6:
         hsize = HEADER_SIZE
+        m.family_version = struct.unpack_from("<H", data, 0x05)[0]
         m.client_name = _cstr(data[0x58:0x78])
         ulen, clen = struct.unpack_from("<II", data, 0x80)
     else:  # v5: 108-byte header, u32 schema version at 0x58, time at 0x5C
         hsize = 108
+        m.family_version = 0
         ulen, clen = struct.unpack_from("<II", data, 0x64)
     ev = zlib.decompress(data[hsize:hsize + clen])
     assert len(ev) == ulen
@@ -93,12 +112,18 @@ def parse(data, path=None):
         pos += 1
         if code == 3:
             frame, port, buttons, sx, sy = struct.unpack_from("<iBHbb", ev, pos)
-            m.inputs.setdefault(port, []).append((frame, buttons, sx, sy))
+            if frame < 0:
+                m.countdown_inputs.setdefault(frame, {})[port] = (buttons, sx, sy)
+            else:
+                m.inputs.setdefault(port, []).append((frame, buttons, sx, sy))
         elif code == 4:
             rec = {nm: st.unpack_from(ev, pos + o)[0] for nm, o, st in sfields}
             port = rec["port"]
-            m.states.setdefault(port, []).append(
-                tuple(rec.get(nm, 0) for nm in STATE_NAMES))
+            tup = tuple(rec.get(nm, 0) for nm in STATE_NAMES)
+            if rec["frame"] < 0:
+                m.countdown_states.setdefault(rec["frame"], {})[port] = tup
+            else:
+                m.states.setdefault(port, []).append(tup)
         elif code == 2:
             for p in range(4):
                 m.player_names[p] = _cstr(ev[pos + p * 32:pos + p * 32 + 32])
@@ -108,6 +133,14 @@ def parse(data, path=None):
             for nm, o in SETTINGS_ARR:
                 s[nm] = list(ev[pos + o:pos + o + 4])
             s["rng_seed"] = struct.unpack_from("<i", ev, pos + 0x20)[0]
+            s["toggles"] = [ev[pos + TOGGLE_OFF + i] if TOGGLE_OFF + i < size else 0
+                            for i in range(len(TOGGLE_NAMES))]
+            if size >= 0x51:
+                s["scene_seed"] = struct.unpack_from("<i", ev, pos + 0x4C)[0]
+                s["scene_seed_valid"] = ev[pos + 0x50]
+            if size >= 0x57:
+                s["scene_seed_draws"] = struct.unpack_from("<H", ev, pos + 0x51)[0]
+                s["scene_seed_prev"] = struct.unpack_from("<i", ev, pos + 0x53)[0]
             m.settings = s
         elif code == 6:
             f, addr, link, kind, x, y, z = struct.unpack_from("<iIBifff", ev, pos)
@@ -119,6 +152,12 @@ def parse(data, path=None):
             m.final_frame, m.end_reason = struct.unpack_from("<iB", ev, pos)
         elif code == 9:
             m.placements = list(struct.unpack_from("<4b", ev, pos))
+        elif code == 0x0C:
+            f, seed = struct.unpack_from("<iI", ev, pos)
+            m.rng_seeds.append((f, seed))
+        elif code == 0x0D:
+            f, pidx, port, buttons, sx, sy, pport = struct.unpack_from("<iIBHbbB", ev, pos)
+            m.pauses.setdefault(f, {}).setdefault(pidx, {})[port] = (buttons, sx, sy, pport)
         pos += size
     return m
 

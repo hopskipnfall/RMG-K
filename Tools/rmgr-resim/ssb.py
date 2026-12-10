@@ -1,28 +1,102 @@
-"""SSB64 (Japanese vanilla) memory readout, mirroring Source/RMG-Core/ReplayMemory.cpp
-and the state machine of Replay::OnFrame() in Source/RMG-Core/Replay.cpp, so a
-frame read here is the same sample the live recorder takes.
+"""SSB64 memory readout (JP, US, and Smash Remix 2.0.1), mirroring
+Source/RMG-Core/ReplayMemory.cpp and Replay::OnFrame() in Source/RMG-Core/Replay.cpp,
+so a frame read here matches the sample the live C++ recorder takes.
 
-All addresses are the JP set (kJpAddrs); struct offsets are shared with US.
+Absolute addresses are selected via set_region("jp" | "us" | "remix");
+struct-relative offsets are identical across JP, US, and Remix 2.0.1.
 """
 import struct
 
-# --- JP absolute addresses -------------------------------------------------
-CURRENT_SCREEN = 0x800A2A90
-MATCH_RESET_FLAG = 0x800A2AA2
-MATCH_INFO_PTR = 0x800A30A8
-RNG_SEED = 0x8003BD50
-GC_COMMON_LINKS = 0x800466E0
-WHISPY_STATUS = 0x8012EFA6
-WHISPY_LR = 0x8012EFAA
-WHISPY_WIND_WAIT = 0x8012EFA0   # u16 wait, u16 duration, s16 blink wait (GRCommonGroundVarsPupupu)
+# --- Region-dependent absolute addresses (ReplayMemory.cpp kJpAddrs/kUsAddrs) ---
+REGIONS = {
+    "jp": dict(
+        CURRENT_SCREEN=0x800A2A90,
+        MATCH_RESET_FLAG=0x800A2AA2,
+        MATCH_INFO_PTR=0x800A30A8,
+        RNG_SEED=0x8003BD50,
+        GC_COMMON_LINKS=0x800466E0,
+        WHISPY_WIND_WAIT=0x8012EFA0,   # gGRCommonStruct (0x8012EF80) + 0x20
+        WHISPY_STATUS=0x8012EFA6,      # gGRCommonStruct + 0x26
+        WHISPY_LR=0x8012EFAA,          # gGRCommonStruct + 0x2A
+        EFGROUND_ACTOR=0x8012F668,     # EFGroundActor
+        CONTROLLER_DEVICES=0x80045218, # gSYControllerDevices[4] (stride 0x0A)
+        PAUSE_PLAYER=0x8012F374,       # sIFCommonBattlePausePlayer (u8, 0-3)
+        GLOBAL_FRAME_COUNTER=None,
+    ),
+    "us": dict(
+        CURRENT_SCREEN=0x800A4AD0,
+        MATCH_RESET_FLAG=0x800A4AE2,
+        MATCH_INFO_PTR=0x800A50E8,
+        RNG_SEED=0x8003B940,
+        GC_COMMON_LINKS=0x800466F0,
+        WHISPY_WIND_WAIT=0x80131410,   # gGRCommonStruct (0x801313F0) + 0x20
+        WHISPY_STATUS=0x80131416,      # gGRCommonStruct + 0x26
+        WHISPY_LR=0x8013141A,          # gGRCommonStruct + 0x2A
+        EFGROUND_ACTOR=0x80131AD8,     # JP 0x8012F668 + 0x2470 (Hazards.asm:8429)
+        CONTROLLER_DEVICES=0x80045228, # gSYControllerDevices[4] (stride 0x0A)
+        PAUSE_PLAYER=0x801317E4,       # sIFCommonBattlePausePlayer (u8, 0-3)
+        GLOBAL_FRAME_COUNTER=None,
+    ),
+    "remix": dict(
+        CURRENT_SCREEN=0x800A4AD0,
+        MATCH_RESET_FLAG=0x800A4AE2,
+        MATCH_INFO_PTR=0x800A50E8,
+        RNG_SEED=0x8003B940,
+        GC_COMMON_LINKS=0x800466F0,
+        WHISPY_WIND_WAIT=0x80131410,
+        WHISPY_STATUS=0x80131416,
+        WHISPY_LR=0x8013141A,
+        EFGROUND_ACTOR=0x80131AD8,
+        CONTROLLER_DEVICES=0x80045228,
+        PAUSE_PLAYER=0x801317E4,       # TwelveCharBattle.asm:3540
+        GLOBAL_FRAME_COUNTER=0x8003CB30,  # Global.asm:54 (used by get_random_int_safe_)
+    ),
+}
+
+REGION = "jp"
+CURRENT_SCREEN = REGIONS["jp"]["CURRENT_SCREEN"]
+MATCH_RESET_FLAG = REGIONS["jp"]["MATCH_RESET_FLAG"]
+MATCH_INFO_PTR = REGIONS["jp"]["MATCH_INFO_PTR"]
+RNG_SEED = REGIONS["jp"]["RNG_SEED"]
+GC_COMMON_LINKS = REGIONS["jp"]["GC_COMMON_LINKS"]
+WHISPY_WIND_WAIT = REGIONS["jp"]["WHISPY_WIND_WAIT"]
+WHISPY_STATUS = REGIONS["jp"]["WHISPY_STATUS"]
+WHISPY_LR = REGIONS["jp"]["WHISPY_LR"]
+EFGROUND_ACTOR = REGIONS["jp"]["EFGROUND_ACTOR"]
+CONTROLLER_DEVICES = REGIONS["jp"]["CONTROLLER_DEVICES"]
+PAUSE_PLAYER = REGIONS["jp"]["PAUSE_PLAYER"]
+GLOBAL_FRAME_COUNTER = REGIONS["jp"]["GLOBAL_FRAME_COUNTER"]
+
+# Smash Remix 2.0.1 only (ReplayMemory.cpp:73, 346-387; StockMode.asm; Item.asm)
+ADDR_SALTY_RUNBACK = 0x8048B174
+ADDR_ITEM_TOGGLES_EXT = 0x8044571C  # Item.EXTENDED_ENABLED_BITMASK (u32, bits 32+: bit 0 = Stopwatch)
+STOCKMODE_TABLE = 0x8050CD40      # 4 u32s: 0 default, 1 last, 2 manual
+STOCK_COUNT_TABLE = 0x8050CD50    # 4 u8s: manual starting stocks per port
+REMIX_TOGGLE_ADDRS = (
+    # 31 Gameplay Settings (Toggles.asm, MatchSettings 0x24..0x42)
+    0x804623F8, 0x80462428, 0x80462458, 0x80462484, 0x804624BC, 0x804624F8, 0x80462530, 0x80462564,
+    0x80462598, 0x804625D8, 0x8046260C, 0x80462640, 0x80462670, 0x804626AC, 0x804626E0, 0x80462714,
+    0x8046274C, 0x80462788, 0x804627C0, 0x804627F8, 0x80462834, 0x8046286C, 0x804628A4, 0x804628DC,
+    0x80462914, 0x80462948, 0x80462984, 0x804629C4, 0x80462A00, 0x80462A44, 0x80462A7C,
+    # 8 Stage Settings (Toggles.asm, MatchSettings 0x43..0x4A)
+    0x80466ED4, 0x80466F10, 0x80466F44, 0x80466F78, 0x80466FB8, 0x80466FF4, 0x8046702C, 0x80467060,
+)
+
+GOOD_NAMES = {
+    "jp": "Nintendo All-Star! Dairantou Smash Brothers (J) [!]",
+    "us": "Super Smash Bros. (U) [!]",
+    "remix": "SmashRemix2.0.1",
+}
 
 SCREEN_VS_MATCH = 0x16
 
 MI_STAGE_ID, MI_TEAMS, MI_GAME_TYPE = 0x01, 0x02, 0x03
+MI_PL_COUNT, MI_CP_COUNT = 0x04, 0x05
 MI_TIME_LIMIT, MI_STOCK_COUNT, MI_HANDICAP_MODE, MI_TEAM_ATTACK = 0x06, 0x07, 0x08, 0x09
-MI_DAMAGE_RATIO, MI_GAME_STATUS, MI_ITEM_FREQ = 0x0B, 0x11, 0x1C
+MI_DAMAGE_RATIO, MI_ITEM_TOGGLES, MI_GAME_STATUS, MI_ITEM_FREQ = 0x0B, 0x0C, 0x11, 0x1C
 MI_PORT_BASE, MI_PORT_STRIDE = 0x20, 0x74
 
+PORT_CPU_LEVEL, PORT_HANDICAP = 0x00, 0x01
 PORT_SLOT_TYPE, PORT_CHAR, PORT_TEAM, PORT_COSTUME, PORT_TEAM_COLOR = 0x02, 0x03, 0x05, 0x06, 0x08
 PORT_STOCKS, PORT_COMBO_DAMAGE, PORT_COMBO_HITS, PORT_PLAYER_OBJ = 0x0B, 0x50, 0x54, 0x58
 
@@ -34,6 +108,11 @@ PS_TOP_JOINT, PS_PASSIVE, PS_SHIELD, PS_SPECIAL_HIT, PS_KB_RESIST = 0x8E8, 0xADC
 FT_ATTR_MAX_JUMPS = 0x64
 DOBJ_X, DOBJ_Y, DOBJ_Z, DOBJ_SX, DOBJ_SY = 0x1C, 0x20, 0x24, 0x40, 0x44
 
+SY_CONTROLLER_STRIDE = 0x0A
+SY_CONTROLLER_BUTTON_HOLD = 0x00
+SY_CONTROLLER_STICK_X = 0x08
+SY_CONTROLLER_STICK_Y = 0x09
+
 _F = struct.Struct("<f")
 _I = struct.Struct("<I")
 
@@ -41,6 +120,28 @@ STATE_FIELDS = ("char", "action", "x", "y", "facing", "vx", "vy", "damage", "sto
                 "jumps", "grounded", "hurtbox", "hitstun", "action_frame", "combo_hits",
                 "combo_damage", "scale_x", "scale_y", "char_specific", "shield",
                 "special_hit", "kb_resist")
+
+
+def set_region(name):
+    """Rebind the module's absolute addresses (every caller reads ssb.NAME)."""
+    global REGION
+    if name not in REGIONS:
+        raise ValueError("unknown region %r (expected one of %s)" % (name, sorted(REGIONS)))
+    REGION = name
+    globals().update(REGIONS[name])
+
+
+def detect_region(good_name=None, rom_path=None):
+    """Infer 'jp' | 'us' | 'remix' from an .rmgr goodName or ROM filename."""
+    for s in (good_name or "", rom_path or ""):
+        low = s.lower()
+        if "remix" in low:
+            return "remix"
+        if "(j)" in low or "japan" in low or "dairantou" in low or "19xxtej" in low:
+            return "jp"
+        if "(u)" in low or "usa" in low or "19xx te" in low:
+            return "us"
+    return "jp"
 
 
 def lcg(seed):
@@ -100,6 +201,39 @@ def s32(v):
 
 def s8(v):
     return v - 256 if v & 0x80 else v
+
+
+def read_controller_device(m, port):
+    """Reads gSYControllerDevices[port]: raw (buttons, stickX, stickY)."""
+    base = CONTROLLER_DEVICES + port * SY_CONTROLLER_STRIDE
+    return (
+        m.r16(base + SY_CONTROLLER_BUTTON_HOLD),
+        s8(m.r8(base + SY_CONTROLLER_STICK_X)),
+        s8(m.r8(base + SY_CONTROLLER_STICK_Y)),
+    )
+
+
+def read_pausing_port(m):
+    return m.r8(PAUSE_PLAYER)
+
+
+def read_toggles(m):
+    if REGION != "remix":
+        return []
+    return [m.r32(a) & 0xFF for a in REMIX_TOGGLE_ADDRS]
+
+
+def write_toggles(m, toggles):
+    if REGION != "remix":
+        return
+    for addr, v in zip(REMIX_TOGGLE_ADDRS, toggles):
+        m.w32(addr, v & 0xFF)
+
+
+def read_frame_counter(m):
+    if GLOBAL_FRAME_COUNTER is None:
+        return None
+    return m.r32(GLOBAL_FRAME_COUNTER)
 
 
 def read_match_info(m):
@@ -190,9 +324,6 @@ def read_items(m):
     return out
 
 
-EFGROUND_ACTOR = 0x8012F668   # JP: EFGroundActor {s32 make_wait; u16 effect_id; u16 make_queue; ...; s32 lr @0x10}
-
-
 def read_stage_timers(m):
     """Stage-init state drawn before the recorder captures rngSeed (Dream Land):
     whispy_wind_wait, whispy_blink_wait, background-actor make_wait, effect_id, make_queue, lr."""
@@ -218,21 +349,37 @@ def read_hazards(m, stage):
     return 0
 
 
+def has_all_valid_seated_fighters(m, mp):
+    any_seated = False
+    for port in range(4):
+        pi = read_port_info(m, mp, port)
+        if not pi["seated"]:
+            continue
+        any_seated = True
+        if read_player(m, mp, port) is None:
+            return False
+    return any_seated
+
+
 class Recorder:
     """The Replay::OnFrame() state machine. Call on_frame() from every frame callback.
 
-    Produces self.matches: a list of dicts, one per match opened, with
-      settings (as captured at open), frames: list of per-frame dicts
-      {port: statetuple}, inputs, items, hazard flags, seed_log, ...
+    When v4=True, mirrors familyVersion 4 semantics:
+      - records countdown frames (game_status == 0 once all seated fighters exist)
+      - records raw gSYControllerDevices[port] input on countdown frames and frame 0
+      - records PauseFrame events on game_status in (2, 3) with pausingPort
+      - records per-frame RngSeed changes in cur["rng_seeds"]
     """
 
-    def __init__(self, mem, hooks=None):
+    def __init__(self, mem, hooks=None, v4=False):
         self.m = mem
         self.state = "waiting"
         self.matches = []
         self.cur = None
         self.hooks = hooks or {}
         self.cb_index = 0
+        self.prev_salty = False
+        self.v4 = v4
 
     def _open(self, mi, cbn):
         m = self.m
@@ -251,8 +398,14 @@ class Recorder:
             "port_cpu_level": [pl["cpu_level"] if pl else 0 for pl in players],
             "slot_types": [p["slot"] for p in ports],
         }
-        self.cur = {"settings": s, "open_cb": cbn, "frames": [], "seed_log": [], "status_log": [],
-                    "end": None, "mem_ptr": mp}
+        if REGION == "remix":
+            s["toggles"] = read_toggles(m)
+        self.cur = {
+            "settings": s, "open_cb": cbn, "frames": [], "countdown_frames": [],
+            "pauses": {}, "rng_seeds": [], "seed_log": [], "status_log": [],
+            "end": None, "mem_ptr": mp, "countdown_flushed": False, "pause_index": 0,
+            "last_recorded_seed": None,
+        }
         self.matches.append(self.cur)
         if "on_open" in self.hooks:
             self.hooks["on_open"](self.cur, mi)
@@ -261,7 +414,6 @@ class Recorder:
         m = self.m
         self.cb_index += 1
         cbn = self.cb_index
-        cur = self.cur
         if m.r8(CURRENT_SCREEN) != SCREEN_VS_MATCH:
             if self.state == "recording":
                 self._finalize(0, cbn)
@@ -274,9 +426,12 @@ class Recorder:
             if mi["status"] in (0, 1):
                 self._open(mi, cbn)
                 self.state = "recording"
-            return
+                self.prev_salty = REGION == "remix" and m.r32(ADDR_SALTY_RUNBACK) != 0
+                if not self.v4:
+                    return
+            else:
+                return
         cur = self.cur
-        # seed bookkeeping (net change per frame callback)
         seed = mi["seed"] & 0xFFFFFFFF
         last = cur.get("last_seed", cur["settings"]["rng_seed"] & 0xFFFFFFFF)
         if seed != last:
@@ -285,17 +440,34 @@ class Recorder:
         if mi["status"] != cur.get("last_status"):
             cur["status_log"].append((len(cur["frames"]), cbn, mi["status"]))
             cur["last_status"] = mi["status"]
-        if mi["status"] == 5:
+        salty = False
+        if REGION == "remix":
+            active = m.r32(ADDR_SALTY_RUNBACK) != 0
+            salty = active and not self.prev_salty
+            self.prev_salty = active
+        if mi["status"] == 5 or (mi["status"] == 7 and mi["was_reset"]) or salty:
             self._finalize(0 if mi["was_reset"] else 1, cbn)
             self.state = "waiting"
             return
-        if mi["status"] == 1:
-            self._record(mi)
+        if self.v4 and mi["status"] == 0 and not cur["countdown_flushed"]:
+            if cur["countdown_frames"] or has_all_valid_seated_fighters(m, mi["ptr"]):
+                self._record(mi, is_countdown=True)
+        elif mi["status"] == 1:
+            self._record(mi, is_countdown=False)
+        elif self.v4 and mi["status"] in (2, 3):
+            self._record_pause()
 
-    def _record(self, mi):
+    def _record(self, mi, is_countdown=False):
         m = self.m
         mp = mi["ptr"]
-        fr = {"ports": {}, "items": None, "haz": 0}
+        cur = self.cur
+        if not is_countdown:
+            cur["countdown_flushed"] = True
+            cur["pause_index"] = 0
+        fidx = len(cur["countdown_frames"]) if is_countdown else len(cur["frames"])
+        use_raw = self.v4 and (is_countdown or fidx == 0)
+        seed_now = m.r32(RNG_SEED)
+        fr = {"ports": {}, "items": None, "haz": 0, "seed": seed_now}
         for port in range(4):
             pi = read_port_info(m, mp, port)
             if not pi["seated"]:
@@ -308,15 +480,45 @@ class Recorder:
                    ps["hitstun"], ps["action_frame"], pi["combo_hits"], pi["combo_damage"],
                    ps["scale_x"], ps["scale_y"], ps["char_specific"], ps["shield"],
                    ps["special_hit"], ps["kb_resist"])
-            fr["ports"][port] = (ps["buttons"], ps["sx"], ps["sy"], row)
+            if use_raw:
+                b, sx, sy = read_controller_device(m, port)
+            else:
+                b, sx, sy = ps["buttons"], ps["sx"], ps["sy"]
+            fr["ports"][port] = (b, sx, sy, row)
         fr["items"] = read_items(m)
         fr["haz"] = read_hazards(m, mi["stage"])
-        self.cur["frames"].append(fr)
-        if "on_frame" in self.hooks:
-            self.hooks["on_frame"](self.cur, len(self.cur["frames"]) - 1)
+        if cur["last_recorded_seed"] is None or seed_now != cur["last_recorded_seed"]:
+            cur["rng_seeds"].append(("cd" if is_countdown else "on", fidx, seed_now))
+            cur["last_recorded_seed"] = seed_now
+        if is_countdown:
+            cur["countdown_frames"].append(fr)
+        else:
+            cur["frames"].append(fr)
+            if "on_frame" in self.hooks:
+                self.hooks["on_frame"](cur, len(cur["frames"]) - 1)
+
+    def _record_pause(self):
+        cur = self.cur
+        if not cur["frames"]:
+            return
+        last_f = len(cur["frames"]) - 1
+        pidx = cur["pause_index"]
+        pport = read_pausing_port(self.m)
+        row = {}
+        for port in range(4):
+            b, sx, sy = read_controller_device(self.m, port)
+            row[port] = (b, sx, sy, pport)
+        cur["pauses"].setdefault(last_f, {})[pidx] = row
+        cur["pause_index"] += 1
 
     def _finalize(self, reason, cbn):
         if self.cur is not None and self.cur["end"] is None:
+            # Renumber countdown rng_seeds to -N..-1 matching Replay.cpp FlushCountdownFrames
+            ncd = len(self.cur["countdown_frames"])
+            self.cur["rng_seeds_final"] = [
+                (idx - ncd if kind == "cd" else idx, seed)
+                for kind, idx, seed in self.cur["rng_seeds"]
+            ]
             self.cur["end"] = (reason, cbn, len(self.cur["frames"]))
             if "on_close" in self.hooks:
                 self.hooks["on_close"](self.cur)

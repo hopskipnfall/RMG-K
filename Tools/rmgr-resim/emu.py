@@ -105,9 +105,12 @@ class Emu:
         self.core.CoreDoCommand(4, C.sizeof(s), C.byref(s))  # M64CMD_ROM_GET_SETTINGS
         return {f[0]: getattr(s, f[0]) for f in S._fields_}
 
-    def enable_seed_trace(self, rows, tick, addr=0x0003BD50):
+    def enable_seed_trace(self, rows, tick, addr=None):
         """Needs a DEBUGGER=1 core and the pure interpreter (--cpu 0). Appends
         (tick(), pc, ra) for every game write to the RNG seed."""
+        if addr is None:
+            import ssb
+            addr = ssb.RNG_SEED & 0x7FFFFF
         class BP(C.Structure):
             _fields_ = [("address", C.c_uint32), ("endaddr", C.c_uint32), ("flags", C.c_uint)]
         c = self.core
