@@ -378,10 +378,13 @@ static void FrameCallback(unsigned int frameIndex)
     s_SyncedThisFrame = false;
 #endif
 #ifdef RMGK_GAME_STATS
-    // This callback is already skipped during GekkoNet rollback resimulation
-    // (see l_RollbackHiddenStepActive in mupen64plus-core's main.c), so this
-    // is exactly one call per real emulated frame - never inflated by resim.
-    Replay::OnFrame();
+    // During GekkoNet rollback execution, rmgk_gekko drives Replay::OnRollbackFrame()
+    // for both visible frames and hidden rollback resimulation frames so predicted
+    // frames that get rolled back are rewound and re-recorded with confirmed state.
+    if (!rmgk_gekko::is_executing())
+    {
+        Replay::OnFrame();
+    }
 #endif
 
     if (CoreGetScriptingHooks().onFrameUpdate) {

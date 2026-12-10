@@ -421,6 +421,45 @@ std::filesystem::path s_PendingOutputPath;
 bool                 s_FamilyRecognized = false;
 FileHeader           s_PendingHeader{};
 
+// Rollback checkpointing (driven by rmgk_gekko during GekkoNet rollback netplay).
+// s_EventBuffer is strictly append-only during a match, so rolling back to any
+// saved GekkoNet frame only requires restoring scalar state and truncating
+// s_EventBuffer back to the checkpoint's size. Matches finalized speculatively
+// are held in s_PendingFinalized until GekkoNet confirms their frame, so a
+// rollback across match end can seamlessly restore the open match buffer.
+struct ReplayCheckpoint
+{
+    int     gekkoFrame = -1;
+    State   state = State::Idle;
+    int32_t frameNumber = 0;
+    int32_t lastRngSeed = 0;
+    bool    prevSaltyRunbackActive = false;
+    size_t  eventBufferSize = 0;
+    bool    hasPendingRecording = false;
+    int     openedGekkoFrame = -1;
+    bool    familyRecognized = false;
+    int     overrideMatchNumber = 0;
+    int     prevScreen = -1;
+    bool    hasPendingSceneSeed = false;
+    int32_t pendingSceneSeed = 0;
+    int32_t pendingSceneSeedPrev = 0;
+    int32_t prevCallbackSeed = 0;
+};
+
+struct PendingFinalizedMatch
+{
+    int                   gekkoFrame = -1;
+    int                   openedGekkoFrame = -1;
+    std::vector<uint8_t>  eventBuffer;
+    FileHeader            header{};
+    std::filesystem::path outputPath;
+    bool                  familyRecognized = false;
+};
+
+int                                s_OpenedGekkoFrame = -1;
+std::vector<ReplayCheckpoint>      s_Checkpoints;
+std::vector<PendingFinalizedMatch> s_PendingFinalized;
+
 // Guards all of the above (and, transitively, everything the helpers below
 // touch). OnFrame() runs on the emulation thread while OnEmulationStop() is
 // always called from the UI thread (via CoreStopEmulation() and, for paths
@@ -873,7 +912,7 @@ std::string BuildFileName(time_t now, const std::array<std::string, 4>& playerNa
 // should proceed (the caller transitions to State::Recording); false if the
 // caller should stay in WaitingForMatch and retry next frame (e.g. the
 // output directory couldn't be created).
-bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
+bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFrame = -1)
 {
     s_FrameNumber = 0;
     s_EventBuffer.clear();
@@ -1144,6 +1183,7 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
     }
 
     s_HasPendingRecording = true;
+    s_OpenedGekkoFrame = rollbackGekkoFrame;
     CoreAddCallbackMessage(CoreDebugMessageType::Info,
         "Replay: recording match, will write to " + s_PendingOutputPath.string() + " once it ends");
     return true;
@@ -1191,7 +1231,74 @@ void CompressAndWriteFile(std::vector<uint8_t> eventBuffer, FileHeader header, s
         std::to_string(eventBuffer.size()) + " bytes uncompressed)");
 }
 
-void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo)
+void DiscardSpeculativeOpen(void)
+{
+    if (!s_PendingOutputPath.empty())
+    {
+        std::error_code removeError;
+        std::filesystem::remove(s_PendingOutputPath, removeError);
+        s_PendingOutputPath.clear();
+    }
+    s_EventBuffer.clear();
+    s_HasPendingRecording = false;
+    s_OpenedGekkoFrame = -1;
+}
+
+void DispatchPendingFinalized(int upToGekkoFrame)
+{
+    size_t keep = 0;
+    for (size_t i = 0; i < s_PendingFinalized.size(); i++)
+    {
+        PendingFinalizedMatch& pm = s_PendingFinalized[i];
+        if (upToGekkoFrame < 0 || pm.gekkoFrame <= upToGekkoFrame)
+        {
+            std::thread(CompressAndWriteFile, std::move(pm.eventBuffer), pm.header, std::move(pm.outputPath)).detach();
+        }
+        else
+        {
+            if (keep != i)
+            {
+                s_PendingFinalized[keep] = std::move(pm);
+            }
+            keep++;
+        }
+    }
+    s_PendingFinalized.resize(keep);
+}
+
+constexpr size_t kMaxRollbackCheckpoints = 64;
+
+void SaveRollbackCheckpoint(int gekkoFrame)
+{
+    while (!s_Checkpoints.empty() && s_Checkpoints.back().gekkoFrame >= gekkoFrame)
+    {
+        s_Checkpoints.pop_back();
+    }
+    ReplayCheckpoint cp{};
+    cp.gekkoFrame             = gekkoFrame;
+    cp.state                  = s_State;
+    cp.frameNumber            = s_FrameNumber;
+    cp.lastRngSeed            = s_LastRngSeed;
+    cp.prevSaltyRunbackActive = s_PrevSaltyRunbackActive;
+    cp.eventBufferSize        = s_EventBuffer.size();
+    cp.hasPendingRecording    = s_HasPendingRecording;
+    cp.openedGekkoFrame       = s_OpenedGekkoFrame;
+    cp.familyRecognized       = s_FamilyRecognized;
+    cp.overrideMatchNumber    = s_OverrideMatchNumber;
+    cp.prevScreen             = s_PrevScreen;
+    cp.hasPendingSceneSeed    = s_HasPendingSceneSeed;
+    cp.pendingSceneSeed       = s_PendingSceneSeed;
+    cp.pendingSceneSeedPrev   = s_PendingSceneSeedPrev;
+    cp.prevCallbackSeed       = s_PrevCallbackSeed;
+    s_Checkpoints.push_back(cp);
+    if (s_Checkpoints.size() > kMaxRollbackCheckpoints)
+    {
+        s_Checkpoints.erase(s_Checkpoints.begin(),
+            s_Checkpoints.begin() + static_cast<std::ptrdiff_t>(s_Checkpoints.size() - kMaxRollbackCheckpoints));
+    }
+}
+
+void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo, int rollbackGekkoFrame = -1)
 {
     // Whatever comes next (a Salty Runback, say) did not pass through a screen switch.
     s_HasPendingSceneSeed = false;
@@ -1216,13 +1323,31 @@ void FinalizeFile(uint8_t endReason, const ReplayMemory::MatchInfo& matchInfo)
         WriteEvent(EventCode::MatchResult, resultEvent);
     }
 
-    // Hand the buffer off to a detached worker thread for compression +
-    // writing (see CompressAndWriteFile()'s doc comment) and reset our own
-    // state immediately - the caller (often the UI thread) doesn't wait for
-    // either to finish.
-    std::thread(CompressAndWriteFile, std::move(s_EventBuffer), s_PendingHeader, s_PendingOutputPath).detach();
+    if (rollbackGekkoFrame >= 0)
+    {
+        // Hold the finished match in memory until GekkoNet confirms this frame,
+        // so a rollback across match end can restore the active buffer cleanly.
+        PendingFinalizedMatch pm{};
+        pm.gekkoFrame       = rollbackGekkoFrame;
+        pm.openedGekkoFrame = s_OpenedGekkoFrame;
+        pm.eventBuffer      = std::move(s_EventBuffer);
+        pm.header           = s_PendingHeader;
+        pm.outputPath       = std::move(s_PendingOutputPath);
+        pm.familyRecognized = s_FamilyRecognized;
+        s_PendingFinalized.push_back(std::move(pm));
+    }
+    else
+    {
+        // Hand the buffer off to a detached worker thread for compression +
+        // writing (see CompressAndWriteFile()'s doc comment) and reset our own
+        // state immediately - the caller (often the UI thread) doesn't wait for
+        // either to finish.
+        std::thread(CompressAndWriteFile, std::move(s_EventBuffer), s_PendingHeader, std::move(s_PendingOutputPath)).detach();
+    }
 
     s_HasPendingRecording = false;
+    s_OpenedGekkoFrame = -1;
+    s_PendingOutputPath.clear();
     s_EventBuffer.clear();
 }
 
@@ -1342,6 +1467,109 @@ void RecordFrame(const ReplayMemory::MatchInfo& matchInfo)
 
     s_FrameNumber++;
 }
+
+void StepFrame(int rollbackGekkoFrame)
+{
+    if (s_State == State::Idle)
+    {
+        return;
+    }
+
+    // Track the screen on every callback, recording or not, so the seed is
+    // taken on the exact callback where the VS battle scene is entered.
+    const int screen = ReplayMemory::ReadCurrentScreen();
+    if (screen == ReplayMemory::kVsBattleScreenId && s_PrevScreen != -1 &&
+        s_PrevScreen != ReplayMemory::kVsBattleScreenId)
+    {
+        s_PendingSceneSeed = ReplayMemory::ReadRngSeed();
+        s_PendingSceneSeedPrev = s_PrevCallbackSeed;
+        s_HasPendingSceneSeed = true;
+    }
+    else if (screen != ReplayMemory::kVsBattleScreenId)
+    {
+        s_HasPendingSceneSeed = false;
+    }
+    s_PrevScreen = screen;
+    s_PrevCallbackSeed = ReplayMemory::ReadRngSeed();
+
+    if (screen != ReplayMemory::kVsBattleScreenId)
+    {
+        if (s_State == State::Recording)
+        {
+            ReplayMemory::MatchInfo matchInfo = ReplayMemory::ReadMatchInfo();
+            FinalizeFile(0 /* aborted: left the VS match screen unexpectedly */, matchInfo, rollbackGekkoFrame);
+        }
+        s_State = State::WaitingForMatch;
+        return;
+    }
+
+    ReplayMemory::MatchInfo matchInfo = ReplayMemory::ReadMatchInfo();
+    if (!matchInfo.valid)
+    {
+        return;
+    }
+
+    if (s_State == State::WaitingForMatch)
+    {
+        if (matchInfo.gameStatus == 0 || matchInfo.gameStatus == 1)
+        {
+            if (OpenNewFile(matchInfo, rollbackGekkoFrame))
+            {
+                s_State = State::Recording;
+                // Re-baseline to whatever the flag currently reads, not
+                // false - see IsSaltyRunbackActive()'s doc comment: if this
+                // very match was itself opened by a runback (or two
+                // runbacks happened back-to-back with the flag never
+                // dropping to 0 in between), the flag may already be
+                // non-zero right now. Starting from false here would
+                // immediately misfire a spurious 0->1 "edge" on this
+                // match's very first frame.
+                s_PrevSaltyRunbackActive = ReplayMemory::IsSaltyRunbackActive();
+            }
+            // else: stay in WaitingForMatch and retry next frame.
+        }
+        return;
+    }
+
+    // s_State == State::Recording
+    //
+    // Smash Remix's Salty Runback (ReplayMemory::IsSaltyRunbackActive)
+    // bypasses the normal end-of-match flow: it restarts play directly
+    // from the no-contest/results screen without going through the
+    // character-select/results transition IsInVsMatchScreen() above would
+    // catch, and game_status's transition through 5 (ended) on the way
+    // may be a single-frame spike this per-frame poll can miss entirely.
+    // Detected here via a 0->1 *edge*, deliberately not a level check:
+    // the flag likely stays set for this match's own entire replacement
+    // match too (nothing clears it until that next match's own
+    // end-of-match decision runs), so a level check would immediately -
+    // and repeatedly, every frame - misfire on the match this runback
+    // itself just started. Edge detection means two runbacks triggered
+    // back-to-back with no non-runback match end between them may not be
+    // independently caught - see docs/RMGR_SPEC.md's Known Limitations.
+    const bool saltyRunbackActive = ReplayMemory::IsSaltyRunbackActive();
+    const bool saltyRunbackTriggered = saltyRunbackActive && !s_PrevSaltyRunbackActive;
+    s_PrevSaltyRunbackActive = saltyRunbackActive;
+
+    if (matchInfo.gameStatus == 5 || saltyRunbackTriggered)
+    {
+        // matchWasReset is unrelated to Salty Runback (it's the pause-menu
+        // abort combo - see ReplayMemory.cpp) and correctly reads false
+        // here, so a runback-triggered close reports as a normal end (1) -
+        // the match genuinely concluded, just via "no contest" rather than
+        // a win/loss, a distinction MatchResult can't represent yet
+        // regardless (see Known Limitations).
+        uint8_t endReason = matchInfo.matchWasReset ? 0 : 1;
+        FinalizeFile(endReason, matchInfo, rollbackGekkoFrame);
+        s_State = State::WaitingForMatch;
+        return;
+    }
+
+    if (matchInfo.gameStatus == 1)
+    {
+        RecordFrame(matchInfo);
+    }
+}
 } // namespace
 
 namespace Replay
@@ -1374,7 +1602,11 @@ CORE_EXPORT void OnEmulationStart(void)
     // loses the recording" trade-off (docs/RMGR_SPEC.md section 2) rather
     // than trying to resurrect it here.
     s_HasPendingRecording = false;
+    s_OpenedGekkoFrame = -1;
+    s_PendingOutputPath.clear();
     s_EventBuffer.clear();
+    s_Checkpoints.clear();
+    s_PendingFinalized.clear();
 
     bool enabled;
     if (s_HasOverride)
@@ -1476,6 +1708,9 @@ CORE_EXPORT void OnEmulationStop(void)
         ReplayMemory::MatchInfo matchInfo = ReplayMemory::ReadMatchInfo();
         FinalizeFile(0 /* aborted: emulation stopped mid-match */, matchInfo);
     }
+    DispatchPendingFinalized(-1);
+    s_Checkpoints.clear();
+    s_OpenedGekkoFrame = -1;
     s_State = State::Idle;
     // After FinalizeFile(), which still reads region-dependent addresses.
     ReplayMemory::SetRomVariant(ReplayMemory::RomVariant::Unknown);
@@ -1501,105 +1736,134 @@ CORE_EXPORT void OnEmulationStop(void)
 CORE_EXPORT void OnFrame(void)
 {
     std::lock_guard<std::mutex> lock(s_Mutex);
+    StepFrame(-1);
+}
 
-    if (s_State == State::Idle)
+CORE_EXPORT void OnRollbackFrame(int gekkoFrame)
+{
+    std::lock_guard<std::mutex> lock(s_Mutex);
+    if (s_State == State::Idle || gekkoFrame < 0)
+    {
+        return;
+    }
+    StepFrame(gekkoFrame);
+    SaveRollbackCheckpoint(gekkoFrame);
+}
+
+CORE_EXPORT void OnRollbackLoad(int loadFrame)
+{
+    std::lock_guard<std::mutex> lock(s_Mutex);
+    if (s_State == State::Idle || s_Checkpoints.empty())
     {
         return;
     }
 
-    // Track the screen on every callback, recording or not, so the seed is
-    // taken on the exact callback where the VS battle scene is entered.
-    const int screen = ReplayMemory::ReadCurrentScreen();
-    if (screen == ReplayMemory::kVsBattleScreenId && s_PrevScreen != -1 &&
-        s_PrevScreen != ReplayMemory::kVsBattleScreenId)
+    auto it = std::find_if(s_Checkpoints.begin(), s_Checkpoints.end(),
+        [loadFrame](const ReplayCheckpoint& cp) { return cp.gekkoFrame == loadFrame; });
+    if (it == s_Checkpoints.end())
     {
-        s_PendingSceneSeed = ReplayMemory::ReadRngSeed();
-        s_PendingSceneSeedPrev = s_PrevCallbackSeed;
-        s_HasPendingSceneSeed = true;
+        CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+            "Replay: rollback load frame " + std::to_string(loadFrame) + " has no checkpoint; clearing rollback history");
+        s_Checkpoints.clear();
+        return;
     }
-    else if (screen != ReplayMemory::kVsBattleScreenId)
-    {
-        s_HasPendingSceneSeed = false;
-    }
-    s_PrevScreen = screen;
-    s_PrevCallbackSeed = ReplayMemory::ReadRngSeed();
 
-    if (screen != ReplayMemory::kVsBattleScreenId)
+    const ReplayCheckpoint cp = *it;
+
+    // Discard any active recording opened speculatively after `loadFrame`.
+    if (s_HasPendingRecording && s_OpenedGekkoFrame > loadFrame)
     {
-        if (s_State == State::Recording)
+        DiscardSpeculativeOpen();
+    }
+
+    // Unwind any matches finalized speculatively after `loadFrame`: discard ones
+    // that were also opened after `loadFrame`, and restore the one that was
+    // already open at `loadFrame` back into the active buffer.
+    while (!s_PendingFinalized.empty() && s_PendingFinalized.back().gekkoFrame > loadFrame)
+    {
+        PendingFinalizedMatch pm = std::move(s_PendingFinalized.back());
+        s_PendingFinalized.pop_back();
+        if (pm.openedGekkoFrame > loadFrame)
         {
-            ReplayMemory::MatchInfo matchInfo = ReplayMemory::ReadMatchInfo();
-            FinalizeFile(0 /* aborted: left the VS match screen unexpectedly */, matchInfo);
-        }
-        s_State = State::WaitingForMatch;
-        return;
-    }
-
-    ReplayMemory::MatchInfo matchInfo = ReplayMemory::ReadMatchInfo();
-    if (!matchInfo.valid)
-    {
-        return;
-    }
-
-    if (s_State == State::WaitingForMatch)
-    {
-        if (matchInfo.gameStatus == 0 || matchInfo.gameStatus == 1)
-        {
-            if (OpenNewFile(matchInfo))
+            if (!pm.outputPath.empty())
             {
-                s_State = State::Recording;
-                // Re-baseline to whatever the flag currently reads, not
-                // false - see IsSaltyRunbackActive()'s doc comment: if this
-                // very match was itself opened by a runback (or two
-                // runbacks happened back-to-back with the flag never
-                // dropping to 0 in between), the flag may already be
-                // non-zero right now. Starting from false here would
-                // immediately misfire a spurious 0->1 "edge" on this
-                // match's very first frame.
-                s_PrevSaltyRunbackActive = ReplayMemory::IsSaltyRunbackActive();
+                std::error_code removeError;
+                std::filesystem::remove(pm.outputPath, removeError);
             }
-            // else: stay in WaitingForMatch and retry next frame.
         }
+        else
+        {
+            s_EventBuffer         = std::move(pm.eventBuffer);
+            s_PendingHeader       = pm.header;
+            s_PendingOutputPath   = std::move(pm.outputPath);
+            s_FamilyRecognized    = pm.familyRecognized;
+            s_HasPendingRecording = true;
+            s_OpenedGekkoFrame    = pm.openedGekkoFrame;
+        }
+    }
+
+    s_State                  = cp.state;
+    s_FrameNumber            = cp.frameNumber;
+    s_LastRngSeed            = cp.lastRngSeed;
+    s_PrevSaltyRunbackActive = cp.prevSaltyRunbackActive;
+    s_FamilyRecognized       = cp.familyRecognized;
+    s_OverrideMatchNumber    = cp.overrideMatchNumber;
+    s_PrevScreen             = cp.prevScreen;
+    s_HasPendingSceneSeed    = cp.hasPendingSceneSeed;
+    s_PendingSceneSeed       = cp.pendingSceneSeed;
+    s_PendingSceneSeedPrev   = cp.pendingSceneSeedPrev;
+    s_PrevCallbackSeed       = cp.prevCallbackSeed;
+
+    if (cp.hasPendingRecording)
+    {
+        if (s_HasPendingRecording && cp.eventBufferSize <= s_EventBuffer.size())
+        {
+            s_EventBuffer.resize(cp.eventBufferSize);
+            s_OpenedGekkoFrame = cp.openedGekkoFrame;
+        }
+    }
+    else if (s_HasPendingRecording)
+    {
+        DiscardSpeculativeOpen();
+    }
+
+    // Drop checkpoints strictly after `loadFrame`; keep `loadFrame` itself in
+    // case a deeper rollback reloads it again.
+    s_Checkpoints.erase(std::next(it), s_Checkpoints.end());
+}
+
+CORE_EXPORT void OnRollbackConfirmed(int confirmedFrame)
+{
+    std::lock_guard<std::mutex> lock(s_Mutex);
+    if (confirmedFrame < 0)
+    {
         return;
     }
 
-    // s_State == State::Recording
-    //
-    // Smash Remix's Salty Runback (ReplayMemory::IsSaltyRunbackActive)
-    // bypasses the normal end-of-match flow: it restarts play directly
-    // from the no-contest/results screen without going through the
-    // character-select/results transition IsInVsMatchScreen() above would
-    // catch, and game_status's transition through 5 (ended) on the way
-    // may be a single-frame spike this per-frame poll can miss entirely.
-    // Detected here via a 0->1 *edge*, deliberately not a level check:
-    // the flag likely stays set for this match's own entire replacement
-    // match too (nothing clears it until that next match's own
-    // end-of-match decision runs), so a level check would immediately -
-    // and repeatedly, every frame - misfire on the match this runback
-    // itself just started. Edge detection means two runbacks triggered
-    // back-to-back with no non-runback match end between them may not be
-    // independently caught - see docs/RMGR_SPEC.md's Known Limitations.
-    const bool saltyRunbackActive = ReplayMemory::IsSaltyRunbackActive();
-    const bool saltyRunbackTriggered = saltyRunbackActive && !s_PrevSaltyRunbackActive;
-    s_PrevSaltyRunbackActive = saltyRunbackActive;
+    DispatchPendingFinalized(confirmedFrame);
 
-    if (matchInfo.gameStatus == 5 || saltyRunbackTriggered)
+    // Keep the checkpoint at `confirmedFrame` itself: GekkoNet's HandleRollback()
+    // loads sync_frame = min - 1, which can equal `confirmedFrame`.
+    if (!s_Checkpoints.empty())
     {
-        // matchWasReset is unrelated to Salty Runback (it's the pause-menu
-        // abort combo - see ReplayMemory.cpp) and correctly reads false
-        // here, so a runback-triggered close reports as a normal end (1) -
-        // the match genuinely concluded, just via "no contest" rather than
-        // a win/loss, a distinction MatchResult can't represent yet
-        // regardless (see Known Limitations).
-        uint8_t endReason = matchInfo.matchWasReset ? 0 : 1;
-        FinalizeFile(endReason, matchInfo);
-        s_State = State::WaitingForMatch;
-        return;
+        auto firstKeep = std::find_if(s_Checkpoints.begin(), s_Checkpoints.end(),
+            [confirmedFrame](const ReplayCheckpoint& cp) { return cp.gekkoFrame >= confirmedFrame; });
+        if (firstKeep == s_Checkpoints.end())
+        {
+            firstKeep = std::prev(s_Checkpoints.end());
+        }
+        if (firstKeep != s_Checkpoints.begin())
+        {
+            s_Checkpoints.erase(s_Checkpoints.begin(), firstKeep);
+        }
     }
+}
 
-    if (matchInfo.gameStatus == 1)
-    {
-        RecordFrame(matchInfo);
-    }
+CORE_EXPORT void OnRollbackSessionReset(void)
+{
+    std::lock_guard<std::mutex> lock(s_Mutex);
+    DispatchPendingFinalized(-1);
+    s_Checkpoints.clear();
+    s_OpenedGekkoFrame = -1;
 }
 } // namespace Replay

@@ -29,6 +29,9 @@
 #include "Library.hpp"
 #include "NetplaySave.hpp"
 #include "Plugins.hpp"
+#ifdef RMGK_GAME_STATS
+#include "Replay.hpp"
+#endif
 #include "Settings.hpp"
 #ifdef NETPLAY
 #include "LobbyIce.hpp"
@@ -2408,6 +2411,9 @@ bool load_gekko_state(const GekkoGameEvent* event)
         write_gekko_log(stream.str());
         return false;
     }
+#ifdef RMGK_GAME_STATS
+    Replay::OnRollbackLoad(event->data.load.frame);
+#endif
     g_GekkoLastLoadStateUs = timingEnabled
         ? std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - beginTime).count()
@@ -3836,6 +3842,9 @@ bool start_next_session(const std::vector<LobbyRemotePeer>& remotes, int epoch)
     g_GekkoMaxObservedFrame = -1;
     // The new session's frame numbers start over too.
     CoreNetplaySaveTrackReset();
+#ifdef RMGK_GAME_STATS
+    Replay::OnRollbackSessionReset();
+#endif
     if (g_GekkoKeyframePending)
     {
         // A snapshot with no replay frame left to confirm it against; take a
@@ -3926,6 +3935,12 @@ bool run_held_events(GekkoGameEvent** events, int count)
                 write_gekko_log("cut_resim result=fail");
                 return false;
             }
+#ifdef RMGK_GAME_STATS
+            if (!event->data.adv.running_ahead)
+            {
+                Replay::OnRollbackFrame(event->data.adv.frame);
+            }
+#endif
             g_GekkoHasLatchedInput = false;
             break;
         default:
@@ -4573,6 +4588,12 @@ int rollback_execute_begin_frame(void* userData)
                         write_gekko_log("advance_frame result=fail reason=run_frame");
                         return 0;
                     }
+#ifdef RMGK_GAME_STATS
+                    if (event->data.adv.rolling_back && !event->data.adv.running_ahead)
+                    {
+                        Replay::OnRollbackFrame(event->data.adv.frame);
+                    }
+#endif
                     g_GekkoLastRunFrameUs = timingEnabled
                         ? std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - runFrameBeginTime).count()
@@ -4828,7 +4849,15 @@ int rollback_execute_end_frame(void* userData)
     }
     if (g_GekkoSession != nullptr)
     {
-        CoreNetplaySaveTrackEndFrame(gekko_confirmed_frame(g_GekkoSession));
+        const int confirmedFrame = gekko_confirmed_frame(g_GekkoSession);
+        CoreNetplaySaveTrackEndFrame(confirmedFrame);
+#ifdef RMGK_GAME_STATS
+        if (g_GekkoHasLatchedInput && g_GekkoLatchedFrame >= 0 && !g_GekkoLatchedRunningAhead)
+        {
+            Replay::OnRollbackFrame(g_GekkoLatchedFrame);
+        }
+        Replay::OnRollbackConfirmed(confirmedFrame);
+#endif
     }
     user_save_check_confirmed();
     const auto pendingSaveUs = timingEnabled
@@ -4982,6 +5011,9 @@ CORE_EXPORT bool rmgk_gekko::start_p2p_session(const char* gameName, int players
     g_GekkoLatchedFrame = -1;
     g_GekkoLatchedRunningAhead = false;
     g_GekkoFrameInputBuffer.clear();
+#ifdef RMGK_GAME_STATS
+    Replay::OnRollbackSessionReset();
+#endif
     g_GekkoMaxObservedFrame = -1;
     g_GekkoPendingSaves.clear();
 
@@ -5428,6 +5460,9 @@ CORE_EXPORT bool rmgk_gekko::start_local_session(const char* gameName, int playe
     g_GekkoLatchedFrame = -1;
     g_GekkoLatchedRunningAhead = false;
     g_GekkoFrameInputBuffer.clear();
+#ifdef RMGK_GAME_STATS
+    Replay::OnRollbackSessionReset();
+#endif
     g_GekkoMaxObservedFrame = -1;
     g_GekkoPendingSaves.clear();
 
@@ -5574,6 +5609,9 @@ CORE_EXPORT void rmgk_gekko::close_session()
     }
 #endif
     g_GekkoFrameInputBuffer.clear();
+#ifdef RMGK_GAME_STATS
+    Replay::OnRollbackSessionReset();
+#endif
     g_GekkoMaxObservedFrame = -1;
     g_GekkoExecuting.store(false, std::memory_order_relaxed);
     g_GekkoPendingSaves.clear();
@@ -6256,6 +6294,15 @@ CORE_EXPORT bool rmgk_gekko::execute()
     rmgk_pacing_trace_flush();
     g_RollbackPresentPacerInitialized = false;
     return result;
+#endif
+}
+
+CORE_EXPORT bool rmgk_gekko::is_executing()
+{
+#ifdef RMGK_HAVE_GEKKONET
+    return g_GekkoExecuting.load(std::memory_order_relaxed);
+#else
+    return false;
 #endif
 }
 

@@ -151,11 +151,24 @@ void SetRecordedAtBaseOverride(uint64_t krecBaseEpochSeconds, FrameIndexProvider
 // to call when nothing is open/recording.
 void OnEmulationStop(void);
 
-// Call once per real emulated frame (i.e. from the same place krec's
-// frame-counter hook lives) - never during GekkoNet rollback resimulation.
-// Owns the whole "waiting for a match to start" / "recording" state
+// Call once per real emulated frame when not running under GekkoNet rollback
+// execution. Owns the whole "waiting for a match to start" / "recording" state
 // machine; safe to call every frame regardless of current state.
 void OnFrame(void);
+
+// Rollback-aware hooks driven by rmgk_gekko during GekkoNet rollback netplay:
+// - OnRollbackFrame(gekkoFrame): records one frame (visible or hidden rollback
+//   resimulation; never runahead) and saves a lightweight checkpoint for it.
+// - OnRollbackLoad(loadFrame): rewinds recorder state and truncates buffered
+//   events back to the checkpoint saved after `loadFrame`.
+// - OnRollbackConfirmed(confirmedFrame): prunes checkpoints older than
+//   `confirmedFrame` and flushes any finalized match at or before it to disk.
+// - OnRollbackSessionReset(): flushes pending finalized matches and clears
+//   checkpoints when a rollback session ends or restarts its frame counter.
+void OnRollbackFrame(int gekkoFrame);
+void OnRollbackLoad(int loadFrame);
+void OnRollbackConfirmed(int confirmedFrame);
+void OnRollbackSessionReset(void);
 } // namespace Replay
 
 #endif // REPLAY_HPP

@@ -219,6 +219,7 @@ class rmgk_gekko
     // it and connects to the players.
     static void provide_join_state(std::vector<unsigned char> state);
     static bool execute();
+    static bool is_executing();
     // Rollback presentation pacer. The core invokes this through the video
     // plugin rendering callback immediately before OpenGL or Vulkan presents.
     static void pace_before_present();
