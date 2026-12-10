@@ -1,6 +1,6 @@
-"""Shared command-line plumbing: where the core / plugins / ROM are, and the
-core configuration the harness uses (mirrors apply_kaillera_deterministic_settings
-in Source/RMG-Core/Emulation.cpp, except for the interpreter)."""
+"""Shared command-line plumbing: where the core / plugins / ROM are, region
+selection (jp / us / remix), and the core configuration the harness uses
+(mirrors apply_kaillera_deterministic_settings in Emulation.cpp)."""
 import os
 
 import emu
@@ -15,20 +15,29 @@ def add_common_args(ap):
     ap.add_argument("--rsp", required=True, help="path to mupen64plus-rsp-hle.so")
     ap.add_argument("--gfx", required=True, help="path to the no-op video plugin (nullgfx.so)")
     ap.add_argument("--input", required=True, help="path to rr_input.so")
-    ap.add_argument("--rom", required=True, help="vanilla Japanese SSB64 ROM")
+    ap.add_argument("--rom", required=True, help="SSB64 ROM (JP, US, or Smash Remix 2.0.1)")
+    ap.add_argument("--region", default="auto", choices=("auto", "jp", "us", "remix"),
+                    help="memory address table to use (default: auto-detect from .rmgr goodName / ROM name)")
     ap.add_argument("--workdir", required=True, help="scratch directory (core config goes here)")
     ap.add_argument("--data", default=os.path.join(REPO, "Source/3rdParty/mupen64plus-core/data"),
                     help="directory holding mupen64plus.ini")
-    ap.add_argument("--cpu", type=int, default=1, choices=(0, 1),
-                    help="R4300Emulator: 0 pure interpreter, 1 cached interpreter (default)")
+    ap.add_argument("--cpu", type=int, default=1, choices=(0, 1, 2),
+                    help="R4300Emulator: 0 pure interpreter, 1 cached interpreter (default), 2 dynarec")
     ap.add_argument("--count-per-op", type=int, default=1,
-                    help="CountPerOp (the J ROM database value is 1)")
-    ap.add_argument("--sram", default=os.path.join(HERE, "unlock_all.sram"),
-                    help="starting SRAM image, or 'blank'. The default is a formatted save with Item Switch "
-                         "unlocked, which the recorded sessions' menu inputs need (savedata.py)")
+                    help="CountPerOp (the J/US/Remix ROM database value is 1)")
+    ap.add_argument("--sram", default="blank",
+                    help="starting SRAM image path (core byte order), 'blank' (default; uses .rmgr SaveData when present), or 'force-blank' (ignore SaveData)")
     ap.add_argument("--seedtrace", help="log (callback, pc, ra) of every seed write here (json); needs a DEBUGGER core and --cpu 0")
     ap.add_argument("--trace", help="write a per-callback trace of the stage timers (json) here")
     ap.add_argument("--verbose", action="store_true")
+
+
+def resolve_region(args, good_name=None):
+    reg = args.region
+    if reg == "auto":
+        reg = ssb.detect_region(good_name=good_name, rom_path=getattr(args, "rom", None))
+    ssb.set_region(reg)
+    return reg
 
 
 def core_config(args):
@@ -43,12 +52,16 @@ def trace_row(mem, n, rec):
             mem.r16(ssb.WHISPY_WIND_WAIT + 2), mem.r16(ssb.WHISPY_WIND_WAIT + 4), mem.r8(ssb.WHISPY_STATUS))
 
 
-def make_emu(args, nplayers):
-    import ctypes as C
+def make_emu(args, nplayers, save_data=None):
     # the number of present controllers must be set before the core calls InitiateControllers
     e = emu.Emu(args.core, args.data, os.path.join(args.workdir, "cfg"), args.rom, args.gfx, args.rsp,
                 args.input, core_config(args), verbose=args.verbose, nplayers=nplayers)
-    if args.sram != "blank":
-        with open(args.sram, "rb") as f:
+    sram_arg = args.sram
+    if sram_arg == "force-blank":
+        return e
+    if sram_arg not in ("blank", "auto", None, ""):
+        with open(sram_arg, "rb") as f:
             e.set_sram(f.read())
+    elif save_data:
+        e.set_save_data(save_data)
     return e

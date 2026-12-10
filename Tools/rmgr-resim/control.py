@@ -11,6 +11,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import emu
 import krec
+import rmgr_read as R
 import ssb
 import common
 
@@ -19,6 +20,7 @@ def main():
     ap = argparse.ArgumentParser()
     common.add_common_args(ap)
     ap.add_argument("--krec", required=True)
+    ap.add_argument("--rmgr", help="optional .rmgr to load SaveData (0x0E) from before boot")
     ap.add_argument("--out", required=True, help="output directory for match pickles")
     ap.add_argument("--max-matches", type=int, default=999)
     ap.add_argument("--max-frames", type=int, default=10**9)
@@ -27,6 +29,7 @@ def main():
                     help="experiment: delay (+) or advance (-) the whole input stream by this many records")
     ap.add_argument("--present", type=int, default=None, help="controller ports present (default: krec players)")
     args = ap.parse_args()
+    common.resolve_region(args)
     os.makedirs(args.out, exist_ok=True)
 
     k = krec.load(args.krec)
@@ -40,7 +43,8 @@ def main():
         for i in range(lo, hi):
             k["records"][i] = [w & ~(bits << 16) for w in k["records"][i]]
     nplayers = args.present if args.present is not None else k["nplayers"]
-    e = common.make_emu(args, nplayers)
+    save_data = R.load(args.rmgr).save_data if args.rmgr else None
+    e = common.make_emu(args, nplayers, save_data=save_data)
     rr = e.rr
     words = (C.c_uint32 * (len(k["records"]) * k["nplayers"]))()
     for i, r in enumerate(k["records"]):
