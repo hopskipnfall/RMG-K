@@ -379,32 +379,250 @@ class RmgrWriterRoundTripTests(unittest.TestCase):
         self.assertFalse(needs_rev_eof)
 
     def test_select_candidate_prefers_more_coherent_fallback(self):
-        # Phase C: among two equally-scored desync candidates, prefer the one that stays coherent longer
+        # Phase C + 0024 #6: equal verdict/score/length_diff prefers longer coherent span
         c_early_bad = {
             "rewind": 0, "poll_shift": 0, "seed": 1, "verdict": "desync", "score": 3,
             "frames": 5000, "length_diff": 200, "reasons": [], "is_last": False,
-            "stats": {"cusum_peak": 25.0, "first_incoherent_frame": 300, "aimed_attack_rate": 0.4},
+            "stats": {"incoherence_score": 25.0, "first_incoherent_frame": 300, "aimed_attack_rate": 0.4},
         }
         c_late_bad = {
             "rewind": -1, "poll_shift": 0, "seed": 2, "verdict": "desync", "score": 3,
             "frames": 5000, "length_diff": 200, "reasons": [], "is_last": False,
-            "stats": {"cusum_peak": 12.0, "first_incoherent_frame": 3500, "aimed_attack_rate": 0.8},
+            "stats": {"incoherence_score": 12.0, "first_incoherent_frame": 3500, "aimed_attack_rate": 0.8},
         }
         chosen, needs_rev = rewind.select_candidate([c_early_bad, c_late_bad])
         self.assertEqual(chosen["rewind"], -1)
         self.assertTrue(needs_rev)
 
-    def test_run_in_process_group_kills_child_tree_on_timeout(self):
-        # 0021 #2: verify start_new_session + killpg terminates grandchildren cleanly
+        # 0024 #6: exact length_diff beats larger length_diff even if coherent_span is shorter
+        c_exact_len = dict(c_early_bad, rewind=-2, length_diff=10)
+        chosen2, _ = rewind.select_candidate([c_exact_len, c_late_bad])
+        self.assertEqual(chosen2["rewind"], -2)
+
+        # 0024 #5: without length_diff, longer clean match beats shorter clean match regardless of coherence
+        c_short_clean = {
+            "rewind": 0, "poll_shift": 0, "seed": 1, "verdict": "ok", "score": 0,
+            "frames": 1500, "length_diff": None, "reasons": [], "is_last": False,
+            "stats": {"incoherence_score": 0.0, "aimed_attack_rate": 0.95},
+        }
+        c_long_clean = {
+            "rewind": -1, "poll_shift": 0, "seed": 2, "verdict": "ok", "score": 0,
+            "frames": 6000, "length_diff": None, "reasons": [], "is_last": False,
+            "stats": {"incoherence_score": 2.5, "aimed_attack_rate": 0.85},
+        }
+        chosen3, amb3 = rewind.select_candidate([c_short_clean, c_long_clean])
+        self.assertEqual(chosen3["rewind"], -1)
+        self.assertFalse(amb3)
+
+    def test_netplay_desync_likely_rejects_far_zero_attack_match(self):
+        # 0024 #1 reproducer: 1200f EOF-cut match, fighters ~2600 apart from f0,
+        # zero attacks, 2 chip hits -> must NOT be netplay_desync_likely.
+        m = rmgr.Match()
+        m.header.version = 6
+        m.header.game_family = "smash64"
+        m.header.good_name = "Smash (J)"
+        m.slot_types = [0, 0, 2, 2]
+        m.settings = {
+            "stage": 6, "game_type": 2, "stock_setting": 3, "time_limit": 0,
+            "damage_ratio": 100, "item_frequency": 0, "teams": 0, "handicap_mode": 0,
+            "characters": [1, 9, 0, 0], "port_team": [0, 1, 2, 3],
+        }
+        m.final_frame = 1200
+        m.end_reason = 0
+        m.placements = [3, 3, -1, -1]
+        for f in range(1200):
+            dmg1 = 0 if f < 200 else (5 if f < 700 else 10)
+            m.inputs[0].append((f, 0, 40, 0))
+            m.inputs[1].append((f, 0, -40, 0))
+            for p, ch, x, face, dmg in ((0, 1, -1300.0, 1, 0), (1, 9, 1300.0, -1, dmg1)):
+                st = m.states[p]
+                st.frame.append(f); st.char.append(ch); st.action.append(0x00A)
+                st.x.append(x); st.y.append(0.0); st.facing.append(face)
+                st.vx.append(0.0); st.vy.append(0.0); st.damage.append(dmg)
+                st.stocks.append(3); st.jumps.append(2); st.grounded.append(1)
+                st.hurtbox.append(0); st.hitstun.append(0)
+                st.action_frame.append(1); st.combo_hits.append(0)
+                st.shield.append(55); st.special_hit.append(0)
+        rs, st = check.analyze_match(m, is_last=True, expected_mode="eof", capped=False)
+        self.assertFalse(st["netplay_desync_likely"])
+        self.assertFalse(any(r.code == "netplay_desync_likely" for r in rs))
+
+    def test_eof_no_open_and_intentional_cap_not_truncated(self):
+        # 0024 #4 & #8: eof_no_open at full coverage is not truncated; max_matches < 999 is intentional.
+        m_ok = {
+            "match": 1, "file": "s-1.rmgr", "frames": 6000, "expected_frames": 6000,
+            "expected_mode": "quiet", "verdict": "ok", "score": 0, "reasons": [],
+            "chosen_rewind": 0, "chosen_poll_shift": 0, "chosen_seed": 1,
+            "saw_0x18": False, "skipped_0x18": False, "has_cpu": False,
+            "netplay_desync_likely": False, "capped": False, "skipped": None,
+            "needs_review": False, "opening_sds": None, "diverge_frame": None,
+            "stats": {"frames": 6000, "characters": [1, 9, None, None], "stage": 6, "placements": [2, -1, -1, -1]},
+            "candidates": [],
+        }
+        man_eof_no_open = rewind.build_manifest(
+            "sess", "/tmp/sess.krec", 2, "file", (0, -1), [m_ok],
+            session_frames=10000, stop_reason="eof_no_open", last_rr_idx=9990,
+        )
+        self.assertFalse(man_eof_no_open["truncated"])
+        self.assertEqual(man_eof_no_open["status"], "clean")
+
+        man_cap = rewind.build_manifest(
+            "sess", "/tmp/sess.krec", 2, "file", (0, -1), [m_ok],
+            session_frames=100000, stop_reason="max_matches", last_rr_idx=7000, max_matches=1,
+        )
+        self.assertFalse(man_cap["truncated"])
+        self.assertEqual(man_cap["status"], "clean")
+
+    def test_clear_rmgr_files_preserves_other_sessions_in_shared_dir(self):
+        # 0024 #9: only delete .rmgr files belonging to this session when out_dir is shared.
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            f_self1 = os.path.join(td, "sessA-1.rmgr")
+            f_self2 = os.path.join(td, "240910-pj64k-cf2-sessA-2.rmgr")
+            f_other = os.path.join(td, "240910-pj64k-cf2-sessB-1.rmgr")
+            for p in (f_self1, f_self2, f_other):
+                with open(p, "wb") as f:
+                    f.write(b"x")
+            rewind._clear_rmgr_files(td, session_name="sessA")
+            self.assertFalse(os.path.exists(f_self1))
+            self.assertFalse(os.path.exists(f_self2))
+            self.assertTrue(os.path.exists(f_other))
+
+    def test_run_in_process_group_kills_nested_grandchild_on_sigterm(self):
+        # 0024 #2: verify batch -> rewind (SIGTERM) -> nested _run_in_process_group -> grandchild
+        # actually kills the grandchild PID even across nested start_new_session boundaries.
+        import signal
         import subprocess
-        with self.assertRaises(subprocess.TimeoutExpired):
-            rewind._run_in_process_group(
-                [sys.executable, "-c",
-                 "import subprocess, sys, time; "
-                 "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-                 "time.sleep(60)"],
-                timeout_sec=0.3,
+        import tempfile
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            gc_pid_file = os.path.join(td, "gc.pid")
+            gc_py = os.path.join(td, "gc.py")
+            mid_py = os.path.join(td, "mid.py")
+            with open(gc_py, "w", encoding="utf-8") as f:
+                f.write("import os, time\nwith open(%r, 'w') as out:\n    out.write(str(os.getpid()))\ntime.sleep(60)\n" % gc_pid_file)
+            with open(mid_py, "w", encoding="utf-8") as f:
+                f.write(
+                    "import sys\n"
+                    "sys.path.insert(0, %r)\n"
+                    "import rewind\n"
+                    "rewind._install_signal_handlers()\n"
+                    "rewind._run_in_process_group([sys.executable, %r], timeout_sec=60)\n"
+                    % (HERE, gc_py)
+                )
+            mid = subprocess.Popen(
+                [sys.executable, "-I", mid_py],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
             )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not os.path.exists(gc_pid_file) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(os.path.exists(gc_pid_file), "grandchild never wrote pid")
+                with open(gc_pid_file, encoding="utf-8") as f:
+                    gc_pid = int(f.read().strip())
+                # Simulate batch_rewind timeout: SIGTERM to mid's process group
+                os.killpg(mid.pid, signal.SIGTERM)
+                mid.wait(timeout=5.0)
+                time.sleep(0.2)
+                # Grandchild must actually be dead!
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(gc_pid, 0)
+            finally:
+                try:
+                    os.killpg(mid.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    mid.communicate(timeout=2)
+                except Exception:
+                    mid.wait()
+
+    def test_m1_winner_rerun_failure_preserves_default_result(self):
+        # 0024 #3: if M1 winner rerun times out or fails, run_session must fall back
+        # to the already-completed default result and keep its .rmgr files intact.
+        import tempfile
+        import unittest.mock as mock
+        sample_krec = "/home/agent/rmgr-replays/replays/nue replays/old J PJ64 krecs/66e02a4a0102.krec"
+        if not os.path.exists(sample_krec):
+            self.skipTest("sample krec not present")
+        bad_m1 = {
+            "match": 1, "file": "240910-pj64k-cf2-66e02a4a0102-1.rmgr",
+            "frames": 4000, "expected_frames": 6000, "expected_mode": "quiet",
+            "verdict": "desync", "score": 3, "reasons": [{"code": "length_mismatch", "level": "desync", "detail": "x"}],
+            "chosen_rewind": 0, "chosen_poll_shift": 0, "chosen_seed": 1,
+            "saw_0x18": False, "skipped_0x18": False, "has_cpu": False,
+            "netplay_desync_likely": False, "capped": False, "skipped": None,
+            "needs_review": True, "opening_sds": None, "diverge_frame": None,
+            "stats": {"frames": 4000, "characters": [1, 9, None, None], "stage": 6, "placements": [1, -1, -1, -1]},
+            "candidates": [],
+        }
+        ok_probe_m1 = dict(bad_m1, frames=6000, verdict="ok", score=0, reasons=[], needs_review=False)
+        calls = {"n": 0}
+
+        def fake_export(rmgk_krec, out_dir, stem, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                with open(os.path.join(out_dir, bad_m1["file"]), "wb") as f:
+                    f.write(b"DEFAULT_RMGR")
+                return {"matches": [bad_m1], "count_per_op": 2, "stop_reason": "eof", "last_rr_idx": 43665, "krec_records": 43665}
+            if kwargs.get("max_matches") == 1:
+                return {"matches": [ok_probe_m1], "count_per_op": 1, "stop_reason": "max_matches", "last_rr_idx": 7000, "krec_records": 43665}
+            raise RuntimeError("simulated winner rerun timeout")
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = os.path.join(td, "66e02a4a0102")
+            with mock.patch.object(rewind, "_run_export", side_effect=fake_export), \
+                 mock.patch.object(rewind, "_ensure_plugin", return_value="/bin/true"):
+                man = rewind.run_session(
+                    sample_krec, out_dir, rom="/dev/null", core="/dev/null", rsp="/dev/null",
+                    timeout=300, search_m1=True,
+                )
+            self.assertEqual(man["match_count"], 1)
+            self.assertIsNone(man["m1_search"]["selected"])
+            self.assertIn("simulated winner rerun timeout", man["m1_search"]["winner_rerun_error"])
+            kept = os.path.join(out_dir, bad_m1["file"])
+            self.assertTrue(os.path.exists(kept))
+            with open(kept, "rb") as f:
+                self.assertEqual(f.read(), b"DEFAULT_RMGR")
+
+    def test_coherence_cpu_actor_excluded_and_final_gg_sd_not_flagged(self):
+        # 0023 #2 & #3: a single final-stock GG-SD + 180f idle at end of a healthy match
+        # stays below COHERENCE_SCORE_SUSPECT (3.0 + 4.5 = 7.5 < 9.0).
+        m = rmgr.Match()
+        m.header.version = 6
+        m.header.game_family = "smash64"
+        m.header.good_name = "Smash (J)"
+        m.slot_types = [0, 0, 2, 2]
+        m.settings = {
+            "stage": 6, "game_type": 2, "stock_setting": 3, "time_limit": 0,
+            "damage_ratio": 100, "item_frequency": 0, "teams": 0, "handicap_mode": 0,
+            "characters": [1, 9, 0, 0], "port_team": [0, 1, 2, 3],
+        }
+        m.final_frame = 2000
+        m.end_reason = 1
+        m.placements = [2, -1, -1, -1]
+        for f in range(2000):
+            in_idle = 1750 <= f < 1940
+            in_gg = f >= 1940
+            m.inputs[0].append((f, 0, 0 if in_idle else 40, 0))
+            m.inputs[1].append((f, 0, 0 if (in_idle or in_gg) else -40, 0))
+            for p, ch, x, face in ((0, 1, -200.0, 1), (1, 9, 2500.0 if in_gg else 200.0, -1)):
+                st = m.states[p]
+                st.frame.append(f); st.char.append(ch)
+                act = 0x000 if (p == 1 and f == 1995) else (0x0BE if (not in_idle and not in_gg and f % 60 == 10 and p == 0) else 0x00A)
+                st.action.append(act)
+                st.x.append(x); st.y.append(-200.0 if (p == 1 and in_gg) else 0.0)
+                st.facing.append(face); st.vx.append(0.0); st.vy.append(0.0)
+                st.damage.append((f // 60) * 5 if (p == 1 and f < 1750) else (140 if p == 1 else 0))
+                st.stocks.append(-1 if (p == 1 and f >= 1995) else (0 if p == 1 else 2))
+                st.jumps.append(2); st.grounded.append(0 if (p == 1 and in_gg) else 1)
+                st.hurtbox.append(0); st.hitstun.append(0)
+                st.action_frame.append(0 if act == 0x0BE else 1); st.combo_hits.append(0)
+                st.shield.append(55); st.special_hit.append(0)
+        rs, st = check.analyze_match(m)
+        self.assertLess(st["incoherence_score"], check.COHERENCE_SCORE_SUSPECT)
+        self.assertFalse(any(r.code == "incoherent_play" for r in rs))
 
 
 if __name__ == "__main__":

@@ -317,8 +317,32 @@ def main(argv=None):
 
     log_path = os.path.join(a.out, "progress.log")
     log_lock = threading.Lock()
+    active_lock = threading.Lock()
+    active_pgids = set()
     done_count = [0]
     err_count = [0]
+
+    def _terminate_workers(signum, _frame):
+        with active_lock:
+            pgids = list(active_pgids)
+        for pgid in pgids:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        time.sleep(1.0)
+        for pgid in pgids:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        raise SystemExit(128 + signum)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _terminate_workers)
+        except (ValueError, OSError):
+            pass
 
     def log(msg):
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -377,18 +401,33 @@ def main(argv=None):
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
             )
+            with active_lock:
+                active_pgids.add(proc.pid)
             try:
                 stdout_b, _ = proc.communicate(timeout=t_limit + 60)
             except subprocess.TimeoutExpired:
+                # Send SIGTERM first so rewind.py's signal handler SIGKILLs its
+                # nested rewind_export process group and removes its temp dir,
+                # then follow up with SIGKILL.
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    os.killpg(proc.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
                 try:
-                    proc.communicate(timeout=5)
-                except Exception:
-                    proc.wait()
+                    proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.communicate(timeout=5)
+                    except Exception:
+                        proc.wait()
                 raise
+            finally:
+                with active_lock:
+                    active_pgids.discard(proc.pid)
             dt = time.time() - t0
             raw_out = stdout_b.decode("utf-8", "replace")
             out = [ln for ln in raw_out.strip().splitlines() if ln.strip()]

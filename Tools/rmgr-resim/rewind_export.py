@@ -207,8 +207,8 @@ def main(argv=None):
                     json.dump({
                         "opened": True,
                         "frames": len(match["frames"]),
-                        "eof": bool(st["eof_seen"] and not st["capped"]),
-                        "capped": bool(st["capped"]),
+                        "eof": bool(st["eof_seen"]),
+                        "capped": bool(st["capped"] and not st["eof_seen"]),
                         "end_rr_idx": rr_idx.value,
                         "seed": ci["seed"],
                         "go_rr_idx": match.get("go_rr_idx"),
@@ -245,14 +245,18 @@ def main(argv=None):
         exp_frames, exp_mode = check.estimate_match_length(k["records"], k["nplayers"], go_rr)
         _, _, scored = rw_mod.score_candidates(
             [{"rewind": 0, "seed": ssb.s32(match["scene_seed"]) if match["scene_seed"] is not None else None,
-              "match": parsed_m, "is_last": bool(st["eof_seen"] and not st["capped"]),
-              "capped": bool(st["capped"])}],
+              "match": parsed_m, "is_last": bool(st["eof_seen"]),
+              "capped": bool(st["capped"] and not st["eof_seen"])}],
             exp=exp, humans=humans, expected_frames=exp_frames, expected_mode=exp_mode,
         )
-        is_netplay_tail = bool(scored and (scored[0].get("stats") or {}).get("netplay_desync_likely") and not has_cpu)
+        # Never excuse skipped_0x18 matches as netplay_desync_likely without a rewind search.
+        is_netplay_tail = bool(
+            not has_cpu and not skipped_18 and scored
+            and (scored[0].get("stats") or {}).get("netplay_desync_likely")
+        )
         skipped_reason = ("cpu" if has_cpu
-                          else ("netplay_desync_likely" if is_netplay_tail
-                                else ("skipped_0x18" if skipped_18 else None)))
+                          else ("skipped_0x18" if skipped_18
+                                else ("netplay_desync_likely" if is_netplay_tail else None)))
         chosen, needs_rev = rw_mod.select_candidate(
             scored, skipped_0x18=skipped_18, skipped_reason=skipped_reason,
         )
@@ -409,11 +413,13 @@ def main(argv=None):
         exp_mode0 = None
         any_timeout = False
         any_capped = False
+        all_no_open_eof = True
+        no_open_count = 0
         max_end_rr = start_rr
 
         def eval_poll_shift(ps_val):
             nonlocal has_cpu, is_netplay_tail, open_rr0, go_rr0, exp0, exp_mode0
-            nonlocal any_timeout, any_capped, max_end_rr
+            nonlocal any_timeout, any_capped, all_no_open_eof, no_open_count, max_end_rr
             batch_entries = []
             b_go_rr = None
             b_open_rr = None
@@ -453,6 +459,7 @@ def main(argv=None):
                 if not ok_wait or not os.path.exists(c_json):
                     if not ok_wait:
                         any_timeout = True
+                    all_no_open_eof = False
                     if os.path.exists(c_rmgr):
                         os.remove(c_rmgr)
                     # Do not abort the session on rw=0 timeout; keep trying other rewinds/poll shifts.
@@ -462,9 +469,12 @@ def main(argv=None):
                 os.remove(c_json)
                 if res.get("end_rr_idx") is not None and res["end_rr_idx"] > max_end_rr:
                     max_end_rr = res["end_rr_idx"]
-                if res.get("capped"):
+                if res.get("capped") and not res.get("eof"):
                     any_capped = True
                 if not res.get("opened"):
+                    no_open_count += 1
+                    if not res.get("eof") or res.get("capped"):
+                        all_no_open_eof = False
                     if os.path.exists(c_rmgr):
                         os.remove(c_rmgr)
                     # Only stop early on genuine EOF with < 60s of tape left after 0x18 exit
@@ -486,8 +496,8 @@ def main(argv=None):
                 if b_open_rr is None and res.get("open_rr_idx") is not None:
                     b_open_rr = res.get("open_rr_idx")
                 cand_files[(r, ps_val)] = c_rmgr
-                c_eof = bool(res.get("eof") and not res.get("capped"))
-                c_capped = bool(res.get("capped"))
+                c_eof = bool(res.get("eof"))
+                c_capped = bool(res.get("capped") and not c_eof)
                 batch_entries.append({
                     "rewind": r,
                     "poll_shift": ps_val,
@@ -503,18 +513,6 @@ def main(argv=None):
                 if r == 0 and ps_val == 0 and any(t == 1 for t in parsed_c.slot_types):
                     has_cpu = True
                     break
-                # Decision (0019 + 0021 #5): only treat EOF-cut final match as netplay_desync_likely
-                # after verifying genuine EOF (not capped) and a coherent opening stretch.
-                if r == 0 and ps_val == 0 and c_eof and not c_capped and parsed_c.end_reason == 0:
-                    exp_p, m_probe = check.estimate_match_length(k["records"], k["nplayers"], res.get("go_rr_idx"))
-                    if m_probe == "eof":
-                        _, _, sc_probe = rw_mod.score_candidates(
-                            [batch_entries[-1]], exp=exp, humans=humans,
-                            expected_frames=exp_p, expected_mode=m_probe,
-                        )
-                        if sc_probe and (sc_probe[0].get("stats") or {}).get("netplay_desync_likely"):
-                            is_netplay_tail = True
-                            break
 
             if not batch_entries:
                 return ("empty", None, [])
@@ -546,10 +544,10 @@ def main(argv=None):
             all_scored.extend(scored0)
 
         # Stage 2: If ps=0 found no clean match (including if ps=0 opened nothing with >=60s left!)
-        # and not a CPU match, verified EOF netplay tail, or already on a hard-desynced tail,
-        # try non-zero 0x16 poll shifts.
+        # and not a CPU match or already on a hard-desynced tail, try non-zero 0x16 poll shifts
+        # BEFORE ever falling back to the netplay_desync_likely label.
         has_clean = any(c["verdict"] == "ok" for c in all_scored)
-        if not has_clean and not has_cpu and not is_netplay_tail and st["consec_hard_desync"] == 0:
+        if not has_clean and not has_cpu and st["consec_hard_desync"] == 0:
             extra_ps = [p for p in poll_shifts if p != 0]
             for ps_val in extra_ps:
                 rp = eval_poll_shift(ps_val)
@@ -567,16 +565,30 @@ def main(argv=None):
                 stop_session("cand_timeout", start_rr)
             elif any_capped:
                 stop_session("max_match_vis", start_rr)
-            elif max_end_rr >= nrecs - 60 and (nrecs - start_rr) < 3600:
-                stop_session("eof", max_end_rr)
+            elif no_open_count > 0 and all_no_open_eof and max_end_rr >= nrecs - 60:
+                stop_session("eof" if (nrecs - start_rr) < 3600 else "eof_no_open", max_end_rr)
             else:
                 stop_session("no_match_opened", start_rr)
             return True
 
-        skipped_reason = "cpu" if has_cpu else ("netplay_desync_likely" if is_netplay_tail else None)
-        chosen, needs_rev = rw_mod.select_candidate(
-            all_scored, skipped_0x18=False, skipped_reason=skipped_reason,
-        )
+        # Apply netplay_desync_likely ONLY after the full search finds no clean candidate.
+        if has_cpu:
+            skipped_reason = "cpu"
+            chosen, needs_rev = rw_mod.select_candidate(
+                all_scored, skipped_0x18=False, skipped_reason="cpu",
+            )
+        else:
+            chosen, needs_rev = rw_mod.select_candidate(
+                all_scored, skipped_0x18=False, skipped_reason=None,
+            )
+            if (chosen["verdict"] != "ok"
+                    and not chosen.get("capped")
+                    and bool((chosen.get("stats") or {}).get("netplay_desync_likely"))):
+                is_netplay_tail = True
+                skipped_reason = "netplay_desync_likely"
+                needs_rev = False
+            else:
+                skipped_reason = None
         win_r = chosen["rewind"]
         win_ps = chosen.get("poll_shift", 0) or 0
         out_name = "%s-%d.rmgr" % (args.stem, next_m)
@@ -703,8 +715,8 @@ def main(argv=None):
                 continue
             parsed_c = rmgr.load(c_rmgr)
             c_go = res.get("go_rr_idx")
-            c_eof = bool(res.get("eof") and not res.get("capped"))
-            c_capped = bool(res.get("capped"))
+            c_eof = bool(res.get("eof"))
+            c_capped = bool(res.get("capped") and not c_eof)
             c_exp, c_mode = check.estimate_match_length(k["records"], k["nplayers"], c_go)
             _, _, sc_one = rw_mod.score_candidates(
                 [{"rewind": 0, "poll_shift": sh, "seed": base_seed, "match": parsed_c,
@@ -725,24 +737,37 @@ def main(argv=None):
                 exp0 = c_exp
                 exp_mode0 = c_mode
                 has_cpu = any(t == 1 for t in parsed_c.slot_types)
-                is_netplay_tail = bool((entry.get("stats") or {}).get("netplay_desync_likely") and not has_cpu)
-                # Fast path: Match 1 already clean at shift 0, CPU match, or verified EOF-cut netplay tail.
-                if entry["verdict"] == "ok" or has_cpu or is_netplay_tail:
+                # Fast path: Match 1 already clean at shift 0 or CPU match.
+                # Never short-circuit on netplay_desync_likely before testing other poll shifts.
+                if entry["verdict"] == "ok" or has_cpu:
                     break
 
         if not scored_all:
             if any_timeout:
-                stop_session("m1_timeout", max_end_rr)
+                stop_session("m1_timeout", start_rr)
             elif any_capped:
-                stop_session("max_match_vis", max_end_rr)
+                stop_session("max_match_vis", start_rr)
             else:
-                stop_session("m1_failed", max_end_rr)
+                stop_session("m1_failed", start_rr)
             return True
 
-        skipped_reason = "cpu" if has_cpu else ("netplay_desync_likely" if is_netplay_tail else None)
-        chosen, needs_rev = rw_mod.select_candidate(
-            scored_all, skipped_0x18=False, skipped_reason=skipped_reason,
-        )
+        if has_cpu:
+            skipped_reason = "cpu"
+            chosen, needs_rev = rw_mod.select_candidate(
+                scored_all, skipped_0x18=False, skipped_reason="cpu",
+            )
+        else:
+            chosen, needs_rev = rw_mod.select_candidate(
+                scored_all, skipped_0x18=False, skipped_reason=None,
+            )
+            if (chosen["verdict"] != "ok"
+                    and not chosen.get("capped")
+                    and bool((chosen.get("stats") or {}).get("netplay_desync_likely"))):
+                is_netplay_tail = True
+                skipped_reason = "netplay_desync_likely"
+                needs_rev = False
+            else:
+                skipped_reason = None
         win_sh = chosen.get("poll_shift", 0) or 0
         out_name = "%s-1.rmgr" % args.stem
         out_path = os.path.join(args.out, out_name)
@@ -894,13 +919,14 @@ def main(argv=None):
                 hit_cap = (menu_cap > 0 and (st["n"] - ci["start_vi"]) >= menu_cap)
             if eof or hit_cap:
                 if in_match:
-                    st["eof_seen"] = bool(eof and not hit_cap)
+                    # If EOF and VI cap land on the exact same VI, EOF wins (never leave both False).
+                    st["eof_seen"] = bool(eof)
                     st["capped"] = bool(hit_cap and not eof)
                     st["rec"]._finalize(0, st["rec"].cb_index)
                 with open(ci["json_path"], "w") as f:
                     json.dump({
                         "opened": False,
-                        "eof": bool(eof and not hit_cap),
+                        "eof": bool(eof),
                         "capped": bool(hit_cap and not eof),
                         "end_rr_idx": rr_idx.value,
                     }, f)

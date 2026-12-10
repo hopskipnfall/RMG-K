@@ -184,11 +184,13 @@ def select_candidate(scored_candidates, skipped_0x18=False, skipped_reason=None)
 
     def coh_key(c):
         st = c.get("stats") or {}
-        cp = st.get("cusum_peak")
-        cp_val = float(cp) if cp is not None else 0.0
+        isc = st.get("incoherence_score")
+        if isc is None:
+            isc = st.get("cusum_peak")
+        isc_val = float(isc) if isc is not None else 0.0
         aim = st.get("aimed_attack_rate")
         aim_val = float(aim) if aim is not None else 0.5
-        return (round(cp_val, 2), round(-aim_val, 4))
+        return (round(isc_val, 2), round(-aim_val, 4))
 
     clean = [c for c in scored_candidates if c["verdict"] == "ok"]
     if clean:
@@ -197,9 +199,11 @@ def select_candidate(scored_candidates, skipped_0x18=False, skipped_reason=None)
             ranked = sorted(clean, key=lambda c: (abs(c["length_diff"]), coh_key(c), -c["frames"], tie_key(c)))
             chosen = ranked[0]
             ambiguous = False
-            chosen_cp = float((chosen.get("stats") or {}).get("cusum_peak") or 0.0)
+            chosen_cp = float((chosen.get("stats") or {}).get("incoherence_score")
+                              or (chosen.get("stats") or {}).get("cusum_peak") or 0.0)
             for r2 in ranked[1:]:
-                r2_cp = float((r2.get("stats") or {}).get("cusum_peak") or 0.0)
+                r2_cp = float((r2.get("stats") or {}).get("incoherence_score")
+                              or (r2.get("stats") or {}).get("cusum_peak") or 0.0)
                 if (abs(r2["frames"] - chosen["frames"]) > LENGTH_DIVERGED_DELTA
                         and abs(r2["length_diff"]) - abs(chosen["length_diff"]) < LENGTH_AMBIGUOUS_MARGIN):
                     # If the winner is clearly coherent and runner-up is noticeably less coherent, not ambiguous.
@@ -207,18 +211,20 @@ def select_candidate(scored_candidates, skipped_0x18=False, skipped_reason=None)
                         ambiguous = True
                         break
             return chosen, ambiguous
-        chosen = min(clean, key=lambda c: (coh_key(c), -c["frames"], tie_key(c)))
+        # Without a krec length estimate, always keep -frames ahead of coherence so a
+        # short diverged candidate cannot beat a longer clean match.
+        chosen = min(clean, key=lambda c: (-c["frames"], coh_key(c), tie_key(c)))
         return chosen, False
 
     def fallback_key(c):
         st = c.get("stats") or {}
         ld = abs(c["length_diff"]) if c.get("length_diff") is not None else 10**9
         fic = st.get("first_incoherent_frame")
-        # Prefer candidates that stay coherent longest before breaking down
         coherent_span = c["frames"] if fic is None else fic
-        cp_val = float(st.get("cusum_peak") or 0.0)
-        return (VERDICT_RANK.get(c["verdict"], 9), c["score"], -coherent_span,
-                round(cp_val, 2), ld, -c["frames"], tie_key(c))
+        isc_val = float(st.get("incoherence_score") or st.get("cusum_peak") or 0.0)
+        # Keep length_diff ahead of coherent_span so wrong-length matches don't outrank exact-length ones.
+        return (VERDICT_RANK.get(c["verdict"], 9), c["score"], ld, -coherent_span,
+                round(isc_val, 2), -c["frames"], tie_key(c))
 
     fallback = min(scored_candidates, key=fallback_key)
     return fallback, True
@@ -260,8 +266,9 @@ def build_manifest(session_name, source_path, cf, cheats_mode, rewinds, matches_
         else None
     )
     intentional_cap = (stop_reason == "max_matches" and max_matches is not None and max_matches < 999)
+    genuine_eof = stop_reason in ("eof", "eof_no_open")
     truncated = False
-    if stop_reason is not None and stop_reason != "eof" and not intentional_cap:
+    if stop_reason is not None and not genuine_eof and not intentional_cap:
         truncated = True
     if krec_coverage is not None and krec_coverage < 0.90 and not intentional_cap:
         truncated = True
@@ -412,11 +419,35 @@ def _format_groups(groups):
     ]
 
 
+_ACTIVE_CHILD_PGIDS = set()
+
+
+def _kill_active_children():
+    for pgid in list(_ACTIVE_CHILD_PGIDS):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    _ACTIVE_CHILD_PGIDS.clear()
+
+
+def _install_signal_handlers():
+    def _on_signal(signum, _frame):
+        _kill_active_children()
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_signal)
+        except (ValueError, OSError):
+            pass
+
+
 def _run_in_process_group(cmd, timeout_sec):
     """Run cmd in its own process group so timeouts kill the entire tree (no orphaned emulators)."""
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
     )
+    _ACTIVE_CHILD_PGIDS.add(proc.pid)
     try:
         stdout_b, _ = proc.communicate(timeout=timeout_sec)
         return proc.returncode, stdout_b
@@ -430,6 +461,8 @@ def _run_in_process_group(cmd, timeout_sec):
         except Exception:
             proc.wait()
         raise
+    finally:
+        _ACTIVE_CHILD_PGIDS.discard(proc.pid)
 
 
 def _run_export(rmgk_krec, out_dir, stem, rom, core, rsp, gfx_so, inp_so, data,
@@ -481,12 +514,21 @@ def _run_export(rmgk_krec, out_dir, stem, rom, core, rsp, gfx_so, inp_so, data,
         return json.load(f)
 
 
-def _clear_rmgr_files(out_dir):
+def _clear_rmgr_files(out_dir, session_name=None):
+    """Remove stale .rmgr files for this session without touching other sessions in shared dirs."""
+    per_session_dir = (
+        session_name is None
+        or os.path.basename(os.path.abspath(out_dir)) == session_name
+    )
     for fn in os.listdir(out_dir):
-        if fn.endswith(".rmgr"):
-            p = os.path.join(out_dir, fn)
-            if os.path.isfile(p):
-                os.remove(p)
+        if not fn.endswith(".rmgr"):
+            continue
+        if not per_session_dir and session_name:
+            if not (fn.startswith(session_name + "-") or ("-%s-" % session_name) in fn):
+                continue
+        p = os.path.join(out_dir, fn)
+        if os.path.isfile(p):
+            os.remove(p)
 
 
 def _convert_in_memory(src_bytes, src_path, cf, cheats_mode, out_dir, keep_cheat_groups=None):
@@ -508,21 +550,23 @@ def _convert_in_memory(src_bytes, src_path, cf, cheats_mode, out_dir, keep_cheat
 def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
                 rewinds=DEFAULT_REWINDS, poll_shifts=DEFAULT_POLL_SHIFTS, gfx=None,
                 input_plugin=None, data_dir=None, cpu=2, client_name=None, expect=None,
-                timeout=0, converted_krec=None, search_m1=True):
+                timeout=0, converted_krec=None, search_m1=True, max_matches=999):
     """End-to-end conversion of one Project64k .krec (or pre-converted RMG-K .krec)
     into .rmgr files + manifest.json under out_dir."""
     os.makedirs(out_dir, exist_ok=True)
-    # Clear stale .rmgr files on every run path so reruns never leave orphans behind.
-    _clear_rmgr_files(out_dir)
-    stem = os.path.splitext(os.path.basename(src_krec))[0]
+    session_name = os.path.splitext(os.path.basename(src_krec))[0]
+    # Clear stale .rmgr files for this session on every run path.
+    _clear_rmgr_files(out_dir, session_name=session_name)
+    stem = session_name
     deadline = (time.monotonic() + timeout) if (timeout and timeout > 0) else None
+    winner_reserve = min(180, max(60, int(timeout * 0.25))) if (timeout and timeout > 0) else 0
 
-    def remaining_timeout(cap=None):
+    def remaining_timeout(cap=None, reserve=0):
         if deadline is None:
             return cap if cap else 0
-        rem = deadline - time.monotonic()
+        rem = (deadline - time.monotonic()) - reserve
         if rem <= 1.0:
-            raise RuntimeError("session timeout (%ss) exceeded" % timeout)
+            return 0
         val = max(1, int(rem))
         return min(val, cap) if (cap and cap > 0) else val
 
@@ -569,10 +613,13 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
 
         run_dir = os.path.join(tmp_dir, "run_default")
         os.makedirs(run_dir, exist_ok=True)
+        def_timeout = remaining_timeout() if deadline is not None else 0
+        if deadline is not None and def_timeout <= 0:
+            raise RuntimeError("session timeout (%ss) exceeded" % timeout)
         raw = _run_export(
             rmgk_krec, out_dir, stem, rom, core, rsp, gfx_so, inp_so, data,
-            run_dir, rewinds, cpu, client_name, expect, humans, remaining_timeout(),
-            poll_shifts=poll_shifts,
+            run_dir, rewinds, cpu, client_name, expect, humans, def_timeout,
+            max_matches=max_matches, poll_shifts=poll_shifts,
         )
 
         # Task 1c #1 + 0021 #3/#4: If Match 1 fails (checker or length_mismatch) and is NOT
@@ -627,10 +674,15 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
                     "frames": 0,
                 }]
             passing = []
+            search_budget_exhausted = False
             for t_cf in cfs_order:
                 for label, comb in subsets:
                     if t_cf == cf and comb == all_idx:
                         continue
+                    probe_timeout = remaining_timeout(cap=120, reserve=winner_reserve)
+                    if deadline is not None and probe_timeout < 15:
+                        search_budget_exhausted = True
+                        break
                     keep_keys = {groups[i] for i in comb}
                     t_dir = os.path.join(tmp_dir, "m1_cf%d_%s" % (t_cf, label))
                     os.makedirs(t_dir, exist_ok=True)
@@ -641,7 +693,6 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
                     )
                     t_out = os.path.join(t_dir, "out")
                     os.makedirs(t_out, exist_ok=True)
-                    probe_timeout = remaining_timeout(cap=120)
                     try:
                         t_raw = _run_export(
                             t_krec, t_out, t_stem, rom, core, rsp, gfx_so, inp_so, data,
@@ -654,8 +705,6 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
                             "cf": t_cf, "cheat_groups": label,
                             "verdict": "error", "error": str(exc),
                         })
-                        if deadline is not None and deadline - time.monotonic() <= 5.0:
-                            break
                         continue
                     t_ms = t_raw.get("matches", [])
                     if not t_ms:
@@ -674,7 +723,7 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
                         "frames": tm1["frames"],
                         "expected_frames": tm1.get("expected_frames"),
                         "length_diff": ld,
-                        "cusum_peak": (tm1.get("stats") or {}).get("cusum_peak"),
+                        "incoherence_score": (tm1.get("stats") or {}).get("incoherence_score"),
                         "stage": (tm1.get("stats") or {}).get("stage"),
                         "has_cpu": bool(tm1.get("has_cpu")),
                         "reasons": [r["code"] for r in tm1.get("reasons", [])],
@@ -685,47 +734,65 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
                         # Within a CF, stop testing smaller cheat subsets once a near-exact pass is found.
                         if ld is None or abs(ld) <= LENGTH_AMBIGUOUS_MARGIN:
                             break
-                if deadline is not None and deadline - time.monotonic() <= 5.0:
+                if search_budget_exhausted:
                     break
 
             selected_desc = None
+            winner_rerun_error = None
             if passing:
                 # Compare across ALL tested CFs by |length_diff|, then coherence, then default CF, then cheats kept.
                 passing.sort(key=lambda item: (
                     abs(item[0]["length_diff"]) if item[0]["length_diff"] is not None else 10**9,
-                    float(item[0].get("cusum_peak") or 0.0),
+                    float(item[0].get("incoherence_score") or 0.0),
                     0 if item[1] == cf else 1,
                     -len(item[3]),
                     -item[0]["frames"],
                 ))
                 win_entry, win_cf, win_keys, _ = passing[0]
-                selected_desc = {"cf": win_cf, "cheat_groups": win_entry["cheat_groups"]}
-                _clear_rmgr_files(out_dir)
-                w_dir = os.path.join(tmp_dir, "run_winner")
-                os.makedirs(w_dir, exist_ok=True)
-                rmgk_krec, stem, convert_meta = _convert_in_memory(
-                    src_bytes, src_krec, cf=win_cf, cheats_mode="file",
-                    out_dir=os.path.join(w_dir, "conv"),
-                    keep_cheat_groups=win_keys,
-                )
-                raw = _run_export(
-                    rmgk_krec, out_dir, stem, rom, core, rsp, gfx_so, inp_so, data,
-                    w_dir, rewinds, cpu, client_name, expect, humans, remaining_timeout(),
-                    poll_shifts=poll_shifts,
-                )
-                chosen_cf = raw.get("count_per_op", win_cf)
+                win_timeout = remaining_timeout() if deadline is not None else 0
+                if deadline is not None and win_timeout < 15:
+                    winner_rerun_error = "insufficient remaining session budget (%ds)" % win_timeout
+                else:
+                    # Stage winner export in a temp directory first; only replace out_dir on success
+                    # so a timeout/error never throws away an already-completed default result.
+                    w_dir = os.path.join(tmp_dir, "run_winner")
+                    w_out = os.path.join(w_dir, "out")
+                    os.makedirs(w_out, exist_ok=True)
+                    w_krec, w_stem, w_meta = _convert_in_memory(
+                        src_bytes, src_krec, cf=win_cf, cheats_mode="file",
+                        out_dir=os.path.join(w_dir, "conv"),
+                        keep_cheat_groups=win_keys,
+                    )
+                    try:
+                        w_raw = _run_export(
+                            w_krec, w_out, w_stem, rom, core, rsp, gfx_so, inp_so, data,
+                            w_dir, rewinds, cpu, client_name, expect, humans, win_timeout,
+                            max_matches=max_matches, poll_shifts=poll_shifts,
+                        )
+                        _clear_rmgr_files(out_dir, session_name=session_name)
+                        for fn in os.listdir(w_out):
+                            if fn.endswith(".rmgr"):
+                                shutil.move(os.path.join(w_out, fn), os.path.join(out_dir, fn))
+                        raw = w_raw
+                        convert_meta = w_meta
+                        chosen_cf = raw.get("count_per_op", win_cf)
+                        selected_desc = {"cf": win_cf, "cheat_groups": win_entry["cheat_groups"]}
+                    except Exception as exc:
+                        winner_rerun_error = str(exc)
 
             m1_search = {
                 "triggered": True,
                 "groups": _format_groups(groups),
                 "selected": selected_desc,
+                "budget_exhausted": search_budget_exhausted,
+                "winner_rerun_error": winner_rerun_error,
                 "tried": tried,
             }
 
         if session_frames is None:
             session_frames = raw.get("krec_records")
         manifest = build_manifest(
-            session_name=os.path.splitext(os.path.basename(src_krec))[0],
+            session_name=session_name,
             source_path=src_krec,
             cf=chosen_cf,
             cheats_mode=cheats,
@@ -737,6 +804,7 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
             m1_search=m1_search,
             stop_reason=raw.get("stop_reason"),
             last_rr_idx=raw.get("last_rr_idx"),
+            max_matches=max_matches,
         )
         man_path = os.path.join(out_dir, "manifest.json")
         tmp_man = man_path + ".tmp"
@@ -749,6 +817,7 @@ def run_session(src_krec, out_dir, rom, core, rsp, cf=2, cheats="file",
 
 
 def main(argv=None):
+    _install_signal_handlers()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("src", help="Project64k .krec file (or pass --converted-krec for an RMG-K .krec)")
     ap.add_argument("--out", required=True, help="output directory for .rmgr files and manifest.json")
