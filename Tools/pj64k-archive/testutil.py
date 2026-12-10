@@ -10,7 +10,9 @@ def build_rmgr(frames=7200, stage=6, game_type=2, stock_setting=3, item_frequenc
                time_limit=3, characters=(1, 2), hit_every=100, end_reason=1,
                good_name="Nintendo All-Star! Dairantou Smash Brothers (J) [!]",
                slot_types=None, neutral=False, extra_event=False,
-               scene_seed=None, scene_seed_valid=True, scene_seed_draws=3, scene_seed_prev=None):
+               scene_seed=None, scene_seed_valid=True, scene_seed_draws=3, scene_seed_prev=None,
+               sd_events=None, combat_start=0, diverge_at=None, diverge_dx=0.0,
+               pre_combat_attack_port=None):
     """scene_seed=None writes a familyVersion 2 style 76-byte MatchSettings;
     an int writes the 87-byte familyVersion 3 layout (valid flag per
     scene_seed_valid)."""
@@ -45,15 +47,22 @@ def build_rmgr(frames=7200, stage=6, game_type=2, stock_setting=3, item_frequenc
     stocks = {p: stock_setting for p in ports}
     hurt = {p: 0 for p in ports}
     ko_at = {}   # port -> frame its stock is lost (a KO comes after the hit)
+    sd_map = {}
+    for sd_port, sd_frame in (sd_events or ()):
+        sd_map.setdefault(sd_frame, []).append(sd_port)
     for f in range(frames):
         if extra_event and f == 10:
             ev += bytes([0x20]) + b"\1" * 6
+        for p in sd_map.get(f, ()):
+            if stocks[p] > 0:
+                stocks[p] -= 1
+                damage[p] = 0
         for p, at in list(ko_at.items()):
             if f == at:
                 stocks[p] -= 1
                 damage[p] = 0
                 del ko_at[p]
-        if hit_every and f and f % hit_every == 0:
+        if hit_every and f >= combat_start and f and f % hit_every == 0:
             victim = (f // hit_every) % len(ports)
             damage[victim] += 12
             hurt[victim] = 20
@@ -64,11 +73,15 @@ def build_rmgr(frames=7200, stage=6, game_type=2, stock_setting=3, item_frequenc
             sx = 0 if neutral else ((f * 3 + p * 40) % 120) - 60
             ev += bytes([0x03]) + struct.pack("<iBHbb", f, p, btn, sx, 0)
             x = 0.0 if neutral else float(((f * 5 + p * 900) % 6000) - 3000)
+            if diverge_at is not None and f >= diverge_at and p == 0:
+                x += diverge_dx
             st = bytearray(71)
             st[0:4] = struct.pack("<i", f)
             st[4] = p
             st[5] = chars4[p]
             action = 0x26 if hurt[p] else 0x0A
+            if pre_combat_attack_port == p and f < combat_start and f % 20 == 5:
+                action = 0x0BE  # AS_ATTACK_FIRST
             struct.pack_into("<H", st, 6, action)
             struct.pack_into("<ff", st, 8, x, 0.0)
             struct.pack_into("<i", st, 0x10, 1)
