@@ -10,41 +10,51 @@
 #include "Replay/AsyncFileWriter.hpp"
 
 #include "Callback.hpp"
+#include "Replay/FilePublish.hpp"
 
 #include <zlib.h>
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cassert>
-#include <cerrno>
 #include <cstdint>
 #include <limits>
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <process.h>
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <unistd.h>
-#endif
-
 namespace rmgk::replay
 {
 namespace
 {
-std::atomic<std::uint64_t> g_TempCounter{0};
-
 void Warn(const char* prefix, const std::filesystem::path& path = {}) noexcept
 {
     try
     {
         std::string msg(prefix);
+        if (!path.empty())
+        {
+            msg += ": ";
+            msg += path.string();
+        }
+        CoreAddCallbackMessage(CoreDebugMessageType::Warning, std::move(msg));
+    }
+    catch (...)
+    {
+    }
+}
+
+void WarnDetail(const char* prefix, const std::string& detail,
+                const std::filesystem::path& path) noexcept
+{
+    try
+    {
+        std::string msg(prefix);
+        if (!detail.empty())
+        {
+            msg += " (";
+            msg += detail;
+            msg += ")";
+        }
         if (!path.empty())
         {
             msg += ": ";
@@ -67,140 +77,6 @@ void WarnCount(const char* prefix, std::size_t count, const char* suffix) noexce
     catch (...)
     {
     }
-}
-
-struct TempFileGuard
-{
-    std::filesystem::path path;
-    bool active = true;
-
-    ~TempFileGuard()
-    {
-        if (this->active && !this->path.empty())
-        {
-            std::error_code ec;
-            std::filesystem::remove(this->path, ec);
-        }
-    }
-    void Dismiss() noexcept { this->active = false; }
-};
-
-std::filesystem::path MakeUniqueTempPath(const std::filesystem::path& preferred)
-{
-#ifdef _WIN32
-    const unsigned long pid = static_cast<unsigned long>(_getpid());
-#else
-    const unsigned long pid = static_cast<unsigned long>(::getpid());
-#endif
-    const std::uint64_t seq = g_TempCounter.fetch_add(1u, std::memory_order_relaxed);
-    return preferred.parent_path() /
-           (preferred.stem().string() + "." + std::to_string(pid) + "-" + std::to_string(seq) + ".tmp");
-}
-
-std::filesystem::path CandidatePath(const std::filesystem::path& preferred, int suffix)
-{
-    if (suffix <= 1) { return preferred; }
-    return preferred.parent_path() /
-           (preferred.stem().string() + "-" + std::to_string(suffix) + preferred.extension().string());
-}
-
-// Writes header + compressed payload exclusively to tempPath, fsyncs/flushes, and checks close.
-bool WriteAndSyncTempFile(const std::filesystem::path& tempPath,
-                          const std::array<std::uint8_t, kHeaderSize>& header,
-                          const std::vector<std::uint8_t>& compressed)
-{
-#ifdef _WIN32
-    HANDLE handle = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) { return false; }
-
-    auto writeAll = [&](const std::uint8_t* ptr, std::size_t len) -> bool {
-        while (len > 0)
-        {
-            const DWORD chunk = static_cast<DWORD>(
-                std::min<std::size_t>(len, std::numeric_limits<DWORD>::max()));
-            DWORD written = 0;
-            if (!WriteFile(handle, ptr, chunk, &written, nullptr) || written == 0) { return false; }
-            ptr += written;
-            len -= written;
-        }
-        return true;
-    };
-
-    const bool ok = writeAll(header.data(), header.size()) &&
-                    writeAll(compressed.data(), compressed.size()) &&
-                    FlushFileBuffers(handle) != 0;
-    const bool closed = CloseHandle(handle) != 0;
-    return ok && closed;
-#else
-    const int fd = ::open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
-    if (fd < 0) { return false; }
-
-    auto writeAll = [&](const std::uint8_t* ptr, std::size_t len) -> bool {
-        while (len > 0)
-        {
-            const ssize_t n = ::write(fd, ptr, len);
-            if (n < 0)
-            {
-                if (errno == EINTR) { continue; }
-                return false;
-            }
-            if (n == 0) { return false; }
-            ptr += static_cast<std::size_t>(n);
-            len -= static_cast<std::size_t>(n);
-        }
-        return true;
-    };
-
-    bool ok = writeAll(header.data(), header.size()) &&
-              writeAll(compressed.data(), compressed.size());
-    if (ok && ::fsync(fd) != 0 && errno != EINVAL && errno != EROFS)
-    {
-        ok = false;
-    }
-    const bool closed = (::close(fd) == 0);
-    return ok && closed;
-#endif
-}
-
-// Publishes tempPath at a collision-free suffix without ever overwriting an existing file.
-bool FinalizeWithoutOverwrite(const std::filesystem::path& tempPath,
-                              const std::filesystem::path& preferred,
-                              TempFileGuard& guard)
-{
-    for (int suffix = 1; suffix < 10000; ++suffix)
-    {
-        const std::filesystem::path dst = CandidatePath(preferred, suffix);
-#ifdef _WIN32
-        if (MoveFileExW(tempPath.c_str(), dst.c_str(), 0) != 0)
-        {
-            guard.Dismiss();
-            return true;
-        }
-        const DWORD err = GetLastError();
-        if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) { continue; }
-        return false;
-#else
-        if (::link(tempPath.c_str(), dst.c_str()) == 0)
-        {
-            (void)::unlink(tempPath.c_str());
-            guard.Dismiss();
-            const std::filesystem::path dir = dst.parent_path().empty()
-                ? std::filesystem::path(".")
-                : dst.parent_path();
-            const int dirFd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-            if (dirFd >= 0)
-            {
-                (void)::fsync(dirFd);
-                (void)::close(dirFd);
-            }
-            return true;
-        }
-        if (errno == EEXIST) { continue; }
-        return false;
-#endif
-    }
-    return false;
 }
 
 // Streaming zlib deflate (Z_BEST_COMPRESSION) directly over detached slabs.
@@ -426,29 +302,17 @@ bool AsyncFileWriter::WriteJobToDisk(const WriteJob& job)
         return false;
     }
 
-    const std::filesystem::path parent = job.targetPath.parent_path();
-    if (!parent.empty())
-    {
-        std::error_code dirEc;
-        std::filesystem::create_directories(parent, dirEc);
-        if (dirEc)
-        {
-            Warn("Replay: failed to create directory for replay", job.targetPath);
-            return false;
-        }
-    }
-
-    TempFileGuard guard{MakeUniqueTempPath(job.targetPath), true};
     const auto headerBytes = SerializeHeader(
         job.header, uncompressedLen, static_cast<std::uint32_t>(compressed.size()));
-    if (!WriteAndSyncTempFile(guard.path, headerBytes, compressed))
+    const PublishResult res = PublishFile(
+        job.targetPath.parent_path(),
+        job.targetPath.stem().string(),
+        job.targetPath.extension().string(),
+        headerBytes,
+        compressed);
+    if (!res.path.has_value())
     {
-        Warn("Replay: failed writing temporary replay file", job.targetPath);
-        return false;
-    }
-    if (!FinalizeWithoutOverwrite(guard.path, job.targetPath, guard))
-    {
-        Warn("Replay: failed finalizing replay file", job.targetPath);
+        WarnDetail("Replay: failed writing replay", res.error, job.targetPath);
         return false;
     }
     return true;

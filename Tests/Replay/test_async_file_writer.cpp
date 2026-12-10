@@ -14,6 +14,7 @@
 #include <zlib.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -53,7 +54,7 @@ bool HasWarningContaining(const char* needle)
     return false;
 }
 
-int g_Failures = 0;
+std::atomic<int> g_Failures{0};
 
 void Check(bool condition, const char* expr, int line)
 {
@@ -471,9 +472,9 @@ int main()
     TestTwoWritersRacing();
     TestOverflowAndBoundedShutdownTimeout();
 
-    if (g_Failures != 0)
+    if (g_Failures.load() != 0)
     {
-        std::fprintf(stderr, "test_async_file_writer: %d check(s) failed\n", g_Failures);
+        std::fprintf(stderr, "test_async_file_writer: %d check(s) failed\n", g_Failures.load());
         return EXIT_FAILURE;
     }
 
