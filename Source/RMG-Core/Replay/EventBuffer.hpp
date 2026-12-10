@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -27,6 +28,17 @@ class EventBuffer
   public:
     static constexpr std::size_t kSlabSize = 256u * 1024u;
     using Slab = std::array<std::uint8_t, kSlabSize>;
+
+    // Ownership transfer handle returned by Detach() for off-thread compression.
+    struct DetachedBuffer
+    {
+        std::vector<std::unique_ptr<Slab>> slabs;
+        std::size_t size = 0;
+
+        // Invokes fn(ptr, len) for each contiguous slice covering [begin, end).
+        void ForEachSlice(std::size_t begin, std::size_t end,
+                          const std::function<void(const std::uint8_t*, std::size_t)>& fn) const;
+    };
 
     // Constructs an empty buffer.
     EventBuffer() noexcept = default;
@@ -59,6 +71,10 @@ class EventBuffer
 
     // Copies the full buffer into a flat vector (off-thread / test-only; never call on the emulation thread).
     std::vector<std::uint8_t> CopyToVector() const;
+
+    // Moves slab storage out in O(1) (noexcept) and leaves this buffer empty and reusable.
+    // Returns an empty buffer and clears Failed() if this buffer was in a failed state.
+    DetachedBuffer Detach() noexcept;
 
   private:
     std::vector<std::unique_ptr<Slab>> slabs_;
