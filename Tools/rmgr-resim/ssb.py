@@ -280,43 +280,88 @@ def write_toggles(m, toggles):
 
 def write_remix_settings(m, remix_settings):
     """Apply fv5 RemixSettings (0x0F) kinds 0 (Toggles.asm walk), 1 (CSS debug menu),
-    and 2 (scalar Remix mode/match globals) to Smash Remix 2.0.1 RDRAM."""
+    and 2 (scalar Remix mode/match globals) to Smash Remix 2.0.1 RDRAM.
+
+    Validates sramRevision and every kind's element count (including the live
+    Toggles.asm walked entry count) BEFORE writing anything, failing loudly on
+    any mismatch."""
     if REGION != "remix" or not remix_settings:
         return
+
+    # 1. Validate kind 2 sramRevision and count before writing any kind.
+    if 2 in remix_settings:
+        vals2 = remix_settings[2]
+        expected_k2 = len(REMIX_SCALAR_GLOBALS) + 1  # index 0 is sramRevision
+        if len(vals2) != expected_k2:
+            raise RuntimeError(
+                "RemixSettings kind 2 count mismatch: file=%d expected=%d"
+                % (len(vals2), expected_k2)
+            )
+        live_rev = m.r32(ADDR_SRAM_REVISION)
+        if vals2[0] != live_rev:
+            raise RuntimeError(
+                "RemixSettings sramRevision mismatch: file=0x%08x rom=0x%08x"
+                % (vals2[0], live_rev)
+            )
+
+    # 2. Walk kind 0 target addresses first and validate walked count == totalCount.
+    k0_addrs = None
     if 0 in remix_settings:
-        vals = remix_settings[0]
-        idx = 0
+        vals0 = remix_settings[0]
+        k0_addrs = []
         steps = 0
         for head_idx in range(5):
             node = m.r32(ADDR_TOGGLES_BLOCK_HEAD_TABLE + head_idx * 4)
-            while node != 0 and steps < 4096:
+            while node != 0:
                 if not valid_ptr(node) or (node & 3) != 0:
-                    break
+                    raise RuntimeError(
+                        "RemixSettings kind 0 walk hit invalid node pointer 0x%08x in list %d"
+                        % (node, head_idx)
+                    )
+                if steps >= 4096:
+                    raise RuntimeError(
+                        "RemixSettings kind 0 walk exceeded 4096-node cycle cap in list %d"
+                        % head_idx
+                    )
                 steps += 1
                 typ = m.r32(node)
                 nxt = m.r32(node + 0x1C)
                 if typ != 0 and typ != 11:  # skip TITLE (0) and INPUT (11)
-                    if idx < len(vals):
-                        m.w32(node + 0x04, vals[idx])
-                    idx += 1
+                    k0_addrs.append(node + 0x04)
                 node = nxt
+        if len(k0_addrs) != len(vals0):
+            raise RuntimeError(
+                "RemixSettings kind 0 count mismatch: file=%d walked=%d"
+                % (len(vals0), len(k0_addrs))
+            )
+
+    # 3. Validate kind 1 count.
     if 1 in remix_settings:
-        vals = remix_settings[1]
+        vals1 = remix_settings[1]
+        expected_k1 = len(REMIX_CSS_ARRAYS) * 4
+        if len(vals1) != expected_k1:
+            raise RuntimeError(
+                "RemixSettings kind 1 count mismatch: file=%d expected=%d"
+                % (len(vals1), expected_k1)
+            )
+
+    # All validation passed — perform write-backs.
+    if k0_addrs is not None:
+        for addr, val in zip(k0_addrs, remix_settings[0]):
+            m.w32(addr, val)
+    if 1 in remix_settings:
+        vals1 = remix_settings[1]
         for i, base_addr in enumerate(REMIX_CSS_ARRAYS):
             for port in range(4):
-                pos = i * 4 + port
-                if pos < len(vals):
-                    m.w32(base_addr + port * 4, vals[pos])
+                m.w32(base_addr + port * 4, vals1[i * 4 + port])
     if 2 in remix_settings:
-        vals = remix_settings[2]
-        # index 0 is sramRevision (read-only schema check)
+        vals2 = remix_settings[2]
+        # index 0 is sramRevision (verify-only, never written back)
         for i, (addr, width) in enumerate(REMIX_SCALAR_GLOBALS, start=1):
-            if i >= len(vals):
-                break
             if width == 1:
-                m.w8(addr, vals[i] & 0xFF)
+                m.w8(addr, vals2[i] & 0xFF)
             else:
-                m.w32(addr, vals[i])
+                m.w32(addr, vals2[i])
 
 
 def read_frame_counter(m):

@@ -279,8 +279,12 @@ def main():
     use_v4_recorder = args.v4_feed or (rm.family_version >= 4)
     use_v5_recorder = rm.family_version >= 5
     fc_inject = args.frame_counter
+    switch_seen = (rm.settings.get("scene_seed_valid")
+                   or rm.settings.get("scene_seed", 0) != 0
+                   or rm.settings.get("scene_seed_prev", 0) != 0
+                   or rm.settings.get("scene_frame_counter", 0) != 0)
     if (fc_inject is None and ssb.GLOBAL_FRAME_COUNTER is not None
-            and rm.settings.get("scene_seed_valid") and "scene_frame_counter" in rm.settings):
+            and switch_seen and "scene_frame_counter" in rm.settings):
         fc_inject = rm.settings["scene_frame_counter"]
     it_lo_inject = args.item_toggles
     it_hi_inject = args.item_toggles_ext
