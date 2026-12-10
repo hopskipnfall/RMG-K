@@ -146,8 +146,6 @@ constexpr uint32_t PS_STICK_X              = 0x1C2;
 constexpr uint32_t PS_STICK_Y              = 0x1C3;
 constexpr uint32_t PS_HURTBOX_STATE        = 0x5BB;
 constexpr uint32_t PS_HITSTUN_COUNTER      = 0xB1A;
-constexpr uint32_t PS_HANDICAP             = 0x12;
-constexpr uint32_t PS_CPU_LEVEL            = 0x13;
 // FTStruct+0x8E8: joints[0] (TopN, the fighter's root joint) - already a DObj*,
 // no extra GObj+0x74 hop. Its scale (DObj+0x40/+0x44, the same field
 // ItemUpdate records) is the fighter's render size: 1.0 x Remix's Giant/Tiny
@@ -508,8 +506,6 @@ PortPlayerState ReadPortPlayerState(uint32_t matchInfoPtr, int port)
     state.hurtboxState                   = m64p::Core.DebugMemRead8(playerStruct + PS_HURTBOX_STATE);
     state.hitstunCounter                  = m64p::Core.DebugMemRead16(playerStruct + PS_HITSTUN_COUNTER);
     state.damagePercent                    = m64p::Core.DebugMemRead32(playerStruct + PS_DAMAGE_PERCENT);
-    state.handicap                           = m64p::Core.DebugMemRead8(playerStruct + PS_HANDICAP);
-    state.cpuLevel                            = m64p::Core.DebugMemRead8(playerStruct + PS_CPU_LEVEL);
     state.characterSpecific                    = static_cast<int32_t>(m64p::Core.DebugMemRead32(playerStruct + PS_PASSIVE_VAR));
     state.shieldHealth                         = static_cast<int32_t>(m64p::Core.DebugMemRead32(playerStruct + PS_SHIELD_HEALTH));
     state.specialHitStatus                     = m64p::Core.DebugMemRead8(playerStruct + PS_SPECIAL_HITSTATUS);
