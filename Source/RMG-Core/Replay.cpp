@@ -1184,15 +1184,14 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
             settingsEvent.teamColor[port]   = portInfo.teamColor;
             settingsEvent.portTeam[port]    = portInfo.team;
 
-            // handicap/cpuLevel need the player-object/player-struct
-            // chase, which can be unpopulated if the file opened during the
-            // pre-match countdown (game_status == 0) before characters have
-            // spawned. Left at their zero-initialized default in that case.
-            ReplayMemory::PortPlayerState playerState = ReplayMemory::ReadPortPlayerState(matchInfo.matchInfoPtr, port);
-            if (playerState.valid)
+            // Read handicap and cpuLevel from SCPlayerData (+0x01/+0x00),
+            // which CSS populates before the battle scene loads, so they are
+            // valid even when the file opens at game_status == 0 before
+            // fighters spawn. Leave unseated ports at 0.
+            if (portInfo.seated)
             {
-                settingsEvent.portHandicap[port] = playerState.handicap;
-                settingsEvent.portCpuLevel[port] = playerState.cpuLevel;
+                settingsEvent.portHandicap[port] = portInfo.handicap;
+                settingsEvent.portCpuLevel[port] = portInfo.cpuLevel;
             }
         }
 

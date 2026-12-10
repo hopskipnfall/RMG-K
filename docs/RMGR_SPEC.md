@@ -189,7 +189,7 @@ Payload size: **16 bytes.**
 | 0x08 | 4 | `i32` | `siDmaDuration` | The effective SI DMA duration: the core's `SiDmaDuration` setting if it is `0` or greater, otherwise the ROM database's value. |
 | 0x0C | 1 | `u8` | `expansionPak` | `1` if the 4MB Expansion Pak was installed (8MB RDRAM), `0` if it was disabled. Disabled if either the ROM database or the core's `DisableExtraMem` setting says so. |
 | 0x0D | 1 | `u8` | `saveType` | The ROM's save type, as mupen64plus-core numbers it: `0` EEPROM 4Kbit, `1` EEPROM 16Kbit, `2` SRAM, `3` FlashRAM, `4` Controller Pak, `5` none. |
-| 0x0E | 1 | `u8` | `randomizeInterrupt` | `1` if the core randomized interrupt timing. Matches only reproduce with `0`. |
+| 0x0E | 1 | `u8` | `randomizeInterrupt` | `1` if the core added random `0`–`63` cycle jitter to PI/SI interrupt timing (the core's offline default; forced to `0` in synced netplay). Replayers should run with `0` for determinism; SSB64 VS battle logic is VI-paced and reproduces identically across offline `1` recordings replayed with `0`, though games or loading paths sensitive to PI/SI DMA completion timing may only reproduce when both sides use `0`. |
 | 0x0F | 1 | `u8` | `saveLoadingDisabled` | `1` if the session started from blank saves (no save file loaded, as in synced netplay), `0` if existing save files were loaded. The save data itself is not part of a `.rmgr` file. |
 
 **Placement.** The event comes right after `MatchStart` rather than first because `MatchStart` stays the first event after `EventPayloads`, and because the settings are only needed once, before any per-frame event. Readers parse the whole decompressed stream anyway, so the position only matters for being stable.
@@ -260,7 +260,7 @@ A file with `gameFamily` empty declares only the five core codes (`MatchStart`, 
 
 ### 5.1 Match Settings — code `0x08`
 
-Written exactly once, after `MatchStart` and its `SessionSettings`/`CheatCode` events (§4.4, §4.5), before any per-frame event. Everything Smash-specific and static for the whole match. `characterId`, `costumeId`, `teamColor` and `portTeam` come from the per-port slot data the character-select screen fills in before the match, so they're valid even when this event is written during the pre-match countdown. `portHandicap` and `portCpuLevel` come from the spawned fighter instead: if a port's character hasn't spawned yet when this is captured, those two are left at `0` rather than the real value, and a reader can't distinguish "genuinely 0" from "not available yet" for them alone.
+Written exactly once, after `MatchStart` and its `SessionSettings`/`CheatCode` events (§4.4, §4.5), before any per-frame event. Everything Smash-specific and static for the whole match. `characterId`, `costumeId`, `teamColor`, `portTeam`, `portHandicap` and `portCpuLevel` all come from the per-port `SCPlayerData` slot struct the character-select screen fills in before the match, so they are valid even when this event is written during the pre-match countdown before fighters spawn (unseated ports leave `portHandicap` and `portCpuLevel` at `0`). Earlier writers read `portHandicap` and `portCpuLevel` from the spawned fighter instead, so older files opened before fighter spawn can hold `0` for seated ports.
 
 Payload size: **87 bytes** (76 in `familyVersion` 2, which lacks the four `scene*` fields; 75 in `familyVersion` 1, which also lacks `teamAttack`).
 

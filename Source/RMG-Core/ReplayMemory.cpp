@@ -88,11 +88,13 @@ constexpr uint32_t MI_ITEM_FREQUENCY     = 0x1C;
 constexpr uint32_t MI_PORT_STRUCT_BASE   = 0x20;
 constexpr uint32_t MI_PORT_STRUCT_STRIDE = 0x74;
 
-constexpr uint32_t PORT_SLOT_TYPE        = 0x02;
-constexpr uint32_t PORT_CHARACTER_ID     = 0x03;
 // Per-port slot struct is the decomp's SCPlayerData (src/sc/sctypes.h),
 // filled by the character-select screen before the match starts, so these
 // are valid during the pre-match countdown too.
+constexpr uint32_t PORT_CPU_LEVEL        = 0x00;
+constexpr uint32_t PORT_HANDICAP         = 0x01;
+constexpr uint32_t PORT_SLOT_TYPE        = 0x02;
+constexpr uint32_t PORT_CHARACTER_ID     = 0x03;
 // SCPlayerData.player: the team ID (0 red, 1 blue, 2 green, 3 yellow in
 // Remix) in a team battle, the port index in free-for-all. The fighter's
 // own team (FTStruct+0x0C) is copied from this field. SCPlayerData.team
@@ -466,6 +468,8 @@ PortMatchInfo ReadPortMatchInfo(uint32_t matchInfoPtr, int port)
     uint32_t base = matchInfoPtr + MI_PORT_STRUCT_BASE +
         static_cast<uint32_t>(port) * MI_PORT_STRUCT_STRIDE;
 
+    info.cpuLevel          = m64p::Core.DebugMemRead8(base + PORT_CPU_LEVEL);
+    info.handicap          = m64p::Core.DebugMemRead8(base + PORT_HANDICAP);
     uint8_t slotType = m64p::Core.DebugMemRead8(base + PORT_SLOT_TYPE);
     info.slotType          = slotType;
     info.seated             = slotType != 2;

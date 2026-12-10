@@ -20,6 +20,8 @@ namespace ReplayMemory
 {
 struct PortMatchInfo
 {
+    uint8_t  cpuLevel;   // SCPlayerData.level (+0x00), 1-9 vanilla / 1-10 Remix; meaningless for human ports
+    uint8_t  handicap;   // SCPlayerData.handicap (+0x01), 1-9 (default 9); meaningful when handicapMode != 0
     uint8_t  slotType;   // 0 human, 1 CPU, 2 empty (raw value read from memory)
     bool     seated;     // slotType != 2
     bool     isCpu;      // slotType == 1
