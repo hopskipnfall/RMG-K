@@ -264,8 +264,8 @@ struct MatchSettingsEvent
     uint8_t sceneSeedValid;    // 1 captured at the screen switch and verified, 0 unverified or no switch seen
     // Number of RNG draws between sceneSeed and rngSeed (rngSeed ==
     // sceneSeed stepped this many times through the LCG): the stage-setup and
-    // fighter-spawn draws, plus any since. Found by stepping up to
-    // kSceneSeedMaxDraws, saturated at 0xFFFF; 0 when sceneSeedValid is 0.
+    // fighter-spawn draws, plus any since. Exact count up to kSceneSeedMaxDraws
+    // (65535); 0 when sceneSeedValid is 0.
     uint16_t sceneSeedDraws;
     // sSYUtilsRandomSeed on the last frame callback BEFORE the switch (the
     // last callback on the previous screen). Equal to sceneSeed whenever no
@@ -554,21 +554,30 @@ int32_t s_PrevCallbackSeed = 0;     // seed read on the previous callback
 
 // SSB64's RNG step (sySetRandomSeed/syUtilsRandom: seed = seed * 214013 + 2531011, mod 2^32).
 // Smash Remix draws ~970 times per fighter during battle load (~3900 for 4 players),
-// plus extra draws from Remix's get_random_int_safe_ and stage setup, so search
-// generously (1,000,000 LCG steps takes <2 ms in release builds).
-constexpr uint32_t kSceneSeedMaxDraws = 1000000;
+// so accept up to 65535 draws (exact u16 range, no saturation needed).
+constexpr uint32_t kSceneSeedMaxDraws = 65535;
 int StepsToReachSeed(int32_t from, int32_t to)
 {
-    uint32_t v = static_cast<uint32_t>(from);
-    for (uint32_t n = 0; n <= kSceneSeedMaxDraws; n++)
+    // O(32) PCG LCG distance: since a = 214013 == 1 (mod 4) and c = 2531011 is
+    // odd, the LCG has full period 2^32 and reaches `to` in a unique step count.
+    uint32_t cur = static_cast<uint32_t>(from);
+    const uint32_t target = static_cast<uint32_t>(to);
+    uint32_t a = 214013u;
+    uint32_t c = 2531011u;
+    uint32_t mask = 1u;
+    uint32_t dist = 0u;
+    while (cur != target)
     {
-        if (v == static_cast<uint32_t>(to))
+        if ((cur ^ target) & mask)
         {
-            return static_cast<int>(n);
+            cur = cur * a + c;
+            dist |= mask;
         }
-        v = v * 214013u + 2531011u;
+        c = (a + 1u) * c;
+        a *= a;
+        mask <<= 1;
     }
-    return -1;
+    return (dist <= kSceneSeedMaxDraws) ? static_cast<int>(dist) : -1;
 }
 
 // Whether `goodName` is one of the recognized smash64-family builds, and
@@ -1119,7 +1128,7 @@ bool OpenNewFile(const ReplayMemory::MatchInfo& matchInfo)
             if (draws >= 0)
             {
                 settingsEvent.sceneSeedValid = 1;
-                settingsEvent.sceneSeedDraws = static_cast<uint16_t>(std::min<int>(draws, 0xFFFF));
+                settingsEvent.sceneSeedDraws = static_cast<uint16_t>(draws);
                 if (s_PendingSceneSeedPrev != s_PendingSceneSeed)
                 {
                     CoreAddCallbackMessage(CoreDebugMessageType::Warning,
