@@ -57,6 +57,9 @@ class Match:
         self.good_name = ""
         self.player_names = ["", "", "", ""]
         self.slot_types = [2, 2, 2, 2]
+        self.session_settings = {}
+        self.save_data = {}         # kind (0=EEPROM, 1=SRAM, 2=FlashRAM, ...) -> bytes (cartridge byte order)
+        self.has_save_data_event = False
         self.settings = {}
         self.inputs = {}            # port -> list of (frame, buttons, sx, sy) for frame >= 0
         self.countdown_inputs = {}  # frame (<0) -> {port: (buttons, sx, sy)}
@@ -104,12 +107,32 @@ def parse(data, path=None):
         sizes[code] = size
         pos += 3
     n = len(ev)
+    m.has_save_data_event = (0x0E in sizes)
     ssz = sizes.get(4, 0)
     sfields = [(nm, o, st) for nm, o, st in _STATE_ST if o + st.size <= ssz]
+    # Reassemble SaveData (0x0E) groups per RMGR_SPEC.md 4.6: consecutive chunks
+    # for the same (frame, kind) in ascending offset (step 256), or 1 all-zero
+    # chunk when totalSize == 0. Earliest valid group per kind applies at match start.
+    save_groups = {}      # kind -> list of (frame, bytes_or_None)
+    cur_save = None       # (frame, kind, total_size, next_offset, buf, valid)
+
+    def _finish_save_group():
+        nonlocal cur_save
+        if cur_save is None:
+            return
+        frame, kind, total_size, next_off, buf, valid = cur_save
+        if valid and ((total_size == 0 and next_off == 256) or (total_size > 0 and next_off >= total_size)):
+            save_groups.setdefault(kind, []).append((frame, bytes(buf[:total_size])))
+        else:
+            save_groups.setdefault(kind, []).append((frame, None))
+        cur_save = None
+
     while pos < n:
         code = ev[pos]
         size = sizes[code]
         pos += 1
+        if code != 0x0E and cur_save is not None:
+            _finish_save_group()
         if code == 3:
             frame, port, buttons, sx, sy = struct.unpack_from("<iBHbb", ev, pos)
             if frame < 0:
@@ -152,13 +175,49 @@ def parse(data, path=None):
             m.final_frame, m.end_reason = struct.unpack_from("<iB", ev, pos)
         elif code == 9:
             m.placements = list(struct.unpack_from("<4b", ev, pos))
+        elif code == 0x0A:
+            cpo, denom, si, expak, stype, rand_int = struct.unpack_from("<IIiBBB", ev, pos)
+            ss = {
+                "count_per_op": cpo,
+                "count_per_op_denom_pot": denom,
+                "si_dma_duration": si,
+                "expansion_pak": expak,
+                "save_type": stype,
+                "randomize_interrupt": rand_int,
+            }
+            if size >= 16:
+                ss["save_source"] = ev[pos + 0x0F]
+            m.session_settings = ss
         elif code == 0x0C:
             f, seed = struct.unpack_from("<iI", ev, pos)
             m.rng_seeds.append((f, seed))
         elif code == 0x0D:
             f, pidx, port, buttons, sx, sy, pport = struct.unpack_from("<iIBHbbB", ev, pos)
             m.pauses.setdefault(f, {}).setdefault(pidx, {})[port] = (buttons, sx, sy, pport)
+        elif code == 0x0E:
+            f, kind, total_size, offset = struct.unpack_from("<iB3xII", ev, pos)
+            chunk = ev[pos + 0x10:pos + 0x10 + 256]
+            if cur_save is not None and (cur_save[0] != f or cur_save[1] != kind):
+                _finish_save_group()
+            if cur_save is None:
+                valid = (offset == 0) and (total_size > 0 or not any(chunk))
+                buf = bytearray(chunk[:min(256, total_size)]) if total_size > 0 else bytearray()
+                cur_save = [f, kind, total_size, 256, buf, valid]
+            else:
+                if total_size != cur_save[2] or offset != cur_save[3] or cur_save[2] == 0:
+                    cur_save[5] = False
+                else:
+                    take = min(256, max(0, total_size - offset))
+                    cur_save[4].extend(chunk[:take])
+                    cur_save[3] += 256
         pos += size
+    _finish_save_group()
+    for kind, groups in save_groups.items():
+        # Earliest group with frame <= 0 (or earliest overall per spec 4.6)
+        le0 = [g for g in groups if g[0] <= 0]
+        chosen = max(le0, key=lambda g: g[0]) if le0 else min(groups, key=lambda g: g[0])
+        if chosen[1] is not None:
+            m.save_data[kind] = chosen[1]
     return m
 
 

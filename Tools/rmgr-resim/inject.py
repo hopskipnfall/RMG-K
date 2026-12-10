@@ -254,7 +254,7 @@ def main():
         k = None
         nplayers = max(2, max(seated) + 1 if seated else 2)
 
-    e = common.make_emu(args, nplayers)
+    e = common.make_emu(args, nplayers, save_data=rm.save_data)
     rr = e.rr
     rr_mode = C.c_int.in_dll(rr, "rr_mode")
     direct = (C.c_uint32 * 4).in_dll(rr, "rr_direct")

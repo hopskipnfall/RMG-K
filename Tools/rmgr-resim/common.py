@@ -25,8 +25,8 @@ def add_common_args(ap):
                     help="R4300Emulator: 0 pure interpreter, 1 cached interpreter (default), 2 dynarec")
     ap.add_argument("--count-per-op", type=int, default=1,
                     help="CountPerOp (the J/US/Remix ROM database value is 1)")
-    ap.add_argument("--sram", default="auto",
-                    help="starting SRAM image path, 'blank', or 'auto' (uses unlock_all.sram next to scripts for JP if present, else blank)")
+    ap.add_argument("--sram", default="blank",
+                    help="starting SRAM image path (core byte order) or 'blank' (default; .rmgr SaveData is used when present)")
     ap.add_argument("--seedtrace", help="log (callback, pc, ra) of every seed write here (json); needs a DEBUGGER core and --cpu 0")
     ap.add_argument("--trace", help="write a per-callback trace of the stage timers (json) here")
     ap.add_argument("--verbose", action="store_true")
@@ -52,15 +52,14 @@ def trace_row(mem, n, rec):
             mem.r16(ssb.WHISPY_WIND_WAIT + 2), mem.r16(ssb.WHISPY_WIND_WAIT + 4), mem.r8(ssb.WHISPY_STATUS))
 
 
-def make_emu(args, nplayers):
+def make_emu(args, nplayers, save_data=None):
     # the number of present controllers must be set before the core calls InitiateControllers
     e = emu.Emu(args.core, args.data, os.path.join(args.workdir, "cfg"), args.rom, args.gfx, args.rsp,
                 args.input, core_config(args), verbose=args.verbose, nplayers=nplayers)
     sram_arg = args.sram
-    if sram_arg == "auto":
-        default_sram = os.path.join(HERE, "unlock_all.sram")
-        sram_arg = default_sram if (ssb.REGION == "jp" and os.path.exists(default_sram)) else "blank"
-    if sram_arg != "blank":
+    if sram_arg not in ("blank", "auto", None, ""):
         with open(sram_arg, "rb") as f:
             e.set_sram(f.read())
+    elif save_data:
+        e.set_save_data(save_data)
     return e
