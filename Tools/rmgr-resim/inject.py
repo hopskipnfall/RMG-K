@@ -157,11 +157,13 @@ def poke_settings(mem, mp, s, full_ports=False):
         base = mp + ssb.MI_PORT_BASE + port * ssb.MI_PORT_STRIDE
         if full_ports and "slot_types" in s:
             mem.w8(base + ssb.PORT_SLOT_TYPE, s["slot_types"][port])
+            mem.w8(base + ssb.PORT_TAG, port if s["slot_types"][port] == 0 else 4)
             if s["slot_types"][port] == 2:
                 continue
         mem.w8(base + ssb.PORT_CHAR, s["characters"][port])
         mem.w8(base + ssb.PORT_COSTUME, s["costumes"][port])
         if full_ports or s["teams"]:
+            mem.w8(base + ssb.PORT_TEAM_ID, s["port_team"][port] if s["teams"] else (0, 0, 1, 1)[port])
             mem.w8(base + ssb.PORT_TEAM, s["port_team"][port])
             mem.w8(base + ssb.PORT_TEAM_COLOR, s["team_color"][port])
         if full_ports:
