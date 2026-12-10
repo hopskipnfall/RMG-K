@@ -75,6 +75,7 @@
 #include "device/r4300/new_dynarec/new_dynarec.h"
 #include "eventloop.h"
 #include "main.h"
+#include "save_source.h"
 #include "osal/files.h"
 #include "osal/preproc.h"
 #include "osd/osd.h"
@@ -2464,15 +2465,16 @@ m64p_error main_get_save_data(m64p_save_data* save)
 
 int main_get_save_source(void)
 {
-    if (l_save_sandbox) {
-        size_t i;
-        for (i = 0; i < M64SAVEDATA_KINDS; ++i) {
-            if (l_save_sandbox_data[i] != NULL && l_save_sandbox_size[i] > 0)
-                return 2; /* save supplied by the session */
-        }
-        return 1; /* blank sandboxed save */
+    size_t active_sizes[M64SAVEDATA_KINDS];
+    size_t i;
+    for (i = 0; i < M64SAVEDATA_KINDS; ++i) {
+        active_sizes[i] = (l_save_sandbox_data[i] != NULL) ? l_save_sandbox_size[i] : 0;
     }
-    return ConfigGetParamBool(g_CoreConfig, "DisableSaveFileLoading") ? 1 : 0;
+    return main_resolve_save_source(
+        ROM_SETTINGS.savetype,
+        l_save_sandbox,
+        active_sizes,
+        ConfigGetParamBool(g_CoreConfig, "DisableSaveFileLoading"));
 }
 
 int main_save_sandbox_active(void)

@@ -925,6 +925,9 @@ bool RollbackDebugReplayBeginFrame(void* userData)
         g_RollbackDebugReplay.pendingInitialLoad = false;
         return false;
     }
+#ifdef RMGK_GAME_STATS
+    Replay::MarkLoadedFromState();
+#endif
     const auto loadUs =
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - loadBeginTime).count();
@@ -7089,6 +7092,9 @@ void MainWindow::on_Action_Rollback_LoadState(void)
         this->showErrorMessage("Load Rollback State Failed", QString::fromStdString(CoreGetError()));
         return;
     }
+#ifdef RMGK_GAME_STATS
+    Replay::MarkLoadedFromState();
+#endif
 
     OnScreenDisplaySetMessage("Loaded rollback state from frame " + std::to_string(this->ui_RollbackDebugState.frame));
 }
