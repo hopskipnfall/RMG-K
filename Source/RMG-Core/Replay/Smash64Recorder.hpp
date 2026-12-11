@@ -25,10 +25,12 @@ struct SessionConfig
     std::string clientName;
 };
 
-// Completed, renumbered match handed to MatchSink on finalize (target path is resolved downstream).
+// Completed, renumbered match handed to MatchSink on finalize (target path is resolved
+// on the background writer thread from recordedAtEpochMillis and playerNames).
 struct FinishedMatch
 {
     HeaderInfo header;
+    std::array<std::array<char, 32>, 4> playerNames{};
     RmgrWriter::DetachedStream events;
 };
 
@@ -55,6 +57,7 @@ class Smash64Recorder
         Phase phase = Phase::Idle;
         FrameTrackState track;
         std::uint64_t matchOpenedEpochMillis = 0;
+        std::array<std::array<char, 32>, 4> matchOpenedPlayerNames{};
         bool prevSaltyRunbackActive = false;
         // Set once a non-countdown status is seen in WaitingForNextMatch, so a later
         // game_status == 0 is known to be a fresh match rather than the invalidated countdown.
@@ -69,6 +72,7 @@ class Smash64Recorder
     struct PendingFinalizedMatch
     {
         std::uint64_t recordedAtEpochMillis = 0;
+        std::array<std::array<char, 32>, 4> playerNames{};
         RmgrWriter::DetachedStream events;
         std::int32_t countdownCount = 0;
     };
@@ -151,7 +155,9 @@ class Smash64Recorder
         const RdramView& rdram, bool reserveNextSlab,
         bool deferFinalize, DeferredSlotAcquirer slotAcquirer) noexcept;
     void DeliverFinishedStream(
-        RmgrWriter::DetachedStream&& detached, std::uint64_t openedAt) noexcept;
+        RmgrWriter::DetachedStream&& detached,
+        std::uint64_t openedAt,
+        const std::array<std::array<char, 32>, 4>& playerNames) noexcept;
     void AbortFailedRecording() noexcept;
 
     SessionConfig config_;
