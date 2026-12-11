@@ -12,6 +12,7 @@
 
 #include "Emulation.hpp"
 #include "RollbackNetcode.hpp"
+#include "rmgk_gekko_limits.hpp"
 
 #include <algorithm>
 #include <cstdint>
