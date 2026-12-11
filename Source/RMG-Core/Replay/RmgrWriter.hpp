@@ -171,6 +171,15 @@ class RmgrWriter
     // Marks the writer permanently failed until Reset() (used by extension encoders on invalid input).
     void MarkFailed() noexcept { this->buffer_.MarkFailed(); }
 
+    // Current uncompressed byte length of buffered events.
+    std::size_t Size() const noexcept { return this->buffer_.Size(); }
+
+    // Overwrites a little-endian int32_t at byteOffset (used for deferred countdown renumbering).
+    bool PatchS32At(std::size_t byteOffset, std::int32_t value) noexcept
+    {
+        return this->buffer_.PatchS32At(byteOffset, value);
+    }
+
     // Copies the buffered event stream into a flat vector (off-thread / test-only).
     std::vector<std::uint8_t> CopyBytes() const { return this->buffer_.CopyToVector(); }
 
