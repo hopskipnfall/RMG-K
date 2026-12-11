@@ -40,10 +40,24 @@ void Smash64Recorder::StartSession(
 
 void Smash64Recorder::StepFrame(const RdramView& rdram, std::uint64_t nowEpochMillis) noexcept
 {
-    if (this->state_.phase == Phase::Idle) { return; }
+    (void)this->StepFrameImpl(rdram, nowEpochMillis, false, DeferredSlotAcquirer{});
+}
+
+bool Smash64Recorder::StepFrameDeferred(
+    const RdramView& rdram, std::uint64_t nowEpochMillis,
+    DeferredSlotAcquirer slotAcquirer) noexcept
+{
+    return this->StepFrameImpl(rdram, nowEpochMillis, true, slotAcquirer);
+}
+
+bool Smash64Recorder::StepFrameImpl(
+    const RdramView& rdram, std::uint64_t nowEpochMillis,
+    bool deferFinalize, DeferredSlotAcquirer slotAcquirer) noexcept
+{
+    if (this->state_.phase == Phase::Idle) { return false; }
 
     const auto screen = ReadCurrentScreen(rdram, this->variant_);
-    if (!screen) { return; }
+    if (!screen) { return false; }
     const auto rngSeedNow = ReadRngSeed(rdram, this->variant_);
 
     // Track screen switches on every callback so 0x16 captures run before stage setup.
@@ -63,18 +77,20 @@ void Smash64Recorder::StepFrame(const RdramView& rdram, std::uint64_t nowEpochMi
 
     if (*screen != kVsBattleScreenId)
     {
+        bool finalized = false;
         if (this->state_.phase == Phase::Recording)
         {
-            this->FinalizeCurrentMatch(
-                MatchEndReason::Aborted, ReadMatchInfo(rdram, this->variant_), rdram, true);
+            finalized = this->FinalizeCurrentMatch(
+                MatchEndReason::Aborted, ReadMatchInfo(rdram, this->variant_), rdram,
+                !deferFinalize, deferFinalize, slotAcquirer);
         }
         this->state_.phase = Phase::WaitingForMatch;
         this->state_.invalidatedSawNonCountdown = false;
-        return;
+        return finalized;
     }
 
     const auto matchInfo = ReadMatchInfo(rdram, this->variant_);
-    if (!matchInfo) { return; }
+    if (!matchInfo) { return false; }
 
     if (this->state_.phase == Phase::WaitingForNextMatch)
     {
@@ -86,24 +102,24 @@ void Smash64Recorder::StepFrame(const RdramView& rdram, std::uint64_t nowEpochMi
         {
             this->state_.phase = Phase::WaitingForMatch;
             this->state_.invalidatedSawNonCountdown = false;
-            return;
+            return false;
         }
         if (saltyTriggered || (this->state_.invalidatedSawNonCountdown && matchInfo->gameStatus == 0u))
         {
             this->state_.phase = Phase::WaitingForMatch;
             this->state_.invalidatedSawNonCountdown = false;
-            if (matchInfo->gameStatus != 0u) { return; }
+            if (matchInfo->gameStatus != 0u) { return false; }
         }
         else
         {
             if (matchInfo->gameStatus != 0u) { this->state_.invalidatedSawNonCountdown = true; }
-            return;
+            return false;
         }
     }
 
     if (this->state_.phase == Phase::WaitingForMatch)
     {
-        if (matchInfo->gameStatus != 0u && matchInfo->gameStatus != 1u) { return; }
+        if (matchInfo->gameStatus != 0u && matchInfo->gameStatus != 1u) { return false; }
 
         std::array<PortMatchInfo, 4> ports{};
         for (int p = 0; p < 4; ++p)
@@ -126,7 +142,7 @@ void Smash64Recorder::StepFrame(const RdramView& rdram, std::uint64_t nowEpochMi
         const bool opened = WriteMatchPrelude(
             this->writer_, rdram, this->variant_, *matchInfo, ports, meta,
             scenePtr, this->sceneRemixBuf_, this->fallbackRemixBuf_, this->warn_);
-        if (!opened) { this->writer_.Reset(); this->countdownRefs_.Clear(); return; }
+        if (!opened) { this->writer_.Reset(); this->countdownRefs_.Clear(); return false; }
         this->state_.pendingScene.reset(); // one match per 0x16 screen switch
 
         this->state_.matchOpenedEpochMillis = nowEpochMillis;
@@ -150,9 +166,10 @@ void Smash64Recorder::StepFrame(const RdramView& rdram, std::uint64_t nowEpochMi
     {
         const MatchEndReason reason =
             matchInfo->matchWasReset ? MatchEndReason::Aborted : MatchEndReason::Normal;
-        this->FinalizeCurrentMatch(reason, matchInfo, rdram, true);
+        const bool finalized = this->FinalizeCurrentMatch(
+            reason, matchInfo, rdram, !deferFinalize, deferFinalize, slotAcquirer);
         this->state_.phase = Phase::WaitingForMatch;
-        return;
+        return finalized;
     }
 
     // Never re-enter countdown recording once gameplay (status 1) has started (!countdownEnded).
@@ -168,7 +185,7 @@ void Smash64Recorder::StepFrame(const RdramView& rdram, std::uint64_t nowEpochMi
                                      this->state_.track, this->countdownRefs_, this->itemScratch_, this->warn_))
             {
                 this->AbortFailedRecording();
-                return;
+                return false;
             }
         }
     }
@@ -178,7 +195,7 @@ void Smash64Recorder::StepFrame(const RdramView& rdram, std::uint64_t nowEpochMi
                                  this->state_.track, this->countdownRefs_, this->itemScratch_, this->warn_))
         {
             this->AbortFailedRecording();
-            return;
+            return false;
         }
     }
     else if (matchInfo->gameStatus == 2u || matchInfo->gameStatus == 3u)
@@ -186,17 +203,19 @@ void Smash64Recorder::StepFrame(const RdramView& rdram, std::uint64_t nowEpochMi
         if (!RecordPauseFrame(this->writer_, rdram, this->variant_, this->state_.track))
         {
             this->AbortFailedRecording();
-            return;
+            return false;
         }
     }
+    return false;
 }
 
 void Smash64Recorder::StopSession(const RdramView& rdram) noexcept
 {
     if (this->state_.phase == Phase::Recording)
     {
-        this->FinalizeCurrentMatch(
-            MatchEndReason::Aborted, ReadMatchInfo(rdram, this->variant_), rdram, false);
+        (void)this->FinalizeCurrentMatch(
+            MatchEndReason::Aborted, ReadMatchInfo(rdram, this->variant_), rdram,
+            false, false, DeferredSlotAcquirer{});
     }
     this->state_ = State{};
     this->variant_ = RomVariant::Unknown;
@@ -206,6 +225,92 @@ void Smash64Recorder::StopSession(const RdramView& rdram) noexcept
     this->warn_ = {};
     this->writer_.Reset();
     this->countdownRefs_.Clear();
+}
+
+bool Smash64Recorder::RestoreCheckpoint(
+    const State& state, std::size_t writerBytes, std::size_t countdownRefCount) noexcept
+{
+    if (this->writer_.Failed() || writerBytes > this->writer_.Size() ||
+        countdownRefCount > this->countdownRefs_.Count())
+    {
+        return false;
+    }
+    this->state_ = state;
+    this->writer_.TruncateTo(writerBytes);
+    this->countdownRefs_.TruncateTo(countdownRefCount);
+    return true;
+}
+
+void Smash64Recorder::RestoreSpeculativeMatch(
+    PendingFinalizedMatch&& pending, CountdownRefList& pendingRefs,
+    std::vector<std::unique_ptr<EventBuffer::Slab>>& spareSlabsOut) noexcept
+{
+    spareSlabsOut.clear();
+    this->writer_.SwapSlabsAndReset(spareSlabsOut);
+    this->writer_.RestoreDetached(std::move(pending.events), kSmash64EventPayloads);
+    this->countdownRefs_.Swap(pendingRefs);
+    pendingRefs.Clear();
+    this->state_.phase = Phase::Recording;
+}
+
+void Smash64Recorder::DiscardActiveRecording() noexcept
+{
+    this->writer_.Reset();
+    this->countdownRefs_.Clear();
+    this->state_.track = FrameTrackState{};
+    if (this->state_.phase == Phase::Recording) { this->state_.phase = Phase::WaitingForMatch; }
+}
+
+void Smash64Recorder::InvalidateCurrentMatch(const RdramView& rdram) noexcept
+{
+    this->writer_.Reset();
+    this->countdownRefs_.Clear();
+    this->state_.track = FrameTrackState{};
+    this->state_.pendingScene.reset();
+    this->state_.phase = Phase::WaitingForNextMatch;
+    this->state_.invalidatedSawNonCountdown = false;
+    this->state_.prevSaltyRunbackActive =
+        ReadSaltyRunbackActive(rdram, this->variant_).value_or(false);
+}
+
+void Smash64Recorder::DeliverFinishedStream(
+    RmgrWriter::DetachedStream&& detached, std::uint64_t openedAt) noexcept
+{
+    if (!detached.hasMatchEnd || detached.buffer.failed || !this->matchSink_) { return; }
+    try
+    {
+        HeaderInfo header;
+        header.familyVersion = kSmash64FamilyVersion;
+        header.gameFamily = std::string(kSmash64GameFamily);
+        header.goodName = this->config_.goodName;
+        header.clientName = this->config_.clientName;
+        header.recordedAtEpochMillis = openedAt;
+        this->matchSink_(FinishedMatch{std::move(header), std::move(detached)});
+    }
+    catch (...)
+    {
+        this->EmitWarning("Replay: failed delivering completed match to writer");
+    }
+}
+
+void Smash64Recorder::DeliverConfirmedMatch(
+    PendingFinalizedMatch&& pending, CountdownRefList& pendingRefs) noexcept
+{
+    const bool ok =
+        ApplyCountdownRenumbering(pending.events.buffer, pendingRefs.Span(), pending.countdownCount);
+    pendingRefs.Clear();
+    if (!ok)
+    {
+        this->EmitWarning("Replay: countdown renumbering failed on confirmed match");
+    }
+    else
+    {
+        this->DeliverFinishedStream(std::move(pending.events), pending.recordedAtEpochMillis);
+    }
+    if (this->state_.phase != Phase::Recording && this->state_.phase != Phase::Idle)
+    {
+        (void)this->writer_.ReserveSlabs(1u);
+    }
 }
 
 void Smash64Recorder::AbortFailedRecording() noexcept
@@ -218,9 +323,10 @@ void Smash64Recorder::AbortFailedRecording() noexcept
     this->state_.invalidatedSawNonCountdown = false;
 }
 
-void Smash64Recorder::FinalizeCurrentMatch(
+bool Smash64Recorder::FinalizeCurrentMatch(
     MatchEndReason endReason, const std::optional<MatchInfo>& matchInfo,
-    const RdramView& rdram, bool reserveNextSlab) noexcept
+    const RdramView& rdram, bool reserveNextSlab,
+    bool deferFinalize, DeferredSlotAcquirer slotAcquirer) noexcept
 {
     this->state_.pendingScene.reset();
 
@@ -241,14 +347,58 @@ void Smash64Recorder::FinalizeCurrentMatch(
         }
     }
 
-    const bool ok =
+    const std::int32_t countdownCount = this->state_.track.countdownCount;
+    const std::uint64_t openedAt = this->state_.matchOpenedEpochMillis;
+    bool ok =
         this->writer_.WriteMatchEnd({finalFrame, endReason}) &&
-        WriteMatchResult(this->writer_, ports) &&
-        ApplyCountdownRenumbering(
-            this->writer_, this->countdownRefs_.Span(), this->state_.track.countdownCount);
+        WriteMatchResult(this->writer_, ports);
+    if (!deferFinalize && ok)
+    {
+        ok = ApplyCountdownRenumbering(
+            this->writer_, this->countdownRefs_.Span(), countdownCount);
+    }
 
     RmgrWriter::DetachedStream detached = this->writer_.Detach();
-    const std::uint64_t openedAt = this->state_.matchOpenedEpochMillis;
+    if (deferFinalize)
+    {
+        bool stored = false;
+        std::vector<std::unique_ptr<EventBuffer::Slab>>* spareSlabs = nullptr;
+        const bool canStoreStream = ok && detached.hasMatchEnd && !detached.buffer.failed;
+        if (canStoreStream && slotAcquirer.acquire != nullptr)
+        {
+            PendingFinalizedMatch* pendingOut = nullptr;
+            CountdownRefList* pendingRefsOut = nullptr;
+            slotAcquirer.acquire(slotAcquirer.context, pendingOut, pendingRefsOut, spareSlabs);
+            if (pendingOut != nullptr && pendingRefsOut != nullptr)
+            {
+                pendingOut->recordedAtEpochMillis = openedAt;
+                pendingOut->events = std::move(detached);
+                pendingOut->countdownCount = countdownCount;
+                this->countdownRefs_.Swap(*pendingRefsOut);
+                stored = true;
+            }
+        }
+        if (spareSlabs != nullptr && !spareSlabs->empty())
+        {
+            // Hand pre-reserved spare slab to writer so an immediate Salty Runback match
+            // opens inside OnRollbackFrame without allocating a fresh 256 KiB slab.
+            this->writer_.SwapSlabsAndReset(*spareSlabs);
+            spareSlabs->clear();
+        }
+        else if (!stored && !detached.buffer.slabs.empty())
+        {
+            // Recycle the rejected/failed stream's slabs back to the writer so the next
+            // match opens without allocating a fresh 256 KiB slab on the rollback frame.
+            this->writer_.SwapSlabsAndReset(detached.buffer.slabs);
+        }
+        else
+        {
+            this->writer_.Reset();
+        }
+        this->countdownRefs_.Clear();
+        this->state_.track = FrameTrackState{};
+        return stored;
+    }
 
     this->writer_.Reset();
     this->countdownRefs_.Clear();
@@ -257,22 +407,7 @@ void Smash64Recorder::FinalizeCurrentMatch(
     // off the match-open frame) so the next match opens without heap allocation.
     if (reserveNextSlab) { (void)this->writer_.ReserveSlabs(1u); }
 
-    if (ok && detached.hasMatchEnd && !detached.buffer.failed && this->matchSink_)
-    {
-        try
-        {
-            HeaderInfo header;
-            header.familyVersion = kSmash64FamilyVersion;
-            header.gameFamily = std::string(kSmash64GameFamily);
-            header.goodName = this->config_.goodName;
-            header.clientName = this->config_.clientName;
-            header.recordedAtEpochMillis = openedAt;
-            this->matchSink_(FinishedMatch{std::move(header), std::move(detached)});
-        }
-        catch (...)
-        {
-            this->EmitWarning("Replay: failed delivering completed match to writer");
-        }
-    }
+    if (ok) { this->DeliverFinishedStream(std::move(detached), openedAt); }
+    return false;
 }
 } // namespace rmgk::replay::smash64

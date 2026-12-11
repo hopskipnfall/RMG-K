@@ -45,6 +45,8 @@ class EventBuffer
                 pos += chunk;
             }
         }
+        // Overwrites a little-endian int32_t at byteOffset in place (for confirmed renumbering).
+        bool PatchS32At(std::size_t byteOffset, std::int32_t value) noexcept;
     };
 
     // Constructs an empty buffer.
@@ -85,6 +87,13 @@ class EventBuffer
     // Moves slab storage out in O(1) (noexcept) so off-thread compression never copies on the
     // emulation thread; leaves Failed() sticky so callers must Clear() explicitly after an error.
     DetachedBuffer Detach() noexcept;
+
+    // Moves a previously detached buffer back in O(1) without allocating (frees any previously held slabs).
+    void Restore(DetachedBuffer&& detached) noexcept;
+
+    // Swaps internal slab storage with a caller-owned spare slab vector in O(1) (no allocation),
+    // resetting Size() to 0 and clearing Failed().
+    void SwapSlabs(std::vector<std::unique_ptr<Slab>>& spareSlabs) noexcept;
 
   private:
     std::vector<std::unique_ptr<Slab>> slabs_;
