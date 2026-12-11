@@ -1,0 +1,71 @@
+#ifndef CORE_REPLAY_REPLAYSESSION_HPP
+#define CORE_REPLAY_REPLAYSESSION_HPP
+
+#include "Replay/AsyncFileWriter.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <optional>
+#include <string_view>
+
+namespace rmgk::replay
+{
+// Returns the canonical Smash 64 GoodName for a whitelisted ROM MD5 (32-char hex,
+// case-insensitive, computed over N64-native big-endian bytes as in mupen64plus-core),
+// or std::nullopt for unsupported/modified ROMs.
+std::optional<std::string_view> LookupSupportedRomGoodNameByMd5(std::string_view md5Hex) noexcept;
+
+// Armed only while recording is enabled for a whitelisted Smash 64 ROM and the background
+// writer is running. Checked inline via a single relaxed atomic load so disarmed builds
+// add one load and branch with zero function calls or locks on per-frame hooks.
+inline std::atomic<bool> g_ReplayArmed{false};
+
+inline bool IsReplayArmed() noexcept
+{
+    return g_ReplayArmed.load(std::memory_order_relaxed);
+}
+
+void OnFrameSlow() noexcept;
+void OnRollbackFrameSlow(int gekkoFrame) noexcept;
+void OnRollbackLoadSlow(int loadFrame) noexcept;
+void OnRollbackConfirmedSlow(int confirmedFrame) noexcept;
+
+inline void OnFrameFast() noexcept
+{
+    if (!IsReplayArmed()) [[likely]] { return; }
+    OnFrameSlow();
+}
+
+inline void OnRollbackFrameFast(int gekkoFrame) noexcept
+{
+    if (!IsReplayArmed()) [[likely]] { return; }
+    OnRollbackFrameSlow(gekkoFrame);
+}
+
+inline void OnRollbackLoadFast(int loadFrame) noexcept
+{
+    if (!IsReplayArmed()) [[likely]] { return; }
+    OnRollbackLoadSlow(loadFrame);
+}
+
+inline void OnRollbackConfirmedFast(int confirmedFrame) noexcept
+{
+    if (!IsReplayArmed()) [[likely]] { return; }
+    OnRollbackConfirmedSlow(confirmedFrame);
+}
+
+// Session lifecycle hooks called from Emulation.cpp, Callback.cpp, and rmgk_gekko.cpp.
+// outputDir defaults to "replays" (relative to CWD, beside .krec "records").
+void OnEmulationStart(bool enabled, std::filesystem::path outputDir = "replays") noexcept;
+void OnEmulationStop() noexcept;
+void OnRollbackSessionStart() noexcept;
+// Flushes unconfirmed rollback matches on session reset. Pass continueRollback = true
+// when another rollback session will immediately keep recording so spare slabs are refilled.
+void OnRollbackSessionReset(bool continueRollback = false) noexcept;
+void MarkLoadedFromState() noexcept;
+void FlushPendingWrites(
+    std::chrono::milliseconds timeout = AsyncFileWriter::kDefaultShutdownTimeout) noexcept;
+} // namespace rmgk::replay
+
+#endif // CORE_REPLAY_REPLAYSESSION_HPP
