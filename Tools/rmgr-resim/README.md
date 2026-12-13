@@ -40,8 +40,10 @@ unlock bit set and the checksum recomputed. It is not committed; generate it:
     python3 -I savedata.py --core ... --rsp ... --gfx ... --input ... --rom ROM \
         --workdir W --out unlock_all.sram
 
-Then pass `--sram unlock_all.sram` (the default is `unlock_all.sram` next to the
-scripts). `--sram blank` gives the plain blank.
+Then pass `--sram unlock_all.sram` for legacy files that predate `SaveData`
+(`0x0E`). The default is `--sram blank`, which starts from blank save memory
+unless the `.rmgr` carries `SaveData` (loaded automatically before boot);
+pass `--sram force-blank` to ignore `SaveData` and force blank memory.
 
 ## Findings (Dream Land session, 31 matches, vanilla J ROM)
 

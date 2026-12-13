@@ -5,6 +5,7 @@ One Emu instance per process (the core is a singleton).
 """
 import ctypes as C
 import os
+import sys
 
 M64ERR_SUCCESS = 0
 M64TYPE_INT, M64TYPE_FLOAT, M64TYPE_BOOL, M64TYPE_STRING = 1, 2, 3, 4
@@ -105,9 +106,12 @@ class Emu:
         self.core.CoreDoCommand(4, C.sizeof(s), C.byref(s))  # M64CMD_ROM_GET_SETTINGS
         return {f[0]: getattr(s, f[0]) for f in S._fields_}
 
-    def enable_seed_trace(self, rows, tick, addr=0x0003BD50):
+    def enable_seed_trace(self, rows, tick, addr=None):
         """Needs a DEBUGGER=1 core and the pure interpreter (--cpu 0). Appends
         (tick(), pc, ra) for every game write to the RNG seed."""
+        if addr is None:
+            import ssb
+            addr = ssb.RNG_SEED & 0x7FFFFF
         class BP(C.Structure):
             _fields_ = [("address", C.c_uint32), ("endaddr", C.c_uint32), ("flags", C.c_uint)]
         c = self.core
@@ -139,6 +143,17 @@ class Emu:
     class _SaveData(C.Structure):
         _fields_ = [("data", C.c_void_p * 3), ("size", C.c_int * 3), ("generation", C.c_uint)]
 
+    @staticmethod
+    def swizzle_s8(data):
+        """Apply or undo mupen64plus-core's ^ S8 byte swizzle for SRAM/FlashRAM."""
+        assert sys.byteorder == "little", "^ 3 S8 swizzle assumes little-endian host"
+        n = len(data)
+        out = bytearray(n)
+        for i in range(n):
+            j = i ^ 3
+            out[i] = data[j] if j < n else 0
+        return bytes(out)
+
     def get_sram(self):
         """SRAM bytes of the running game (M64CMD_ROLLBACK_GET_SAVE_DATA)."""
         buf = C.create_string_buffer(0x8000)
@@ -150,11 +165,37 @@ class Emu:
         return buf.raw[:sd.size[1]]
 
     def set_sram(self, data):
-        """Start the game from these SRAM bytes (netplay save sandbox). Before execute()."""
+        """Start the game from these SRAM bytes (core byte order). Before execute()."""
         self._sram = C.create_string_buffer(bytes(data), len(data))
         sd = self._SaveData()
         sd.data[1] = C.cast(self._sram, C.c_void_p).value
         sd.size[1] = len(data)
+        self._sd = sd
+        r = self.core.CoreDoCommand(44, 0, C.byref(sd))
+        assert r == 0, r
+
+    def set_save_data(self, kinds_cart):
+        """Load SaveData (0x0E) kinds (cartridge byte order) before execute().
+
+        EEPROM (kind 0) is already in cartridge order; SRAM (kind 1) and
+        FlashRAM (kind 2) re-apply mupen64plus-core's ^ S8 byte swizzle.
+        """
+        sd = self._SaveData()
+        bufs = []
+        any_loaded = False
+        for kind in (0, 1, 2):
+            raw = kinds_cart.get(kind)
+            if not raw:
+                continue
+            core_bytes = bytes(raw) if kind == 0 else self.swizzle_s8(raw)
+            buf = C.create_string_buffer(core_bytes, len(core_bytes))
+            bufs.append(buf)
+            sd.data[kind] = C.cast(buf, C.c_void_p).value
+            sd.size[kind] = len(core_bytes)
+            any_loaded = True
+        if not any_loaded:
+            return
+        self._save_bufs = bufs
         self._sd = sd
         r = self.core.CoreDoCommand(44, 0, C.byref(sd))
         assert r == 0, r
