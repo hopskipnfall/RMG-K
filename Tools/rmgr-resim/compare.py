@@ -26,6 +26,8 @@ def diff(match, rm, max_report=5):
             "team_color", "port_team", "rng_seed"]
     if ssb.REGION == "remix" and s.get("toggles") and ms.get("toggles"):
         keys.append("toggles")
+    if rm.family_version >= 6 and "backup_error_flags" in s:
+        keys.append("backup_error_flags")
     for key in keys:
         if key not in s:
             continue
@@ -73,9 +75,13 @@ def diff(match, rm, max_report=5):
             res["per_field"].setdefault("whispy", f)
             if len(res["detail"]) < max_report + 2:
                 res["detail"].append((f, "-", "whispy", fr["haz"], eh))
-        # items (kind + position; object address ignored)
-        got_items = sorted((k, x, y, z) for _, _, k, x, y, z in fr["items"])
-        exp_items = sorted((k, x, y, z) for _, _, k, x, y, z in rm.items.get(f, []))
+        # items (kind + position; fv7 also verifies scale + holder_port; object address ignored)
+        if rm.family_version >= 7:
+            got_items = sorted((it[2], it[3], it[4], it[5], it[6], it[7], it[8]) for it in fr["items"])
+            exp_items = sorted((it[2], it[3], it[4], it[5], it[6], it[7], it[8]) for it in rm.items.get(f, []))
+        else:
+            got_items = sorted((it[2], it[3], it[4], it[5]) for it in fr["items"])
+            exp_items = sorted((it[2], it[3], it[4], it[5]) for it in rm.items.get(f, []))
         if got_items != exp_items:
             fbad = True
             res["per_field"].setdefault("items", f)
@@ -158,8 +164,8 @@ def diff_match(match, ref, max_report=5):
         if a["haz"] != b["haz"]:
             fbad = True
             res["per_field"].setdefault("whispy", f)
-        ia = sorted((k, x, y, z) for _, _, k, x, y, z in a["items"])
-        ib = sorted((k, x, y, z) for _, _, k, x, y, z in b["items"])
+        ia = sorted((it[2], it[3], it[4], it[5], it[6], it[7], it[8]) if len(it) >= 9 else (it[2], it[3], it[4], it[5]) for it in a["items"])
+        ib = sorted((it[2], it[3], it[4], it[5], it[6], it[7], it[8]) if len(it) >= 9 else (it[2], it[3], it[4], it[5]) for it in b["items"])
         if ia != ib:
             fbad = True
             res["per_field"].setdefault("items", f)

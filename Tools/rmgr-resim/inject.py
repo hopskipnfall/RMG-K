@@ -301,6 +301,8 @@ def main():
     full_ports = (region == "remix") or (driver is not None)
     use_v4_recorder = args.v4_feed or (rm.family_version >= 4)
     use_v5_recorder = rm.family_version >= 5
+    use_v6_recorder = rm.family_version >= 6
+    use_v7_recorder = rm.family_version >= 7
     fc_inject = args.frame_counter
     switch_seen = (rm.settings.get("scene_seed_valid")
                    or rm.settings.get("scene_seed", 0) != 0
@@ -397,7 +399,10 @@ def main():
         st["n"] += 1
         if st["rec"] is None:
             st["mem"] = ssb.Mem(e.map_rdram())
-            st["rec"] = ssb.Recorder(st["mem"], {"on_close": finish}, v4=use_v4_recorder, v5=use_v5_recorder)
+            st["rec"] = ssb.Recorder(
+                st["mem"], {"on_close": finish},
+                v4=use_v4_recorder, v5=use_v5_recorder, v6=use_v6_recorder, v7=use_v7_recorder,
+            )
         rec = st["rec"]
         mem = st["mem"]
         scr = mem.r8(ssb.CURRENT_SCREEN)

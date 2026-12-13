@@ -21,6 +21,8 @@ REGIONS = {
         EFGROUND_ACTOR=0x8012F668,     # EFGroundActor
         CONTROLLER_DEVICES=0x80045218, # gSYControllerDevices[4] (stride 0x0A)
         PAUSE_PLAYER=0x8012F374,       # sIFCommonBattlePausePlayer (u8, 0-3)
+        BACKUP_ERROR_FLAGS=0x800A2A82, # gSCManagerBackupData.error_flags (u8)
+        ITEM_FLAGS_OFF=0x2CA,          # ITStruct is_hold flag byte (JP lacks 4B reflect_stat)
         GLOBAL_FRAME_COUNTER=None,
     ),
     "us": dict(
@@ -35,6 +37,8 @@ REGIONS = {
         EFGROUND_ACTOR=0x80131AD8,     # JP 0x8012F668 + 0x2470 (Hazards.asm:8429)
         CONTROLLER_DEVICES=0x80045228, # gSYControllerDevices[4] (stride 0x0A)
         PAUSE_PLAYER=0x801317E4,       # sIFCommonBattlePausePlayer (u8, 0-3)
+        BACKUP_ERROR_FLAGS=0x800A4AC2, # gSCManagerBackupData.error_flags (u8)
+        ITEM_FLAGS_OFF=0x2CE,          # ITStruct is_hold flag byte
         GLOBAL_FRAME_COUNTER=None,
     ),
     "remix": dict(
@@ -49,6 +53,8 @@ REGIONS = {
         EFGROUND_ACTOR=0x80131AD8,
         CONTROLLER_DEVICES=0x80045228,
         PAUSE_PLAYER=0x801317E4,       # TwelveCharBattle.asm:3540
+        BACKUP_ERROR_FLAGS=0x800A4AC2, # gSCManagerBackupData.error_flags (u8)
+        ITEM_FLAGS_OFF=0x2CE,          # ITStruct is_hold flag byte
         GLOBAL_FRAME_COUNTER=0x8003CB30,  # Global.asm:54 (used by get_random_int_safe_)
     ),
 }
@@ -65,6 +71,8 @@ WHISPY_LR = REGIONS["jp"]["WHISPY_LR"]
 EFGROUND_ACTOR = REGIONS["jp"]["EFGROUND_ACTOR"]
 CONTROLLER_DEVICES = REGIONS["jp"]["CONTROLLER_DEVICES"]
 PAUSE_PLAYER = REGIONS["jp"]["PAUSE_PLAYER"]
+BACKUP_ERROR_FLAGS = REGIONS["jp"]["BACKUP_ERROR_FLAGS"]
+ITEM_FLAGS_OFF = REGIONS["jp"]["ITEM_FLAGS_OFF"]
 GLOBAL_FRAME_COUNTER = REGIONS["jp"]["GLOBAL_FRAME_COUNTER"]
 
 # Smash Remix 2.0.1 only (ReplayMemory.cpp:73, 346-387; StockMode.asm; Item.asm)
@@ -155,7 +163,10 @@ PS_HURTBOX, PS_HITSTUN, PS_HANDICAP, PS_CPU_LEVEL = 0x5BB, 0xB1A, 0x12, 0x13
 PS_HITSTUN_FLAGS, PS_KNOCKBACK = 0x18C, 0x7EC
 PS_TOP_JOINT, PS_PASSIVE, PS_SHIELD, PS_SPECIAL_HIT, PS_KB_RESIST = 0x8E8, 0xADC, 0x34, 0x5AF, 0x7E8
 FT_ATTR_MAX_JUMPS = 0x64
-DOBJ_X, DOBJ_Y, DOBJ_Z, DOBJ_SX, DOBJ_SY = 0x1C, 0x20, 0x24, 0x40, 0x44
+DOBJ_CHILD, DOBJ_X, DOBJ_Y, DOBJ_Z, DOBJ_SX, DOBJ_SY = 0x10, 0x1C, 0x20, 0x24, 0x40, 0x44
+IT_PLAYER = 0x15
+IT_IS_HOLD_MASK = 0x40
+ITEM_NOT_HELD = 0xFF
 
 SY_CONTROLLER_STRIDE = 0x0A
 SY_CONTROLLER_BUTTON_HOLD = 0x00
@@ -470,7 +481,7 @@ def read_player(m, mp, port, mask_hitstun=False):
     return d
 
 
-def read_items(m):
+def read_items(m, include_held=False):
     out = []
     for link in (4, 5):
         cur = m.r32(GC_COMMON_LINKS + link * 4)
@@ -480,13 +491,29 @@ def read_items(m):
             nxt = m.r32(cur + 4)
             if m.r8(cur + 0x0C) == link:
                 ud = m.r32(cur + 0x84)
-                kind = s32(m.r32(ud + 0x0C)) if valid_ptr(ud) else 0
                 dobj = m.r32(cur + 0x74)
                 if valid_ptr(dobj):
                     x, y, z = m.rf(dobj + DOBJ_X), m.rf(dobj + DOBJ_Y), m.rf(dobj + DOBJ_Z)
-                    held = link == 4 and abs(x) < 10 and abs(y) < 10 and abs(z) < 10
-                    if not held:
-                        out.append((cur, link, kind, x, y, z))
+                    sx, sy = m.rf(dobj + DOBJ_SX), m.rf(dobj + DOBJ_SY)
+                    if not include_held:
+                        held = link == 4 and abs(x) < 10 and abs(y) < 10 and abs(z) < 10
+                        if not held:
+                            kind = s32(m.r32(ud + 0x0C)) if valid_ptr(ud) else 0
+                            out.append((cur, link, kind, x, y, z, sx, sy, ITEM_NOT_HELD))
+                    else:
+                        kind = 0
+                        holder = ITEM_NOT_HELD
+                        if valid_ptr(ud):
+                            kind = s32(m.r32(ud + 0x0C))
+                            if link == 4:
+                                flags = m.r8(ud + ITEM_FLAGS_OFF)
+                                player = m.r8(ud + IT_PLAYER)
+                                if (flags & IT_IS_HOLD_MASK) != 0 and player < 4:
+                                    holder = player
+                                    child = m.r32(dobj + DOBJ_CHILD)
+                                    if valid_ptr(child):
+                                        sx, sy = m.rf(child + DOBJ_SX), m.rf(child + DOBJ_SY)
+                        out.append((cur, link, kind, x, y, z, sx, sy, holder))
             cur = nxt
     return out
 
@@ -538,7 +565,7 @@ class Recorder:
       - records per-frame RngSeed changes in cur["rng_seeds"]
     """
 
-    def __init__(self, mem, hooks=None, v4=False, v5=False):
+    def __init__(self, mem, hooks=None, v4=False, v5=False, v6=False, v7=False):
         self.m = mem
         self.state = "waiting"
         self.matches = []
@@ -548,6 +575,8 @@ class Recorder:
         self.prev_salty = False
         self.v4 = v4
         self.v5 = v5
+        self.v6 = v6
+        self.v7 = v7
 
     def _open(self, mi, cbn):
         m = self.m
@@ -565,6 +594,7 @@ class Recorder:
             "port_handicap": [pl["handicap"] if pl else 0 for pl in players],
             "port_cpu_level": [pl["cpu_level"] if pl else 0 for pl in players],
             "slot_types": [p["slot"] for p in ports],
+            "backup_error_flags": m.r8(BACKUP_ERROR_FLAGS),
         }
         if REGION == "remix":
             s["toggles"] = read_toggles(m)
@@ -633,7 +663,7 @@ class Recorder:
             cur["countdown_flushed"] = True
             cur["pause_index"] = 0
         fidx = len(cur["countdown_frames"]) if is_countdown else len(cur["frames"])
-        use_raw = self.v4 and (is_countdown or fidx == 0)
+        use_raw = self.v6 or (self.v4 and (is_countdown or fidx == 0))
         seed_now = m.r32(RNG_SEED)
         fr = {"ports": {}, "items": None, "haz": 0, "seed": seed_now}
         for port in range(4):
@@ -653,7 +683,7 @@ class Recorder:
             else:
                 b, sx, sy = ps["buttons"], ps["sx"], ps["sy"]
             fr["ports"][port] = (b, sx, sy, row)
-        fr["items"] = read_items(m)
+        fr["items"] = read_items(m, include_held=self.v7)
         fr["haz"] = read_hazards(m, mi["stage"])
         if cur["last_recorded_seed"] is None or seed_now != cur["last_recorded_seed"]:
             cur["rng_seeds"].append(("cd" if is_countdown else "on", fidx, seed_now))

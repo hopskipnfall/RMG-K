@@ -1,13 +1,18 @@
-"""Full-fidelity .rmgr reader (format version 5/6, smash64 family v1..v4) for rmgr-resim.
+"""Full-fidelity .rmgr reader (format version 5/6/7, smash64 family v1..v7) for rmgr-resim.
 
-Reads every StateFrame field, MatchSettings (including Remix toggles and v3 sceneSeed),
-ItemUpdate, StageHazardUpdate, RngSeed (0x0C), and v4 countdown/PauseFrame (0x0D) events.
+Reads every StateFrame field, MatchSettings (including Remix toggles, v3 sceneSeed,
+v5 sceneFrameCounter/itemToggles, v6 backupErrorFlags), ItemUpdate (including v7
+scale and holderPort), StageHazardUpdate, RngSeed (0x0C), v4 countdown/PauseFrame (0x0D),
+and SessionSettings (including v7 gfxPlugin/rspPlugin/frameBufferEmulation).
 Event sizes always come from the file's own EventPayloads event.
 """
 import struct
 import zlib
 
-HEADER_SIZE = 136
+HEADER_SIZE_V6 = 136
+HEADER_SIZE_V7 = 152
+HEADER_SIZE = HEADER_SIZE_V6
+ITEM_NOT_HELD = 0xFF
 
 # (name, offset, struct fmt) - see docs/RMGR_SPEC.md 5.2
 STATE_FIELDS = (
@@ -53,6 +58,7 @@ class Match:
         self.path = None
         self.version = 0
         self.family_version = 0
+        self.file_id = None         # 16-byte UUID (bytes) in container v7, None in v5/v6
         self.client_name = ""
         self.good_name = ""
         self.player_names = ["", "", "", ""]
@@ -71,7 +77,7 @@ class Match:
         self.countdown_states = {}  # frame (<0) -> {port: tuple}
         self.pauses = {}            # frame -> {pauseIndex: {port: (buttons, sx, sy, pausingPort)}}
         self.rng_seeds = []         # list of (frame, seed_u32)
-        self.items = {}             # frame -> list of (addr, linkid, kind, x, y, z)
+        self.items = {}             # frame -> list of (addr, linkid, kind, x, y, z, sx, sy, holder_port)
         self.hazards = {}           # frame -> flags
         self.final_frame = None
         self.end_reason = None
@@ -86,17 +92,19 @@ def _cstr(b):
 
 
 def parse(data, path=None):
-    if data[:4] != b"RMGR" or data[4] not in (5, 6):
-        raise ValueError("not a v5/v6 .rmgr")
+    if data[:4] != b"RMGR" or data[4] not in (5, 6, 7):
+        raise ValueError("not a v5/v6/v7 .rmgr")
     m = Match()
     m.path = path
     m.version = data[4]
     m.good_name = _cstr(data[0x18:0x58])
-    if data[4] == 6:
-        hsize = HEADER_SIZE
+    if data[4] >= 6:
+        hsize = HEADER_SIZE_V7 if data[4] >= 7 else HEADER_SIZE_V6
         m.family_version = struct.unpack_from("<H", data, 0x05)[0]
         m.client_name = _cstr(data[0x58:0x78])
         ulen, clen = struct.unpack_from("<II", data, 0x80)
+        if data[4] >= 7:
+            m.file_id = bytes(data[0x88:0x98])
     else:  # v5: 108-byte header, u32 schema version at 0x58, time at 0x5C
         hsize = 108
         m.family_version = 0
@@ -194,10 +202,13 @@ def parse(data, path=None):
                 s["scene_frame_counter"] = struct.unpack_from("<I", ev, pos + 0x57)[0]
             if size >= 0x63:
                 s["item_toggles"] = struct.unpack_from("<Q", ev, pos + 0x5B)[0]
+            if size >= 0x64:
+                s["backup_error_flags"] = ev[pos + 0x63]
             m.settings = s
         elif code == 6:
-            f, addr, link, kind, x, y, z = struct.unpack_from("<iIBifff", ev, pos)
-            m.items.setdefault(f, []).append((addr, link, kind, x, y, z))
+            f, addr, link, kind, x, y, z, sx, sy = struct.unpack_from("<iIBifffff", ev, pos)
+            holder = ev[pos + 0x21] if size >= 34 else ITEM_NOT_HELD
+            m.items.setdefault(f, []).append((addr, link, kind, x, y, z, sx, sy, holder))
         elif code == 7:
             f, flags = struct.unpack_from("<iB", ev, pos)
             m.hazards[f] = flags
@@ -217,6 +228,10 @@ def parse(data, path=None):
             }
             if size >= 16:
                 ss["save_source"] = ev[pos + 0x0F]
+            if size >= 81:
+                ss["gfx_plugin"] = _cstr(ev[pos + 0x10:pos + 0x30])
+                ss["rsp_plugin"] = _cstr(ev[pos + 0x30:pos + 0x50])
+                ss["frame_buffer_emulation"] = ev[pos + 0x50]
             m.session_settings = ss
         elif code == 0x0C:
             f, seed = struct.unpack_from("<iI", ev, pos)
