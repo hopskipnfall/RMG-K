@@ -287,8 +287,29 @@ def parse_names_arg(text):
     return parts + [""] * (4 - len(parts))
 
 
-def convert_bytes(data, cf, name_overrides=None, cheats=CHEATS_FILE):
-    """Returns (krec bytes, meta dict). Deterministic."""
+def extract_cheat_groups(data):
+    """Return list of unique cheat code-tuples applied in a Project64k krec, in order."""
+    _, meta = convert_bytes(data, cf=2, cheats=CHEATS_FILE)
+    groups = []
+    seen = set()
+    for ev in meta["timeline"]:
+        if not ev.get("applied"):
+            continue
+        for _name, codes in ev["cheats"]:
+            key = tuple(codes)
+            if key not in seen:
+                seen.add(key)
+                groups.append(key)
+    return groups
+
+
+def convert_bytes(data, cf, name_overrides=None, cheats=CHEATS_FILE, keep_cheat_groups=None):
+    """Returns (krec bytes, meta dict). Deterministic.
+
+    When keep_cheat_groups is not None (a set/iterable of tuples of (addr, val) pairs)
+    and cheats == CHEATS_FILE, only cheat groups whose code tuple is in keep_cheat_groups
+    are emitted in each transmission.
+    """
     if name_overrides is None:
         name_overrides = [""] * 4
     if cheats not in CHEATS_MODES:
@@ -326,12 +347,16 @@ def convert_bytes(data, cf, name_overrides=None, cheats=CHEATS_FILE):
                 # list at 439-445), and that session only replays in sync
                 # with the cheats left on: turning them off at 580 gives
                 # timed matches with items, which the players didn't play.
-                t["applied"] = bool(t["cheats"])
+                kept_cheats = t["cheats"]
+                if keep_cheat_groups is not None:
+                    keep_set = set(keep_cheat_groups)
+                    kept_cheats = [(nm, codes) for nm, codes in t["cheats"] if tuple(codes) in keep_set]
+                t["applied"] = bool(kept_cheats)
                 if t["applied"]:
                     t["record_position"] = t["last_frame"] + 1
                     after_frame.setdefault(t["last_frame"], []).append(
-                        serialize_netplay_cheats(t["cheats"]))
-                    active = bool(t["cheats"])
+                        serialize_netplay_cheats(kept_cheats))
+                    active = bool(kept_cheats)
             timeline.append(t)
     ignored_ports = [p for p in per_port if p != port]
     if cheats != CHEATS_FILE:

@@ -14,6 +14,7 @@ import zlib
 MAGIC = b"RMGR"
 HEADER_SIZE_V5 = 108
 HEADER_SIZE_V6 = 136
+HEADER_SIZE_V7 = 152
 
 EV_PAYLOADS = 0x01
 EV_MATCH_START = 0x02
@@ -88,6 +89,7 @@ class Header:
         self.recorded_at_ms = 0
         self.uncompressed_length = 0
         self.compressed_length = 0
+        self.file_id = None
         self.header_size = 0
 
 
@@ -175,6 +177,8 @@ def parse_header(data):
         h.header_size = HEADER_SIZE_V5
     elif h.version == 6:
         h.header_size = HEADER_SIZE_V6
+    elif h.version == 7:
+        h.header_size = HEADER_SIZE_V7
     else:
         raise RmgrError("unsupported format version %d" % h.version)
     if len(data) < h.header_size:
@@ -190,12 +194,14 @@ def parse_header(data):
         h.client_name = _cstr(data[0x58:0x78])
         h.recorded_at_ms, h.uncompressed_length, h.compressed_length = \
             struct.unpack_from("<QII", data, 0x78)
+        if h.version >= 7:
+            h.file_id = bytes(data[0x88:0x98])
     return h
 
 
 def read_header(path):
     with open(path, "rb") as f:
-        return parse_header(f.read(HEADER_SIZE_V6))
+        return parse_header(f.read(HEADER_SIZE_V7))
 
 
 def parse(data, path=None):
