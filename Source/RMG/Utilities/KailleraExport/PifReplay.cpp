@@ -1,6 +1,14 @@
 #include "PifReplay.hpp"
 
+#include <RMG-Core/Cheats.hpp>
+#include "ReplayHook.hpp"
+
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <map>
+#include <string>
+#include <vector>
 
 namespace KailleraExport
 {
@@ -20,10 +28,117 @@ static bool s_SyncedThisFrame = false;
 static bool s_ReplayFinished = false;
 static uint32_t s_CachedInput[4] = {};
 static int s_CachedNumPlayers = 0;
+static EmulatorProxy* s_Emulator = nullptr;
+static size_t s_NextCheatChange = 0;
+static std::vector<CoreCheat> s_ActiveCheats;
+// the codes each cheat in s_ActiveCheats was last added with, by name
+static std::map<std::string, std::vector<std::pair<uint32_t, int32_t>>> s_ActiveCheatCodes;
 
-void InitializePifReplay(const KrecData* krecData)
+// Tells the .rmgr writer which cheats are on: they go straight to this
+// export's own core, so RMG-Core's own cheat list never sees them.
+static void PublishActiveCheats()
+{
+    std::vector<std::array<uint32_t, 3>> codes;
+    uint32_t cheatIndex = 0;
+    for (const CoreCheat& cheat : s_ActiveCheats)
+    {
+        auto it = s_ActiveCheatCodes.find(cheat.Name);
+        if (it == s_ActiveCheatCodes.end())
+        {
+            continue;
+        }
+        for (const auto& [address, value] : it->second)
+        {
+            codes.push_back({cheatIndex, address, static_cast<uint32_t>(value)});
+        }
+        cheatIndex++;
+    }
+    ReplaySetAppliedCheatsOverride(codes);
+}
+
+static bool ExtractCheatCodes(const CoreCheat& cheat, std::vector<std::pair<uint32_t, int32_t>>& out)
+{
+    out.clear();
+    for (const CoreCheatCode& code : cheat.CheatCodes)
+    {
+        int32_t value = code.Value;
+        if (code.UseOptions)
+        {
+            if (cheat.CheatOptions.empty() ||
+                !CoreCombineCheatCodeAndOption(code, cheat.CheatOptions.front(), value))
+            {
+                return false;
+            }
+        }
+        out.emplace_back(code.Address, value);
+    }
+    return !out.empty();
+}
+
+// Switches to the cheats of every cheat record at or before input record
+// `record` that hasn't been switched to yet, in order.
+static void ApplyCheatChanges(int record)
+{
+    if (s_KrecData == nullptr || s_Emulator == nullptr)
+    {
+        return;
+    }
+
+    const auto& changes = s_KrecData->cheatChanges;
+    while (s_NextCheatChange < changes.size() && changes[s_NextCheatChange].record <= record)
+    {
+        std::vector<CoreCheat> wanted;
+        if (CoreDeserializeNetplayCheats(changes[s_NextCheatChange].payload, wanted))
+        {
+            std::vector<CoreCheat> next;
+            std::vector<std::pair<uint32_t, int32_t>> codes;
+            for (const CoreCheat& cheat : wanted)
+            {
+                if (!ExtractCheatCodes(cheat, codes))
+                {
+                    continue;
+                }
+                next.erase(
+                    std::remove_if(next.begin(), next.end(),
+                        [&cheat](const CoreCheat& other) { return other.Name == cheat.Name; }),
+                    next.end());
+                const auto onNow = std::find_if(s_ActiveCheats.begin(), s_ActiveCheats.end(),
+                    [&cheat](const CoreCheat& other) { return other.Name == cheat.Name; });
+                if (onNow != s_ActiveCheats.end() && *onNow == cheat)
+                {
+                    next.push_back(cheat);
+                    continue;
+                }
+                if (s_Emulator->addCheat(cheat.Name, codes))
+                {
+                    s_ActiveCheatCodes[cheat.Name] = codes;
+                    next.push_back(cheat);
+                }
+            }
+            for (const CoreCheat& cheat : s_ActiveCheats)
+            {
+                const bool stays = std::any_of(next.begin(), next.end(),
+                    [&cheat](const CoreCheat& other) { return other.Name == cheat.Name; });
+                if (!stays)
+                {
+                    s_Emulator->disableCheat(cheat.Name);
+                }
+            }
+            s_ActiveCheats = std::move(next);
+        }
+        s_NextCheatChange++;
+        PublishActiveCheats();
+    }
+}
+
+void InitializePifReplay(const KrecData* krecData, EmulatorProxy* emulator)
 {
     s_KrecData = krecData;
+    s_Emulator = emulator;
+    s_NextCheatChange = 0;
+    s_ActiveCheats.clear();
+    s_ActiveCheatCodes.clear();
+    ApplyCheatChanges(0);
     s_InputFrameIndex = 0;
     s_SyncedThisFrame = false;
     s_ReplayFinished = false;
@@ -72,6 +187,9 @@ void PifReplayCallback(struct pif* pifState)
     if (isControllerRead && !s_SyncedThisFrame)
     {
         s_SyncedThisFrame = true;
+
+        // cheats switched at this input record, before it is read
+        ApplyCheatChanges(s_InputFrameIndex);
 
         const int bytesPerFrame = numPlayers * 4;
         const int offset = s_InputFrameIndex * bytesPerFrame;

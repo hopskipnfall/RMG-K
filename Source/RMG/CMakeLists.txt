@@ -180,6 +180,8 @@ if (NETPLAY)
         Utilities/KailleraExport/ChatOverlay.cpp
         Utilities/KailleraExport/KrecParser.cpp
         Utilities/KailleraExport/KrecMp4Export.cpp
+        Utilities/KailleraExport/ReplayFileExport.cpp
+        Utilities/KailleraExport/ReplayHook.cpp
         Utilities/KailleraExport/EmulatorProxy.cpp
         Utilities/KailleraExport/PifReplay.cpp
         Utilities/KailleraExport/FrameCapture.cpp

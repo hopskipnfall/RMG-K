@@ -12,6 +12,7 @@
 #include <Utilities/Translation.hpp>
 #if defined(NETPLAY)
 #include <Utilities/KailleraExport/KrecMp4Export.hpp>
+#include <Utilities/KailleraExport/ReplayFileExport.hpp>
 #include <UserInterface/StreamViewer/StreamViewerProtocol.hpp>
 #endif
 
@@ -241,8 +242,21 @@ int main(int argc, char **argv)
     // unless RMG_ALLOW_WAYLAND is set to 1, which'll allow wayland
     // as qt platform, so users can experiment with the
     // wayland support themselves
+    bool headlessExport = false;
+    for (int i = 1; i < argc; i++)
+    {
+        if (std::string(argv[i]) == "--export-rmgr-output")
+        {
+            headlessExport = true;
+            break;
+        }
+    }
     const char* allow_wayland = std::getenv("RMG_ALLOW_WAYLAND");
-    if (allow_wayland == nullptr ||
+    if (headlessExport)
+    {
+        setenv("QT_QPA_PLATFORM", "offscreen", 0);
+    }
+    else if (allow_wayland == nullptr ||
         std::string(allow_wayland) != "1")
     {
         setenv("QT_QPA_PLATFORM", "xcb", 1);
@@ -330,6 +344,7 @@ int main(int argc, char **argv)
     QCommandLineOption exportKrecOption("export-krec", "Internal replay export mode: input .krec file", "path");
     QCommandLineOption exportRomOption("export-rom", "Internal replay export mode: input ROM file", "path");
     QCommandLineOption exportOutputOption("export-output", "Internal replay export mode: output MP4 file", "path");
+    QCommandLineOption exportRmgrOutputOption("export-rmgr-output", "Internal replay export mode: output .rmgr base path", "path");
     QCommandLineOption exportFfmpegOption("export-ffmpeg", "Internal replay export mode: FFmpeg executable", "path");
     QCommandLineOption exportWidthOption("export-width", "Internal replay export mode: render width", "pixels");
     QCommandLineOption exportHeightOption("export-height", "Internal replay export mode: render height", "pixels");
@@ -339,6 +354,7 @@ int main(int argc, char **argv)
     exportKrecOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportRomOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportOutputOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    exportRmgrOutputOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportFfmpegOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportWidthOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportHeightOption.setFlags(QCommandLineOption::HiddenFromHelp);
@@ -371,6 +387,7 @@ int main(int argc, char **argv)
     parser.addOption(exportKrecOption);
     parser.addOption(exportRomOption);
     parser.addOption(exportOutputOption);
+    parser.addOption(exportRmgrOutputOption);
     parser.addOption(exportFfmpegOption);
     parser.addOption(exportWidthOption);
     parser.addOption(exportHeightOption);
@@ -424,6 +441,10 @@ int main(int argc, char **argv)
     if (parser.isSet(exportKrecOption))
     {
 #if defined(NETPLAY)
+        if (KailleraExport::IsReplayFileExportRequested(parser))
+        {
+            return KailleraExport::RunReplayFileExportFromCommandLine(parser);
+        }
         return KailleraExport::RunReplayExportFromCommandLine(parser);
 #else
         std::cerr << "Replay export is supported only when built with netplay features enabled" << std::endl;

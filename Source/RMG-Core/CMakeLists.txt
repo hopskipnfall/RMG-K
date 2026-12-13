@@ -77,6 +77,7 @@ set(RMG_CORE_SOURCES
     Replay/PendingMatchQueue.cpp
     Replay/RollbackRecorder.cpp
     Replay/ReplaySession.cpp
+    Replay/ReplayExportBridge.cpp
 )
 
 if (NETPLAY)

@@ -153,6 +153,9 @@ add_subdirectory(Source/RMG)
 add_subdirectory(Source/RMG-Audio)
 if (NETPLAY)
     add_subdirectory(Source/RMG-Audio-Capture)
+    if (NOT WIN32)
+        add_subdirectory(Source/RMG-Video-Null)
+    endif()
 endif()
 add_subdirectory(Source/RMG-Input)
 add_subdirectory(Source/RMG-Input-GCA)
@@ -169,6 +172,11 @@ if (NETPLAY)
     install(TARGETS RMG-Audio-Capture
         DESTINATION ${PLUGIN_INSTALL_PATH}/Audio
     )
+    if (NOT WIN32)
+        install(TARGETS RMG-Video-Null
+            DESTINATION ${PLUGIN_INSTALL_PATH}/GFX
+        )
+    endif()
 endif()
 install(TARGETS RMG-Input RMG-Input-GCA
     DESTINATION ${PLUGIN_INSTALL_PATH}/Input
