@@ -75,6 +75,7 @@
 #include "device/r4300/new_dynarec/new_dynarec.h"
 #include "eventloop.h"
 #include "main.h"
+#include "save_source.h"
 #include "osal/files.h"
 #include "osal/preproc.h"
 #include "osd/osd.h"
@@ -2439,7 +2440,7 @@ static void copy_save_storage(void* storage, const struct storage_backend_interf
 
     if (storage != NULL && istorage != NULL && istorage->data != NULL && istorage->size != NULL)
         length = istorage->size(storage);
-    if (out == NULL || length > (size_t)*size) {
+    if (length == 0 || out == NULL || length > (size_t)*size) {
         *size = 0;
         return;
     }
@@ -2460,6 +2461,15 @@ m64p_error main_get_save_data(m64p_save_data* save)
         save->data[M64SAVEDATA_FLASHRAM], &save->size[M64SAVEDATA_FLASHRAM]);
     save->generation = l_save_generation;
     return M64ERR_SUCCESS;
+}
+
+int main_get_save_source(void)
+{
+    return main_resolve_save_source(
+        ROM_SETTINGS.savetype,
+        l_save_sandbox,
+        l_save_sandbox_size,
+        ConfigGetParamBool(g_CoreConfig, "DisableSaveFileLoading"));
 }
 
 int main_save_sandbox_active(void)
@@ -2965,6 +2975,16 @@ m64p_error main_run(void)
     }
 
     rdram_size = (disable_extra_mem == 0) ? 0x800000 : 0x400000;
+    g_gfx_rdram_size = (unsigned int)rdram_size;
+    if (g_rom_extra_ram != 0)
+    {
+        if (rdram_size != RDRAM_MAX_SIZE || !mem_base_has_extra_rdram(g_mem_base))
+        {
+            DebugMessage(M64MSG_ERROR, "Can't add RAM past 8 MB: the expansion pak is off, or there isn't enough memory");
+            return M64ERR_INCOMPATIBLE;
+        }
+        rdram_size += g_rom_extra_ram;
+    }
 
     cheat_add_hacks(&g_cheat_ctx, ROM_PARAMS.cheats);
 
@@ -3290,6 +3310,9 @@ m64p_error main_run(void)
     emulation_diagnostic_open();
     run_device(&g_dev);
     emulation_diagnostic_close();
+    /* The RSP can read past 8 MB without it too: the next game has to find zeros. */
+    if (g_dev.rdram.dram_size > RDRAM_MAX_SIZE)
+        memset((uint8_t*)g_dev.rdram.dram + RDRAM_MAX_SIZE, 0, g_dev.rdram.dram_size - RDRAM_MAX_SIZE);
     rmgk_pacing_trace_flush();
 
     /* now begin to shut down */
@@ -3460,4 +3483,11 @@ m64p_error close_pif(void)
 {
     g_start_address = UINT32_C(0xa4000040);
     return M64ERR_SUCCESS;
+}
+
+uint32_t main_get_rdram_size(void)
+{
+    if (!g_EmulatorRunning || g_dev.rdram.dram == NULL)
+        return 0;
+    return (uint32_t)g_dev.rdram.dram_size;
 }

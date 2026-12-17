@@ -22,13 +22,16 @@
 
 #define CORE_INTERNAL
 #include "rmgk_gekko.hpp"
+#include "rmgk_gekko_limits.hpp"
 
 #include "Callback.hpp"
 #include "Directories.hpp"
 #include "Error.hpp"
+#include "GameOptions.hpp"
 #include "Library.hpp"
 #include "NetplaySave.hpp"
 #include "Plugins.hpp"
+#include "Replay/ReplaySession.hpp"
 #include "Settings.hpp"
 #ifdef NETPLAY
 #include "LobbyIce.hpp"
@@ -76,12 +79,12 @@ namespace
 // one for run-ahead). A state at most: RDRAM (8 MiB), the rest of the machine
 // (~16 KiB), SRAM (32 KiB), EEPROM (2 KiB) and FlashRAM (128 KiB), about
 // 8.2 MiB; a delta state (see CoreRollbackStartDeltaSaves) is that without
-// RDRAM. A state that doesn't fit fails its save, which ends the session.
+// RDRAM. Both grow by the extra RAM the match's game options use, if any. A
+// state that doesn't fit fails its save, which ends the session.
 constexpr unsigned int kGekkoFullStateCapacity = 9u * 1024u * 1024u;
 constexpr unsigned int kGekkoDeltaStateCapacity = 256u * 1024u;
-// The largest prediction window a session can have. GekkoNet keeps window + 2
-// states, so a load goes back at most window + 1 frames before its newest save.
-constexpr int kGekkoMaxPredictionWindow = 10;
+// kGekkoMaxPredictionWindow is declared in rmgk_gekko_limits.hpp so rollback
+// replay checkpointing can statically verify its ring covers the full window.
 constexpr int kGekkoMaxLoggedFrames = 600;
 constexpr int kGekkoWaitSleepUs = 100;
 // Lobby matches leave player drops to the lobby (MATCH_PEER_LEFT). GekkoNet's
@@ -1445,7 +1448,8 @@ void rmgk_pacing_trace_end_frame(
 // record written for F has index recordingFrameCount()-1, so the tail must begin at
 // that index + 1. Keeping this explicit prevents the original one-frame input shift.
 constexpr int kKeyframeNextInputOffset = 1;
-// Room for a full state: about 16.2 MiB with every kind of cartridge save.
+// Room for a full state: about 16.2 MiB with every kind of cartridge save, and
+// the match's extra RAM on top.
 constexpr size_t kKeyframeCapacity = 17u * 1024u * 1024u;
 std::atomic<bool> g_GekkoKeyframeRequested{false};
 bool g_GekkoKeyframePending = false;
@@ -2103,7 +2107,8 @@ void configure_gekko_state_storage(GekkoConfig& config)
         fullReason = "RDRAM writes can't be tracked on this machine";
     }
     g_GekkoDeltaSaves = fullReason.empty();
-    g_GekkoStateCapacity = g_GekkoDeltaSaves ? kGekkoDeltaStateCapacity : kGekkoFullStateCapacity;
+    g_GekkoStateCapacity = (g_GekkoDeltaSaves ? kGekkoDeltaStateCapacity : kGekkoFullStateCapacity) +
+        CoreGetNetplayExtraRam();
     config.state_size = g_GekkoStateCapacity;
     std::ostringstream stream;
     stream << "state_storage delta=" << (g_GekkoDeltaSaves ? 1 : 0) << " capacity=" << g_GekkoStateCapacity;
@@ -2316,11 +2321,12 @@ bool save_gekko_state(const PendingGekkoSave& save)
     if (captureKeyframe && save.frame >= 0)
     {
         std::vector<unsigned char>& keyframe = g_GekkoKeyframePendingBuf;
-        if (keyframe.capacity() < kKeyframeCapacity)
+        const size_t keyframeCapacity = kKeyframeCapacity + CoreGetNetplayExtraRam();
+        if (keyframe.capacity() < keyframeCapacity)
         {
             // what it holds is an old keyframe's bytes at most: don't copy them over
             keyframe.clear();
-            keyframe.reserve(kKeyframeCapacity);
+            keyframe.reserve(keyframeCapacity);
         }
         keyframe.resize(keyframe.capacity());
         CoreRollbackState fullState{};
@@ -2408,6 +2414,7 @@ bool load_gekko_state(const GekkoGameEvent* event)
         write_gekko_log(stream.str());
         return false;
     }
+    rmgk::replay::OnRollbackLoadFast(event->data.load.frame);
     g_GekkoLastLoadStateUs = timingEnabled
         ? std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - beginTime).count()
@@ -3836,6 +3843,7 @@ bool start_next_session(const std::vector<LobbyRemotePeer>& remotes, int epoch)
     g_GekkoMaxObservedFrame = -1;
     // The new session's frame numbers start over too.
     CoreNetplaySaveTrackReset();
+    rmgk::replay::OnRollbackSessionReset(true);
     if (g_GekkoKeyframePending)
     {
         // A snapshot with no replay frame left to confirm it against; take a
@@ -3925,6 +3933,10 @@ bool run_held_events(GekkoGameEvent** events, int count)
             {
                 write_gekko_log("cut_resim result=fail");
                 return false;
+            }
+            if (rmgk::replay::IsReplayArmed() && !event->data.adv.running_ahead)
+            {
+                rmgk::replay::OnRollbackFrameFast(event->data.adv.frame);
             }
             g_GekkoHasLatchedInput = false;
             break;
@@ -4144,6 +4156,7 @@ int run_join_hold()
         CoreSetError("Couldn't load the game state from the host. Your ROM or RMG-K version may differ from theirs.");
         return 0;
     }
+    rmgk::replay::MarkLoadedFromState();
     {
         std::ostringstream stream;
         stream << "joiner loaded state len=" << state.size();
@@ -4573,6 +4586,11 @@ int rollback_execute_begin_frame(void* userData)
                         write_gekko_log("advance_frame result=fail reason=run_frame");
                         return 0;
                     }
+                    if (rmgk::replay::IsReplayArmed() &&
+                        event->data.adv.rolling_back && !event->data.adv.running_ahead)
+                    {
+                        rmgk::replay::OnRollbackFrameFast(event->data.adv.frame);
+                    }
                     g_GekkoLastRunFrameUs = timingEnabled
                         ? std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - runFrameBeginTime).count()
@@ -4828,7 +4846,14 @@ int rollback_execute_end_frame(void* userData)
     }
     if (g_GekkoSession != nullptr)
     {
-        CoreNetplaySaveTrackEndFrame(gekko_confirmed_frame(g_GekkoSession));
+        const int confirmedFrame = gekko_confirmed_frame(g_GekkoSession);
+        CoreNetplaySaveTrackEndFrame(confirmedFrame);
+        if (rmgk::replay::IsReplayArmed() &&
+            g_GekkoHasLatchedInput && g_GekkoLatchedFrame >= 0 && !g_GekkoLatchedRunningAhead)
+        {
+            rmgk::replay::OnRollbackFrameFast(g_GekkoLatchedFrame);
+        }
+        rmgk::replay::OnRollbackConfirmedFast(confirmedFrame);
     }
     user_save_check_confirmed();
     const auto pendingSaveUs = timingEnabled
@@ -4982,6 +5007,7 @@ CORE_EXPORT bool rmgk_gekko::start_p2p_session(const char* gameName, int players
     g_GekkoLatchedFrame = -1;
     g_GekkoLatchedRunningAhead = false;
     g_GekkoFrameInputBuffer.clear();
+    rmgk::replay::OnRollbackSessionReset(false);
     g_GekkoMaxObservedFrame = -1;
     g_GekkoPendingSaves.clear();
 
@@ -5428,6 +5454,7 @@ CORE_EXPORT bool rmgk_gekko::start_local_session(const char* gameName, int playe
     g_GekkoLatchedFrame = -1;
     g_GekkoLatchedRunningAhead = false;
     g_GekkoFrameInputBuffer.clear();
+    rmgk::replay::OnRollbackSessionReset(false);
     g_GekkoMaxObservedFrame = -1;
     g_GekkoPendingSaves.clear();
 
@@ -5574,6 +5601,7 @@ CORE_EXPORT void rmgk_gekko::close_session()
     }
 #endif
     g_GekkoFrameInputBuffer.clear();
+    rmgk::replay::OnRollbackSessionReset(false);
     g_GekkoMaxObservedFrame = -1;
     g_GekkoExecuting.store(false, std::memory_order_relaxed);
     g_GekkoPendingSaves.clear();
@@ -6250,12 +6278,22 @@ CORE_EXPORT bool rmgk_gekko::execute()
     callbacks.visible_frame_complete = rollback_visible_frame_complete;
     callbacks.pacing_trace_enabled =
         g_RmgkPacingTraceEnabled ? 1 : 0;
+    rmgk::replay::OnRollbackSessionStart();
     g_GekkoExecuting.store(true, std::memory_order_relaxed);
     bool result = CoreRollbackExecute(callbacks);
     g_GekkoExecuting.store(false, std::memory_order_relaxed);
     rmgk_pacing_trace_flush();
     g_RollbackPresentPacerInitialized = false;
     return result;
+#endif
+}
+
+CORE_EXPORT bool rmgk_gekko::is_executing()
+{
+#ifdef RMGK_HAVE_GEKKONET
+    return g_GekkoExecuting.load(std::memory_order_relaxed);
+#else
+    return false;
 #endif
 }
 

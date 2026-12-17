@@ -115,6 +115,9 @@ class SettingsDialog : public QDialog, private Ui::SettingsDialog
     // Netplay > Replays: the folder's size and what the limit holds, under
     // the limit. The folder is measured off the UI thread.
     QLabel* replayFolderUsage = nullptr;
+    // Netplay > Match recordings (rmgr); only built in netplay builds
+    QCheckBox* rmgrFeatureCheckBox = nullptr;
+    QCheckBox* rmgrOfflineMatchesCheckBox = nullptr;
     QString replayFolderMeasured;    // the folder measured last
     int replayFolderMeasurement = 0; // counts measurements: only the latest is shown
     qint64 replayFolderSize = -1;    // -1 until the first one is in
@@ -184,12 +187,13 @@ class SettingsDialog : public QDialog, private Ui::SettingsDialog
 
 #ifdef _WIN32
     void populateExclusiveFullscreenModes(void);
-    void setExclusiveFullscreenControlsEnabled(bool enabled);
 #endif
     void setIconsForEmulationInfoText(void);
     void hideEmulationInfoText(void);
     void updateKailleraRecordingCapControls(void);
     void updateOSDSettingsEnabledState(void);
+    void setupOsdFontRow(QLabel *label, QComboBox *fonts, QPushButton *chooseButton, QPushButton *defaultButton,
+                         const QStringList& families);
 
     void chooseDirectory(QLineEdit *, QString caption);
     void chooseFile(QLineEdit *, QString caption, QString filter = "", QStringList md5List = {});
