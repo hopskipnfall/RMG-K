@@ -21,12 +21,15 @@
 #include "Cheats.hpp"
 #include "NetplaySave.hpp"
 #include "GameOptions.hpp"
+#include "GameFixes.hpp"
 #include "Error.hpp"
 #include "File.hpp"
 #include "Rom.hpp"
 #include "SpeedLimiter.hpp"
 #include "SpeedFactor.hpp"
 #include "Callback.hpp"
+#include "Directories.hpp"
+#include "Replay/ReplaySession.hpp"
 #include "rmgk_gekko.hpp"
 #ifdef RMGK_HAVE_P2P_TRANSPORT
 #include "n02_client.h"
@@ -39,6 +42,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
@@ -374,6 +378,17 @@ static void FrameCallback(unsigned int frameIndex)
     // This ensures we sync exactly once per frame regardless of PIF polling timing
     s_SyncedThisFrame = false;
 #endif
+
+    // Check armed first (single relaxed atomic load) before querying GekkoNet so
+    // disarmed sessions never touch rmgk_gekko::is_executing() on the per-frame path.
+    // During GekkoNet rollback execution, rmgk_gekko drives OnRollbackFrameFast() directly.
+    if (rmgk::replay::IsReplayArmed()) [[unlikely]]
+    {
+        if (!rmgk_gekko::is_executing())
+        {
+            rmgk::replay::OnFrameSlow();
+        }
+    }
     
     if (CoreGetScriptingHooks().onFrameUpdate) {
         // If the core exports debugger functions, sample the current PC once per frame.
@@ -537,6 +552,9 @@ static void playback_seek_step(void)
 // speed picked for the playback doesn't carry into the next session (the core
 // keeps it across ROMs). -1 = not playing back.
 static std::atomic<int> s_PlaybackSpeedRestore{-1};
+
+// See CoreSetReplayRecordingForSession().
+static std::atomic<bool> s_ReplayRecordingForSession{true};
 
 // Kaillera PIF sync callback (called from mupen64plus-core after netplay sync)
 static void KailleraPifSyncCallback(struct pif* pif)
@@ -930,6 +948,15 @@ CORE_EXPORT void CoreClearSpectateKeyframe(void)
     s_SpectateInputProbeCount = -1;
 }
 
+void CoreOnStateLoadComplete(bool succeeded)
+{
+    // Every state load replaces the cartridge's save memory with the state's copy.
+    if (succeeded)
+    {
+        rmgk::replay::MarkLoadedFromState();
+    }
+}
+
 //
 // Local Functions
 //
@@ -1146,6 +1173,8 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
     // This PC's smooth camera setting (drawing only, never synced): on or
     // off for this ROM, decided before the match's game options patch it.
     CoreApplyCameraSmoothSetting(true);
+    // and its Smash 64 volumes (what it plays only)
+    CoreApplySmashVolumeSettings(true);
 
     if (netplay)
     { // netplay cheats
@@ -1221,11 +1250,19 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
         CoreNetplaySaveData replaySave;
         CoreNetplayGameOptions replayOptions;
         CoreNetplayRomSettings replayRomSettings;
+        CoreRomSettings replayRom;
         const std::string recorded = n02::playbackSaveData();
         const std::string recordedOptions = n02::playbackGameOptions();
         const std::string recordedRomSettings = n02::playbackRomSettings();
+        const std::string recordedFixes = n02::playbackGameFixes();
+        uint32_t replayFixes = 0;
+        // The replay names its game options by id: this client's pack makes
+        // their patches, for this ROM.
         if ((!recorded.empty() && !CoreDeserializeNetplaySaveData(recorded, replaySave)) ||
-            (!recordedOptions.empty() && !CoreDeserializeNetplayGameOptions(recordedOptions, replayOptions)) ||
+            (!recordedFixes.empty() && !CoreDeserializeNetplayGameFixes(recordedFixes, replayFixes, true)) ||
+            (!recordedOptions.empty() && !CoreDeserializeNetplayGameOptions(recordedOptions, replayOptions, true)) ||
+            (!replayOptions.IsEmpty() && (!CoreGetCurrentRomSettings(replayRom) ||
+                                          !CoreResolveNetplayGameOptions(replayRom.MD5, replayOptions, true))) ||
             (!recordedRomSettings.empty() && !CoreDeserializeNetplayRomSettings(recordedRomSettings, replayRomSettings)))
         {
             CoreClearCheats();
@@ -1236,6 +1273,9 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
         }
         CoreSetNetplaySaveData(replaySave);
         CoreSetNetplayGameOptions(replayOptions);
+        // and its game fixes: none in a file from before them, or from a
+        // match that was played without them
+        CoreSetNetplayGameFixes(replayFixes);
         // A file that doesn't say which ROM settings its match ran on is from
         // a Kaillera server game or an older build, where each PC ran on its
         // own, so it replays on this PC's own as it always has.
@@ -1291,6 +1331,10 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
         CoreCloseRom();
         return false;
     }
+
+    // Then the game fixes: offline the ones this PC has on, in a lobby match
+    // or its replay the ones that match was played with, else none.
+    CoreApplyGameFixes(!netplay, gameOptionsSession);
 
 #ifdef NETPLAY
 
@@ -1540,6 +1584,42 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
         // lookup left behind.
         CoreSetError("");
         s_EmulationStartError.clear();
+        // Spectating a live match and playing back a .krec both run through the
+        // Kaillera playback mode; neither records, just like krec recording.
+#ifdef NETPLAY
+        const bool viewingRecording = address == "KAILLERA" && CoreIsKailleraPlaybackMode();
+#else
+        const bool viewingRecording = false;
+#endif
+        // Netplay rooms have their own toggle; everything else follows the
+        // offline setting.
+        const bool replayWanted = syncedNetplay
+            ? s_ReplayRecordingForSession.load()
+            : CoreSettingsGetBoolValue(SettingsID::Replay_RecordOfflineMatches);
+        bool recordReplay = rmgk::replay::ShouldRecordSession(
+            CoreSettingsGetBoolValue(SettingsID::Replay_MatchRecordingEnabled), replayWanted, viewingRecording);
+        std::filesystem::path replayDirectory;
+        if (recordReplay)
+        {
+            // Absolute, so the background writer never depends on the working directory.
+            std::error_code replayDirError;
+            replayDirectory = std::filesystem::absolute(CoreGetDefaultReplayDirectory(), replayDirError);
+            if (!replayDirError)
+            {
+                std::filesystem::create_directories(replayDirectory, replayDirError);
+            }
+            if (replayDirError)
+            {
+                CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+                    "Replay: cannot use the replay folder, recording is off for this session: " +
+                    replayDirError.message());
+                recordReplay = false;
+                replayDirectory.clear();
+            }
+        }
+        // Only synced Kaillera and online rollback sessions carry player names.
+        const bool replayNetplaySession = syncedNetplay;
+        rmgk::replay::OnEmulationStart(recordReplay, std::move(replayDirectory), replayNetplaySession);
 
         if (rollbackExecute)
         {
@@ -1608,6 +1688,8 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
         }
     }
 #endif // NETPLAY
+
+    rmgk::replay::OnEmulationStop();
 
     CoreClearCheats();
     CoreDetachPlugins();
@@ -1847,6 +1929,8 @@ CORE_EXPORT bool CoreResetEmulation(bool hard)
         return false;
     }
 
+    CoreSmashVolumesReset();
+
     ret = m64p::Core.DoCommand(M64CMD_RESET, hard, nullptr);
     if (ret != M64ERR_SUCCESS)
     {
@@ -1920,4 +2004,9 @@ CORE_EXPORT bool CoreAreOnPCHooksSupported(void)
     // JIT/dynarec (2+) doesn't support per-instruction callbacks
     int cpuEmulator = CoreSettingsGetIntValue(SettingsID::Core_CPU_Emulator);
     return cpuEmulator < 2;
+}
+
+CORE_EXPORT void CoreSetReplayRecordingForSession(bool enabled)
+{
+    s_ReplayRecordingForSession.store(enabled);
 }

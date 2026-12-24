@@ -774,6 +774,7 @@ KailleraP2PDialog::KailleraP2PDialog(bool isHost, const QString& gameName,
 
 KailleraP2PDialog::~KailleraP2PDialog()
 {
+    CoreSetReplayRecordingForSession(true);
     cleanupSessionForClose();
 }
 
@@ -830,7 +831,7 @@ void KailleraP2PDialog::setupUI()
     m_btnCopyConnectCode->setIconSize(QSize(16, 16));
     m_btnCopyConnectCode->setFixedSize(30, 30);
     m_btnCopyConnectCode->setCursor(Qt::PointingHandCursor);
-    m_btnCopyConnectCode->setToolTip("Copy connect code");
+    m_btnCopyConnectCode->setAccessibleName("Copy connect code");
     m_btnCopyConnectCode->setVisible(m_isHost);
     m_btnCopyConnectCode->setEnabled(false);
     connect(m_btnCopyConnectCode, &QPushButton::clicked, this, &KailleraP2PDialog::onCopyConnectCode);
@@ -915,7 +916,7 @@ void KailleraP2PDialog::setupUI()
     m_btnChat = new QPushButton(chatComposer);
     m_btnChat->setObjectName("KailleraChatComposerSendButton");
     m_btnChat->setProperty("kind", "ghost");
-    m_btnChat->setToolTip("Send message");
+    m_btnChat->setAccessibleName("Send message");
     m_btnChat->setText("");
     m_btnChat->setIcon(themedP2PIcon("play-line"));
     m_btnChat->setIconSize(QSize(24, 24));
@@ -1016,7 +1017,8 @@ void KailleraP2PDialog::setupUI()
     m_btnKickPeer->setObjectName("KailleraPlayerKickButton");
     m_btnKickPeer->setProperty("kind", "danger");
     m_btnKickPeer->setCursor(Qt::PointingHandCursor);
-    m_btnKickPeer->setToolTip("Kick opponent from the lobby");
+    m_btnKickPeer->setToolTip("Kick opponent");
+    m_btnKickPeer->setAccessibleName("Kick opponent");
     QSizePolicy kickButtonPolicy = m_btnKickPeer->sizePolicy();
     kickButtonPolicy.setRetainSizeWhenHidden(true);
     m_btnKickPeer->setSizePolicy(kickButtonPolicy);
@@ -1066,12 +1068,10 @@ void KailleraP2PDialog::setupUI()
         m_standardLayerButton->setObjectName("KailleraP2PLayerLeftButton");
         m_standardLayerButton->setCheckable(true);
         m_standardLayerButton->setAutoExclusive(true);
-        m_standardLayerButton->setToolTip("Use the standard Kaillera game layer");
         m_rollbackLayerButton = new QPushButton("Rollback", layerToggle);
         m_rollbackLayerButton->setObjectName("KailleraP2PLayerRightButton");
         m_rollbackLayerButton->setCheckable(true);
         m_rollbackLayerButton->setAutoExclusive(true);
-        m_rollbackLayerButton->setToolTip("Use the rollback game layer");
         layerToggleLayout->addWidget(m_standardLayerButton);
         layerToggleLayout->addWidget(m_rollbackLayerButton);
 
@@ -1146,11 +1146,7 @@ void KailleraP2PDialog::setupUI()
     });
     fdlyLayout->addWidget(m_customFrameDelayCombo);
     fdlyLayout->addWidget(makeP2PInfoIcon(m_frameDelayRow,
-        "Input delay: frames your inputs are buffered before they take effect.\n\n"
-        "Higher delay smooths online play — the netcode has more slack, so fewer\n"
-        "corrections/rollbacks — at the cost of slightly less responsive controls.\n"
-        "Lower delay feels snappier but reacts worse to a jittery connection.\n\n"
-        "Leave it automatic to track your ping, or pick a fixed amount."));
+        "How many frames your inputs are held before they take effect."));
     fdlyLayout->addStretch();
     hostLayout->addWidget(m_frameDelayRow);
 
@@ -1185,11 +1181,8 @@ void KailleraP2PDialog::setupUI()
     });
     predictionLayout->addWidget(m_predictionWindowCombo);
     predictionLayout->addWidget(makeP2PInfoIcon(m_hostGroup,
-        "Prediction window: how many frames the netcode guesses the remote player's\n"
-        "input before it has to stall and wait for real input to arrive.\n\n"
-        "Higher tolerates more network jitter without freezing, but a wrong guess\n"
-        "means a larger rollback (a bigger on-screen correction). Default adapts to\n"
-        "the connection."));
+        "How many frames it may guess ahead.\n"
+        "Higher rides out more jitter, but corrections are bigger."));
     predictionLayout->addStretch();
     hostLayout->addLayout(predictionLayout);
 
@@ -1230,6 +1223,14 @@ void KailleraP2PDialog::setupUI()
         n02_kaillera_recording_enabled = checked;
     });
     hostLayout->addWidget(m_recordCheck);
+
+    m_rmgrRecordCheck = new QCheckBox("Record match replays", m_hostGroup);
+    m_rmgrRecordCheck->setChecked(true);
+    m_rmgrRecordCheck->setVisible(CoreSettingsGetBoolValue(SettingsID::Replay_MatchRecordingEnabled));
+    connect(m_rmgrRecordCheck, &QCheckBox::toggled, this, [](bool checked) {
+        CoreSetReplayRecordingForSession(checked);
+    });
+    hostLayout->addWidget(m_rmgrRecordCheck);
 
     const int formLabelWidth = std::max(
         m_frameDelayLabel->sizeHint().width(),
@@ -1312,7 +1313,7 @@ void KailleraP2PDialog::setupUI()
         }
 
         m_btnCopyConnectCode->setIcon(themedP2PIcon("copy-line"));
-        m_btnCopyConnectCode->setToolTip("Copy connect code");
+        m_btnCopyConnectCode->setToolTip(QString());
     });
 }
 
@@ -2421,6 +2422,10 @@ void KailleraP2PDialog::applyGameLayerUI()
     // changing it mid-game has no effect until the next session, so lock the
     // row down for the duration of an active game.
     const bool inGame = (rollback && m_rollbackGameActive) || n02::isGameRunning();
+
+    // Likewise the .rmgr choice is read when the game starts.
+    if (m_rmgrRecordCheck != nullptr)
+        m_rmgrRecordCheck->setEnabled(!inGame);
 
     if (m_frameDelayRow != nullptr)
     {

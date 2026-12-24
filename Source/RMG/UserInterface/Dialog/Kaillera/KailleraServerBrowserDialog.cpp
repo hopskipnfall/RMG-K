@@ -550,6 +550,7 @@ KailleraServerBrowserDialog::KailleraServerBrowserDialog(const QString& serverNa
 
 KailleraServerBrowserDialog::~KailleraServerBrowserDialog()
 {
+    CoreSetReplayRecordingForSession(true);
     if (m_statsTimer)
     {
         m_statsTimer->stop();
@@ -637,7 +638,6 @@ void KailleraServerBrowserDialog::setupUI()
     leaveServerButton->setIcon(themedLineIcon("door-open-line"));
     leaveServerButton->setIconSize(QSize(14, 14));
     configureServerHeaderActionMetrics(leaveServerButton);
-    leaveServerButton->setToolTip("Disconnect from the server and return to the server list");
     leaveServerButton->setAutoDefault(false);
     leaveServerButton->setDefault(false);
     connect(leaveServerButton, &QPushButton::clicked, this, [this]() { reject(); });
@@ -671,7 +671,7 @@ void KailleraServerBrowserDialog::setupUI()
     m_btnSendLobby = new QPushButton(lobbyComposer);
     m_btnSendLobby->setObjectName("KailleraChatComposerSendButton");
     m_btnSendLobby->setProperty("kind", "ghost");
-    m_btnSendLobby->setToolTip("Send lobby chat message");
+    m_btnSendLobby->setAccessibleName("Send lobby chat message");
     m_btnSendLobby->setText("");
     m_btnSendLobby->setIcon(themedLineIcon("play-line"));
     m_btnSendLobby->setIconSize(QSize(13, 13));
@@ -943,7 +943,7 @@ QWidget* KailleraServerBrowserDialog::createGameRoomWidget()
     m_btnSwapChat->setProperty("kind", "secondary");
     m_btnSwapChat->setIcon(themedLineIcon("swap-line"));
     configureServerTinyButtonMetrics(m_btnSwapChat);
-    m_btnSwapChat->setToolTip("Show open lobbies");
+    m_btnSwapChat->setAccessibleName("Show open lobbies");
     m_btnSwapChat->setAutoDefault(false);
     m_btnSwapChat->setDefault(false);
     connect(m_btnSwapChat, &QPushButton::clicked, this, &KailleraServerBrowserDialog::onCreateOrSwap);
@@ -983,7 +983,7 @@ QWidget* KailleraServerBrowserDialog::createGameRoomWidget()
     m_btnSendGame = new QPushButton(gameComposer);
     m_btnSendGame->setObjectName("KailleraChatComposerSendButton");
     m_btnSendGame->setProperty("kind", "ghost");
-    m_btnSendGame->setToolTip("Send game chat message");
+    m_btnSendGame->setAccessibleName("Send game chat message");
     m_btnSendGame->setText("");
     m_btnSendGame->setIcon(themedLineIcon("play-line"));
     m_btnSendGame->setIconSize(QSize(13, 13));
@@ -1201,6 +1201,14 @@ QWidget* KailleraServerBrowserDialog::createGameRoomWidget()
     m_recordCheck = new QCheckBox("Record game", rightWidget);
     rightVBox->addWidget(m_recordCheck);
 
+    m_rmgrRecordCheck = new QCheckBox("Record match replays", rightWidget);
+    m_rmgrRecordCheck->setChecked(true);
+    m_rmgrRecordCheck->setVisible(CoreSettingsGetBoolValue(SettingsID::Replay_MatchRecordingEnabled));
+    connect(m_rmgrRecordCheck, &QCheckBox::toggled, this, [](bool checked) {
+        CoreSetReplayRecordingForSession(checked);
+    });
+    rightVBox->addWidget(m_rmgrRecordCheck);
+
     m_fpsLabel = new QLabel("<span style='color:" + LobbyTheme::tokens().muted.name() + ";'>Rate</span> <span style='font-weight:600;'>0 fps / 0 pps</span>", rightWidget);
     m_fpsLabel->setObjectName("KailleraStatValue");
     m_fpsLabel->setTextFormat(Qt::RichText);
@@ -1362,11 +1370,21 @@ void KailleraServerBrowserDialog::switchToGameRoom()
 
 void KailleraServerBrowserDialog::showBottomGameList()
 {
+    CoreSetReplayRecordingForSession(true);
     m_bottomStack->setCurrentIndex(0);
 }
 
 void KailleraServerBrowserDialog::showBottomGameRoom()
 {
+    // Each room starts with .rmgr recording on, and the box follows the
+    // current setting.
+    {
+        const QSignalBlocker blocker(m_rmgrRecordCheck);
+        m_rmgrRecordCheck->setChecked(true);
+        m_rmgrRecordCheck->setVisible(CoreSettingsGetBoolValue(SettingsID::Replay_MatchRecordingEnabled));
+        m_rmgrRecordCheck->setEnabled(true);
+    }
+    CoreSetReplayRecordingForSession(true);
     m_bottomStack->setCurrentIndex(1);
 }
 
@@ -1380,7 +1398,7 @@ void KailleraServerBrowserDialog::setRoomChatSwapView(bool showLobbies)
     if (m_btnSwapChat != nullptr)
     {
         m_btnSwapChat->setText(showLobbies ? "Show chat" : "Show lobbies");
-        m_btnSwapChat->setToolTip(showLobbies ? "Show lobby chat" : "Show open lobbies");
+        m_btnSwapChat->setAccessibleName(showLobbies ? "Show lobby chat" : "Show open lobbies");
     }
     if (showLobbies)
     {
@@ -1698,13 +1716,10 @@ void KailleraServerBrowserDialog::refreshPlayerCards()
         auto* portBadge = new QLabel(QString::number(row + 1), card);
         portBadge->setFixedSize(22, 22);
         portBadge->setAlignment(Qt::AlignCenter);
-        // the number in whichever of near-black or white reads on the port's color
-        const QColor badgeInk = portColor.lightness() > 150 ? QColor(26, 26, 26) : QColor(Qt::white);
         portBadge->setStyleSheet(QString(
-            "QLabel { border-radius: %2px; background-color: %1; color: %3; font-weight: 700; }")
+            "QLabel { border-radius: %2px; background-color: %1; color: white; font-weight: 700; }")
             .arg(portColor.name())
-            .arg(11)
-            .arg(badgeInk.name()));
+            .arg(11));
 
         auto* textColumn = new QVBoxLayout();
         textColumn->setContentsMargins(0, 0, 0, 0);
@@ -2485,6 +2500,9 @@ void KailleraServerBrowserDialog::onGameStarted(QString game, int player, int nu
         playerNames[i] = recording_player_names[i];
     }
     OnScreenDisplaySetKailleraPortLabels(numPlayers, playerNames);
+
+    // The .rmgr choice is read when the game starts.
+    m_rmgrRecordCheck->setEnabled(false);
 }
 
 void KailleraServerBrowserDialog::onGameEnded()
@@ -2492,6 +2510,7 @@ void KailleraServerBrowserDialog::onGameEnded()
     // Guard: kaillera_end_game_callback() can fire multiple times
     // (once from kaillera_game_drop(), again from server echo GAMRDROP,
     // and possibly again from GAMESHUT). Only act on the first.
+    m_rmgrRecordCheck->setEnabled(true);
     if (!CoreHasInitKaillera())
         return;
 

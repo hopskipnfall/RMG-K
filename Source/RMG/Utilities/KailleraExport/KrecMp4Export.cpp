@@ -15,7 +15,9 @@
 #include <QTemporaryDir>
 
 #include <RMG-Core/Directories.hpp>
+#include <RMG-Core/Error.hpp>
 #include <RMG-Core/GameOptions.hpp>
+#include <RMG-Core/GameFixes.hpp>
 #include <RMG-Core/NetplaySave.hpp>
 #include <RMG-Core/RomSettings.hpp>
 #include <RMG-Core/Settings.hpp>
@@ -413,26 +415,29 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
         }
     }
 
-    // And with the game options it was played with.
+    // And with the game options it was played with: by id, made from this
+    // client's pack for this ROM.
     {
         CoreNetplayGameOptions gameOptions;
-        if (!krecData.gameOptions.empty() &&
-            !CoreDeserializeNetplayGameOptions(krecData.gameOptions, gameOptions))
+        std::string romMd5;
+        if ((!krecData.gameOptions.empty() &&
+             !CoreDeserializeNetplayGameOptions(krecData.gameOptions, gameOptions, true)) ||
+            (!gameOptions.IsEmpty() &&
+             (!emulator.romMd5(romMd5) || !CoreResolveNetplayGameOptions(romMd5, gameOptions, true))))
         {
+            const std::string error = !gameOptions.IsEmpty() && romMd5.empty()
+                ? "Failed to read the ROM's MD5 for the replay's game options" : CoreGetError();
             shutdownGuard();
             if (errorMessage != nullptr)
             {
-                *errorMessage = "The replay's game options are damaged";
+                *errorMessage = error;
             }
             return false;
         }
-        std::vector<std::pair<uint32_t, std::vector<uint8_t>>> patches;
+        std::vector<CoreGameOptionPatch> patches;
         for (const CoreNetplayGameOption& option : gameOptions.Options)
         {
-            for (const CoreGameOptionPatch& patch : option.Patches)
-            {
-                patches.emplace_back(patch.Offset, patch.Bytes);
-            }
+            patches.insert(patches.end(), option.Patches.begin(), option.Patches.end());
         }
         if (!emulator.patchRom(patches))
         {
@@ -442,6 +447,38 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
                 *errorMessage = "The replay's game options don't fit this ROM";
             }
             return false;
+        }
+        if (!emulator.setExtraRam(gameOptions.ExtraRam))
+        {
+            shutdownGuard();
+            if (errorMessage != nullptr)
+            {
+                *errorMessage = "Failed to set the replay's extra RAM";
+            }
+            return false;
+        }
+    }
+
+    // Then its game fixes, as CoreApplyGameFixes does: each where this ROM
+    // still has the code it fixes.
+    {
+        uint32_t gameFixes = 0;
+        if (!krecData.gameFixes.empty() && !CoreDeserializeNetplayGameFixes(krecData.gameFixes, gameFixes, true))
+        {
+            const std::string error = CoreGetError();
+            shutdownGuard();
+            if (errorMessage != nullptr)
+            {
+                *errorMessage = error;
+            }
+            return false;
+        }
+        if (gameFixes != 0)
+        {
+            for (const CoreGameFix& fix : CoreFindGameFixes(options.romPath, gameFixes))
+            {
+                emulator.patchRom(fix.Patches);
+            }
         }
     }
 
