@@ -42,7 +42,7 @@ REC_INPUT = 0x12
 REC_CHAT = 0x08
 REC_DROP = 0x14
 REC_ROM_SETTINGS = 0x18
-REC_CHEATS = 0x19
+REC_CHEATS = 0x40  # 0x19 in files converted before upstream gave that type to game fixes
 
 GOOD_NAMES = {
     "Nintendo All-Star! Dairantou Smash Brothers (J)": "Nintendo All-Star! Dairantou Smash Brothers (J) [!]",
@@ -119,7 +119,7 @@ def serialize_netplay_rom_settings(save_type, disable_extra_mem, transfer_pak,
 
 
 def record(rec_type, payload):
-    """A krec record with a u32 length: 0x18, 0x19."""
+    """A krec record with a u32 length: 0x18, 0x40."""
     return bytes([rec_type]) + struct.pack("<I", len(payload)) + payload
 
 

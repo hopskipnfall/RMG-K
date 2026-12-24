@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <cstddef>
+#include <cstring>
 #include <functional>
 #include <string>
 
@@ -89,10 +91,10 @@ constexpr unsigned char KREC_SAVE_DATA_RECORD = 0x16;
 void recordingSetSaveData(const std::string& saveData);
 
 // The game options the next lobby capture's match is played with (RMG-Core's
-// serialized "RMGKGOP1" section), or empty for none. recordingOpen() writes
-// them as a 0x17 record (u32 length + section) after the header and any 0x16
-// record, in the local file only: a live replay viewer gets them from the
-// match's manifest. Readers before game options stop at that record, which
+// serialized "RMGKGOP2" section: option ids, not patches), or empty for
+// none. recordingOpen() writes them as a 0x17 record (u32 length + section)
+// after the header and any 0x16 record, in the local file only: a live
+// replay viewer gets them from the match's manifest. Readers before game options stop at that record, which
 // beats replaying the match on the unpatched game.
 constexpr unsigned char KREC_GAME_OPTIONS_RECORD = 0x17;
 void recordingSetGameOptions(const std::string& gameOptions);
@@ -114,20 +116,38 @@ constexpr int KREC_HEADER_FLAGS_OFFSET = 131;
 constexpr unsigned char KREC_HEADER_FLAG_ROM_SETTINGS = 0x01;
 void recordingSetRomSettings(const std::string& romSettings);
 
+// The game fixes the next lobby capture's match is played with (RMG-Core's
+// serialized "RMGKFIX1" section), or empty for none. recordingOpen() writes
+// them as a 0x19 record (u32 length + section) after the header and any
+// 0x16, 0x17 and 0x18 records, in the local file only: a live replay viewer
+// gets them from the match's manifest. Readers before game fixes stop at that
+// record; a match without fixes gets none, so it reads as it always did.
+constexpr unsigned char KREC_GAME_FIXES_RECORD = 0x19;
+void recordingSetGameFixes(const std::string& gameFixes);
+
 // The cheats a lobby capture's match runs with (RMG-Core's
 // CoreSerializeNetplayCheats() bytes), or empty for none. When it has any,
 // recordingOpen() writes one KREC_CHEATS_RECORD before the first input, in the
 // local file only.
 //
-// A 0x19 record is u8 0x19, u32 length, then exactly those bytes. From the
+// A cheats record is u8 0x40, u32 length, then exactly those bytes. From the
 // record's position on (the input record that follows it is the first one it
 // applies to) exactly these cheats are on, replacing whatever was on before;
 // a payload serializing an empty list turns every cheat off. A file may hold
 // any number of them, anywhere between its input records and after any 0x16 to
-// 0x18 records. A file without one keeps whatever cheats its player started
+// 0x19 records. A file without one keeps whatever cheats its player started
 // the session with (none, for a replay). Readers before cheats stop at the
 // record, so they play a match that relied on its cheats without them.
-constexpr unsigned char KREC_CHEATS_RECORD = 0x19;
+//
+// Older files have them as 0x19, which upstream then gave to game fixes. The
+// payload's magic tells the two apart, so both kinds of file still play. 0x40
+// leaves the types after 0x19 for upstream.
+constexpr unsigned char KREC_CHEATS_RECORD = 0x40;
+inline bool krecIsCheatsRecord(unsigned char type, const char* payload, size_t length)
+{
+    return type == KREC_CHEATS_RECORD ||
+        (type == KREC_GAME_FIXES_RECORD && length >= 8 && std::memcmp(payload, "RMGKCHT1", 8) == 0);
+}
 void recordingSetCheats(const std::string& cheats);
 
 // Register a sink for replay bytes (header + every flushed record), independent
@@ -283,6 +303,10 @@ std::string playbackGameOptions();
 // stream, whose viewer gets them from the match's manifest.
 bool playbackKnowsRomSettings();
 std::string playbackRomSettings();
+
+// The game fixes a loaded .krec's match was played with (its 0x19 record),
+// empty when it had none. Empty for a stream too.
+std::string playbackGameFixes();
 
 // True while the playback is a live stream rather than a file.
 bool playbackIsStream();

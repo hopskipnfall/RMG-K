@@ -70,7 +70,7 @@ def split_krec(krec):
     header, i, recs = krec[:400], 400, []
     while i < len(krec):
         t = krec[i]
-        if t in (0x18, 0x19):
+        if t in (0x18, 0x40):
             n = struct.unpack_from("<I", krec, i + 1)[0]
             recs.append((t, krec[i + 5:i + 5 + n]))
             i += 5 + n
@@ -113,7 +113,7 @@ class SerializerTests(unittest.TestCase):
                 C.serialize_netplay_rom_settings(2, False, False, bad, 0x900)
 
     def test_record_framing(self):
-        self.assertEqual(C.record(0x19, b"ab"), b"\x19\x02\x00\x00\x00ab")
+        self.assertEqual(C.record(0x40, b"ab"), b"\x40\x02\x00\x00\x00ab")
 
 
 class DecoderTests(unittest.TestCase):
@@ -205,7 +205,7 @@ class ConvertTests(unittest.TestCase):
         krec, meta = self.convert(recs)
         _, out = split_krec(krec)
         types = [t for t, _ in out]
-        self.assertEqual(types, [0x18, 0x12, 0x12, 0x12, 0x12, 0x19, 0x12, 0x12, 0x12])
+        self.assertEqual(types, [0x18, 0x12, 0x12, 0x12, 0x12, 0x40, 0x12, 0x12, 0x12])
         self.assertEqual(out[5][1], C.serialize_netplay_cheats([("cheat 0", [(0x800A28F7, 0xFF)])]))
         self.assertEqual(meta["cheat_port"], 2)
         tl = meta["timeline"]
@@ -216,7 +216,7 @@ class ConvertTests(unittest.TestCase):
     def test_empty_list_with_nothing_on_is_not_written(self):
         krec, meta = self.convert([inp(block(), sync_block(0, 0, 0, 0x00FF0000)), inp(block(), block())])
         _, out = split_krec(krec)
-        self.assertNotIn(0x19, [t for t, _ in out])
+        self.assertNotIn(0x40, [t for t, _ in out])
         self.assertEqual(len(meta["timeline"]), 1)
         self.assertFalse(meta["timeline"][0]["applied"])
 
@@ -357,7 +357,7 @@ class SampleTests(unittest.TestCase):
         for t, p in recs:
             if t == 0x12:
                 seen += 1
-            elif t == 0x19:
+            elif t == 0x40:
                 positions.append((seen, p))
         self.assertEqual([s for s, _ in positions], [446])
         self.assertEqual(positions[0][1], C.serialize_netplay_cheats([("cheat 0", [

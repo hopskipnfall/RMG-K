@@ -233,6 +233,9 @@ static std::string playback_rom_settings;
 // The cheats the next lobby capture's match runs with (recordingSetCheats).
 static std::string recording_cheats;
 static bool playback_knows_rom_settings = false;
+// And the match's game fixes.
+static std::string recording_game_fixes;
+static std::string playback_game_fixes;
 
 // Local saving and live streaming are independent destinations for the same
 // replay bytes. A stream-only session never opens a file or creates a directory.
@@ -316,9 +319,15 @@ static void close_kaillera_recording() {
 // Emulation thread: write one port change as a 0x14 record (nick\0, then the
 // player number) to the stream and the local file.
 static void write_port_change(int slot, const char* name, bool joined) {
-    // A drop of the recording's own player ends playback in every reader.
-    if (slot < 1 || slot > 4 || (!joined && slot == recording_local_player))
+    if (slot < 1 || slot > 4)
         return;
+    // A drop of the recording's own port ends playback in every reader. After
+    // a port swap someone else may play there; their drop only clears its name.
+    if (!joined && slot == recording_local_player)
+    {
+        joined = true;
+        name = "";
+    }
     char nick[32] = {};
     if (name)
         strncpy(nick, name, sizeof(nick) - 1);
@@ -519,8 +528,9 @@ static void openRecordingFile(const char* appName, const char* game, int player,
         writeRecordingBytes(header, static_cast<int>(sizeof(header)));
 
         // The match's starting save, then its game options, then its host's
-        // ROM settings, file only (see recordingSetSaveData,
-        // recordingSetGameOptions and recordingSetRomSettings).
+        // ROM settings, then its game fixes, file only (see
+        // recordingSetSaveData, recordingSetGameOptions,
+        // recordingSetRomSettings and recordingSetGameFixes).
         if (lobbyCapture && recording_file.is_open()) {
             if (!recording_save_data.empty())
                 writeFileRecord(n02::KREC_SAVE_DATA_RECORD, recording_save_data);
@@ -528,6 +538,8 @@ static void openRecordingFile(const char* appName, const char* game, int player,
                 writeFileRecord(n02::KREC_GAME_OPTIONS_RECORD, recording_game_options);
             if (!recording_rom_settings.empty())
                 writeFileRecord(n02::KREC_ROM_SETTINGS_RECORD, recording_rom_settings);
+            if (!recording_game_fixes.empty())
+                writeFileRecord(n02::KREC_GAME_FIXES_RECORD, recording_game_fixes);
             // The cheats on from the first input (see recordingSetCheats).
             if (!recording_cheats.empty())
                 writeFileRecord(n02::KREC_CHEATS_RECORD, recording_cheats);
@@ -667,7 +679,7 @@ public:
     std::vector<PortEvent> portEvents;
     char headerNames[4][32] = {};
 
-    // 0x19 records by the number of input records before them: the cheats
+    // Cheats records by the number of input records before them: the cheats
     // that are on from that input record on.
     struct CheatEvent {
         int frame;
@@ -748,7 +760,7 @@ constexpr size_t MAX_STREAM_BYTES = 64u * 1024 * 1024;
 // terminator included. Recorders write far shorter ones.
 constexpr size_t MAX_RECORD_NICK_BYTES = 100;
 constexpr size_t MAX_RECORD_CHAT_BYTES = 500;
-// The most a cheats record (0x19) may hold; a real list is a few KB.
+// The most a cheats or game fixes record may hold; a real list is a few KB.
 constexpr size_t MAX_RECORD_CHEATS_BYTES = 4u * 1024 * 1024;
 
 // The cheats payload in effect as input record `frame` is read, empty before
@@ -808,7 +820,7 @@ static bool streamRecordComplete(PlayBackBufferC& pb) {
         z++;
         const size_t z2 = find_record_str_end(pb.data.data(), z, n, MAX_RECORD_CHAT_BYTES, malformed);
         return z2 < n;                // both strings terminated
-    } else if (t == n02::KREC_CHEATS_RECORD) {
+    } else if (t == n02::KREC_CHEATS_RECORD || t == n02::KREC_GAME_FIXES_RECORD) {
         uint32_t length;
         if (p + 5 > n) return false;
         memcpy(&length, pb.data.data() + p + 1, 4);
@@ -886,7 +898,7 @@ static void scanFrames() {
             const size_t z2 = find_record_str_end(d, z, n, MAX_RECORD_CHAT_BYTES, pb.malformed);
             if (z2 >= n) break;
             scan = z2 + 1;
-        } else if (t == n02::KREC_CHEATS_RECORD) {
+        } else if (t == n02::KREC_CHEATS_RECORD || t == n02::KREC_GAME_FIXES_RECORD) {
             uint32_t length;
             if (scan + 5 > n) break;
             memcpy(&length, d + scan + 1, 4);
@@ -895,7 +907,8 @@ static void scanFrames() {
                 break;
             }
             if (scan + 5 + (size_t)length > n) break;
-            pb.cheatEvents.push_back({static_cast<int>(pb.frameIndex.size()), std::string(d + scan + 5, length)});
+            if (n02::krecIsCheatsRecord(t, d + scan + 5, length))
+                pb.cheatEvents.push_back({static_cast<int>(pb.frameIndex.size()), std::string(d + scan + 5, length)});
             scan += 5 + (size_t)length;
         } else {
             break;
@@ -994,14 +1007,15 @@ static int player_MPV(void* values, int size) {
                 infos.chatReceivedCallback(nick, msg);
             continue;
         }
-        if (b == n02::KREC_CHEATS_RECORD) {
+        if (b == n02::KREC_CHEATS_RECORD || b == n02::KREC_GAME_FIXES_RECORD) {
             const uint32_t length = static_cast<uint32_t>(pb.load_int());
             if (length > pb.size() - pb.pos) {
                 player_EndGame();
                 return -1;
             }
             // A stream's viewer gets the cheats from the match's manifest.
-            if (!pb.streaming && playback_cheats_callback)
+            if (!pb.streaming && playback_cheats_callback &&
+                n02::krecIsCheatsRecord(b, pb.data.data() + pb.pos, length))
                 playback_cheats_callback(std::string(pb.data.data() + pb.pos, length));
             pb.pos += length;
             continue;
@@ -1069,16 +1083,19 @@ static bool player_play(const char* fn) {
         return false;
     }
     // A lobby match's starting save, then its game options, then its host's
-    // ROM settings, when it had them, come right after the header.
+    // ROM settings, then its game fixes, when it had them, come right after
+    // the header.
     playback_save_data.clear();
     playback_game_options.clear();
     playback_rom_settings.clear();
+    playback_game_fixes.clear();
     playback_knows_rom_settings = pb.headerSize == 400 &&
         (static_cast<unsigned char>(pb.data[n02::KREC_HEADER_FLAGS_OFFSET]) & n02::KREC_HEADER_FLAG_ROM_SETTINGS) != 0;
     const std::pair<unsigned char, std::string*> leadRecords[] = {
         { n02::KREC_SAVE_DATA_RECORD, &playback_save_data },
         { n02::KREC_GAME_OPTIONS_RECORD, &playback_game_options },
         { n02::KREC_ROM_SETTINGS_RECORD, &playback_rom_settings },
+        { n02::KREC_GAME_FIXES_RECORD, &playback_game_fixes },
     };
     for (const auto& [type, contents] : leadRecords) {
         if (pb.pos + 5 > pb.size() || static_cast<unsigned char>(pb.data[pb.pos]) != type)
@@ -1089,6 +1106,9 @@ static bool player_play(const char* fn) {
             pb.reset_all();
             return false;
         }
+        // An older file's cheats: scanFrames() indexes them.
+        if (n02::krecIsCheatsRecord(type, pb.data.data() + pb.pos + 5, length))
+            continue;
         contents->assign(pb.data.data() + pb.pos + 5, length);
         pb.pos += 5 + length;
         pb.scanPos = pb.pos;
@@ -1497,6 +1517,10 @@ void recordingSetCheats(const std::string& cheats) {
     recording_cheats = cheats;
 }
 
+void recordingSetGameFixes(const std::string& gameFixes) {
+    recording_game_fixes = gameFixes;
+}
+
 void setRecordingStreamSink(std::function<void(const void*, int)> sink) {
     recording_stream_sink = std::move(sink);
 }
@@ -1643,6 +1667,11 @@ bool playbackKnowsRomSettings() {
 std::string playbackRomSettings() {
     std::lock_guard<std::recursive_mutex> lock(playbackMutex);
     return PlayBackBuffer.streaming ? std::string() : playback_rom_settings;
+}
+
+std::string playbackGameFixes() {
+    std::lock_guard<std::recursive_mutex> lock(playbackMutex);
+    return PlayBackBuffer.streaming ? std::string() : playback_game_fixes;
 }
 
 bool playbackIsStream() {

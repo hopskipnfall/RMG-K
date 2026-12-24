@@ -330,9 +330,15 @@ public:
     void setPrematchSaveData(std::optional<CoreNetplaySaveData> data) { m_prematchSaveData = std::move(data); }
     // Host: the game options the next pre-match manifest carries, resolved
     // against this ROM (CoreResolveGameOptions); empty for none. Set it right
-    // before syncPrematchManifest, like the save. Every player, late joiner
-    // and live viewer stages them from the manifest (CoreGetNetplayGameOptions).
+    // before syncPrematchManifest, like the save. The manifest carries their
+    // ids; every player, late joiner and live viewer stages them from it
+    // (CoreGetNetplayGameOptions) and makes the patches from its own pack.
     void setPrematchGameOptions(CoreNetplayGameOptions options) { m_prematchGameOptions = std::move(options); }
+    // Host: the game fixes the next pre-match manifest carries (GameFixes.hpp),
+    // 0 for none. Set it right before syncPrematchManifest, like the save.
+    // Every player, late joiner and live viewer stages them from it
+    // (CoreGetNetplayGameFixes).
+    void setPrematchGameFixes(uint32_t fixes) { m_prematchGameFixes = fixes; }
     void kickFromRoom(quint64 userId);
 
     // Host-only: swap two seats (P1-P4) to re-order players before the match.
@@ -410,7 +416,8 @@ public:
     bool isSpectating(quint64 matchId) const { return m_spectateMatchIds.contains(matchId); }
     // Stages a SPECTATE_BEGIN manifest's cheats, save data and game options in
     // this process. Static: a viewer window applies its stream's manifest
-    // without a lobby connection of its own.
+    // without a lobby connection of its own. The game options are staged as
+    // ids: they resolve against this client's pack when the game starts.
     static bool applySpectateManifest(const QByteArray& manifest);
 
     // --- Late join (the lobby's MATCH_ADMIT_* hand-off) ---
@@ -428,6 +435,10 @@ public:
     // Host → joiner: a compressed blob step ("manifest" or "state"), split
     // to fit the server's message size limit.
     void sendAdmitBlob(quint64 matchId, quint64 admitId, const QString& step, const QByteArray& raw);
+    // Host: swap the controller ports of two seats in the running match. It
+    // runs as a hand-off without a joiner (MATCH_RESEAT_BEGIN, then the cut
+    // steps above).
+    void sendMatchReseat(quint64 matchId, int slotA, int slotB);
     // Connect to a room member mid-match. Only adds an agent; the match's
     // established ones are left alone.
     void ensureIcePeer(quint64 userId);
@@ -471,9 +482,12 @@ public:
     // authority for ROM identity and cheat/gameshark sync metadata is the room's
     // actual host. Keying this off the seat let a reordered host hand sync
     // authority to another player, who would then sync everyone against *their*
-    // cheat set (a desync/crash, not a clean error).
+    // cheat set (a desync/crash, not a clean error). romMd5 is the room's ROM:
+    // the manifest's game option ids resolve against this client's pack for
+    // it before the ack, so a player who can't resolve one refuses the match
+    // with an error saying which.
     bool syncPrematchManifest(const QList<LobbyMatchPeer>& peers, int localSlot,
-                              quint64 hostUserId, const QString& romFile, QString& error);
+                              quint64 hostUserId, const QString& romFile, const QString& romMd5, QString& error);
 
 signals:
     void stateChanged(LobbyClient::ConnectionState newState);
@@ -546,6 +560,12 @@ signals:
     // A reassembled, decompressed blob step.
     void matchAdmitBlob(quint64 matchId, quint64 admitId, const QString& step, const QByteArray& raw);
     void matchAdmitFailed(quint64 matchId, quint64 userId, const QString& reason);
+    // Port swap: a hand-off started to move slotA's player to slotB and
+    // back. peers is the match's roster on its new ports; seats is the
+    // ports every client emulates.
+    void matchReseatBegin(quint64 matchId, quint64 admitId, int epoch, int seats, quint64 hostId,
+                          int slotA, int slotB, const QList<LobbyClient::LobbyMatchPeer>& peers);
+    void matchReseatFailed(quint64 matchId, const QString& reason);
     void matchPeerLeft(quint64 matchId, quint64 userId, int slot, const QString& reason);
 
     void quickMatchStatus(bool searching, int queueSize);
@@ -680,6 +700,8 @@ private:
     void handleMatchAdmitBegin(const QJsonObject& data);
     void handleMatchAdmitSignal(const QJsonObject& data);
     void handleMatchAdmitFail(const QJsonObject& data);
+    void handleMatchReseatBegin(const QJsonObject& data);
+    void handleMatchReseatFail(const QJsonObject& data);
     void handleQuickMatchStatus(const QJsonObject& data);
     void handleLocalPlayerAdded(const QJsonObject& data);
     void handleLocalPlayerRemoved(const QJsonObject& data);
@@ -731,6 +753,7 @@ private:
     QByteArray m_prematchManifest;
     std::optional<CoreNetplaySaveData> m_prematchSaveData;
     CoreNetplayGameOptions m_prematchGameOptions;
+    uint32_t m_prematchGameFixes = 0;
     int m_matchSeats = 0;
 
     bool m_socialSupported = false;
