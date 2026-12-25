@@ -1,0 +1,128 @@
+"""Full-fidelity .rmgr reader (format version 6, smash64 family) for rmgr-resim.
+
+Unlike a summary reader this keeps every StateFrame field, every MatchSettings
+field the spec lists up to teamAttack, ItemUpdate and StageHazardUpdate events.
+Event sizes always come from the file's own EventPayloads event.
+"""
+import struct
+import zlib
+
+HEADER_SIZE = 136
+
+# (name, offset, struct fmt) - see docs/RMGR_SPEC.md 5.2
+STATE_FIELDS = (
+    ("frame", 0x00, "<i"), ("port", 0x04, "<B"), ("char", 0x05, "<B"),
+    ("action", 0x06, "<H"),
+    ("x", 0x08, "<f"), ("y", 0x0C, "<f"), ("facing", 0x10, "<i"),
+    ("vx", 0x14, "<f"), ("vy", 0x18, "<f"), ("damage", 0x1C, "<I"),
+    ("stocks", 0x20, "<b"), ("jumps", 0x21, "<B"), ("grounded", 0x22, "<B"),
+    ("hurtbox", 0x23, "<B"), ("hitstun", 0x24, "<H"),
+    ("action_frame", 0x26, "<I"), ("combo_hits", 0x2A, "<I"),
+    ("combo_damage", 0x2E, "<I"), ("scale_x", 0x32, "<f"),
+    ("scale_y", 0x36, "<f"), ("char_specific", 0x3A, "<i"),
+    ("shield", 0x3E, "<i"), ("special_hit", 0x42, "<B"),
+    ("kb_resist", 0x43, "<f"),
+)
+STATE_NAMES = tuple(f[0] for f in STATE_FIELDS)
+_STATE_ST = tuple((n, o, struct.Struct(f)) for n, o, f in STATE_FIELDS)
+
+SETTINGS_U8 = (
+    ("stage", 0x00), ("game_type", 0x01), ("stock_setting", 0x02),
+    ("time_limit", 0x03), ("damage_ratio", 0x04), ("item_frequency", 0x05),
+    ("teams", 0x06), ("handicap_mode", 0x07), ("team_attack", 0x4B),
+)
+SETTINGS_ARR = (
+    ("characters", 0x08), ("costumes", 0x0C), ("team_color", 0x10),
+    ("port_team", 0x14), ("port_handicap", 0x18), ("port_cpu_level", 0x1C),
+)
+
+
+class Match:
+    def __init__(self):
+        self.path = None
+        self.client_name = ""
+        self.good_name = ""
+        self.player_names = ["", "", "", ""]
+        self.slot_types = [2, 2, 2, 2]
+        self.settings = {}
+        self.inputs = {}      # port -> list of (frame, buttons, sx, sy)
+        self.states = {}      # port -> list of tuples in STATE_NAMES order
+        self.items = {}       # frame -> list of (addr, linkid, kind, x, y, z)
+        self.hazards = {}     # frame -> flags
+        self.final_frame = None
+        self.end_reason = None
+        self.placements = None
+
+    def seated(self):
+        return [p for p in range(4) if self.slot_types[p] != 2]
+
+
+def _cstr(b):
+    return bytes(b).split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+def parse(data, path=None):
+    if data[:4] != b"RMGR" or data[4] not in (5, 6):
+        raise ValueError("not a v5/v6 .rmgr")
+    m = Match()
+    m.path = path
+    m.version = data[4]
+    m.good_name = _cstr(data[0x18:0x58])
+    if data[4] == 6:
+        hsize = HEADER_SIZE
+        m.client_name = _cstr(data[0x58:0x78])
+        ulen, clen = struct.unpack_from("<II", data, 0x80)
+    else:  # v5: 108-byte header, u32 schema version at 0x58, time at 0x5C
+        hsize = 108
+        ulen, clen = struct.unpack_from("<II", data, 0x64)
+    ev = zlib.decompress(data[hsize:hsize + clen])
+    assert len(ev) == ulen
+    assert ev[0] == 1
+    pos = 2
+    sizes = {}
+    for _ in range(ev[1]):
+        code, size = struct.unpack_from("<BH", ev, pos)
+        sizes[code] = size
+        pos += 3
+    n = len(ev)
+    ssz = sizes.get(4, 0)
+    sfields = [(nm, o, st) for nm, o, st in _STATE_ST if o + st.size <= ssz]
+    while pos < n:
+        code = ev[pos]
+        size = sizes[code]
+        pos += 1
+        if code == 3:
+            frame, port, buttons, sx, sy = struct.unpack_from("<iBHbb", ev, pos)
+            m.inputs.setdefault(port, []).append((frame, buttons, sx, sy))
+        elif code == 4:
+            rec = {nm: st.unpack_from(ev, pos + o)[0] for nm, o, st in sfields}
+            port = rec["port"]
+            m.states.setdefault(port, []).append(
+                tuple(rec.get(nm, 0) for nm in STATE_NAMES))
+        elif code == 2:
+            for p in range(4):
+                m.player_names[p] = _cstr(ev[pos + p * 32:pos + p * 32 + 32])
+            m.slot_types = list(ev[pos + 0x80:pos + 0x84])
+        elif code == 8:
+            s = {nm: (ev[pos + o] if o < size else 0) for nm, o in SETTINGS_U8}
+            for nm, o in SETTINGS_ARR:
+                s[nm] = list(ev[pos + o:pos + o + 4])
+            s["rng_seed"] = struct.unpack_from("<i", ev, pos + 0x20)[0]
+            m.settings = s
+        elif code == 6:
+            f, addr, link, kind, x, y, z = struct.unpack_from("<iIBifff", ev, pos)
+            m.items.setdefault(f, []).append((addr, link, kind, x, y, z))
+        elif code == 7:
+            f, flags = struct.unpack_from("<iB", ev, pos)
+            m.hazards[f] = flags
+        elif code == 5:
+            m.final_frame, m.end_reason = struct.unpack_from("<iB", ev, pos)
+        elif code == 9:
+            m.placements = list(struct.unpack_from("<4b", ev, pos))
+        pos += size
+    return m
+
+
+def load(path):
+    with open(path, "rb") as f:
+        return parse(f.read(), path)
