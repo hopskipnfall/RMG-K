@@ -1186,7 +1186,11 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
     // and its Smash 64 volumes (what it plays only)
     CoreApplySmashVolumeSettings(true);
 
-    if (netplay)
+    // TEST BUILD ONLY: a .krec played from the Replays window uses this PC's
+    // enabled cheats, so a converted Project64k recording (which never
+    // stored the cheats its players had on) can be tried with them.
+    const bool testLocalCheatsInPlayback = address == "KAILLERA" && CoreIsKailleraPlaybackMode();
+    if (netplay && !testLocalCheatsInPlayback)
     { // netplay cheats
         if (!CoreApplyNetplayCheats())
         {
