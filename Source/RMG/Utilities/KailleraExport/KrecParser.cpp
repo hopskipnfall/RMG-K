@@ -181,8 +181,9 @@ bool ReadKrecGameOptions(const std::filesystem::path& path, std::string& section
     }
 
     // The records after the header and before the inputs: the save (0x16), the
-    // game options (0x17), the ROM settings (0x18) and cheats (0x19), of which
-    // only the game options are wanted here.
+    // game options (0x17), the ROM settings (0x18), the game fixes (0x19) and
+    // cheats (0x40, 0x19 in older files), of which only the game options are
+    // wanted here. Cheats come after them, so the loop may stop there.
     file.seekg(isKrc1 ? 400 : 272);
     for (;;)
     {
@@ -356,7 +357,7 @@ bool ParseKrecFile(const std::filesystem::path& path, KrecData& outData, std::st
             scan += std::min(line.message.size() + 1, static_cast<size_t>(end - scan));
             outData.chat.push_back(std::move(line));
         }
-        else if (type == 0x16 || type == 0x17 || type == 0x18 || type == 0x19)
+        else if (type == 0x16 || type == 0x17 || type == 0x18 || type == 0x19 || type == 0x40)
         {
             uint32_t length = 0;
             if (scan + 4 > end)
@@ -371,13 +372,16 @@ bool ParseKrecFile(const std::filesystem::path& path, KrecData& outData, std::st
             }
             const std::string payload(reinterpret_cast<const char*>(scan), length);
             scan += length;
-            if (type == 0x19)
+            // Cheats were 0x19 before game fixes took that type upstream: the
+            // payload's magic tells the two apart (see n02::krecIsCheatsRecord).
+            if (type == 0x40 || (type == 0x19 && payload.compare(0, 8, "RMGKCHT1") == 0))
             {
                 outData.cheatChanges.push_back({outData.totalInputFrames, payload});
             }
             else
             {
-                (type == 0x16 ? outData.saveData : type == 0x17 ? outData.gameOptions : outData.romSettings) = payload;
+                (type == 0x16 ? outData.saveData : type == 0x17 ? outData.gameOptions
+                    : type == 0x18 ? outData.romSettings : outData.gameFixes) = payload;
             }
         }
         else

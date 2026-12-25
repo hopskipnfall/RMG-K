@@ -71,7 +71,7 @@ then records:
 | `0x12` input | `u16 length, 4 bytes per player` (the Project64k bytes reversed; zero for cheat-sync blocks); length 0 for a delay frame |
 | `0x08` chat | `nick\0 msg\0` (UTF-8) |
 | `0x14` drop | `nick\0 i32 player` |
-| `0x19` cheats | `u8 0x19, u32 length, payload`. The payload is what `CoreSerializeNetplayCheats()` writes: `"RMGKCHT1"`, `u32` cheat count, then per cheat `str name, str author (empty), str note (empty), u8 hasOptions (0), u32 option count (0), u32 code count`, then per code `u32 address, i32 value, u8 useOptions (0), i32 optionIndex (0), i32 optionSize (0)` (`str` is `u32 length` + bytes). It sits right after the input record of the transmission's last frame: from the next input record on, exactly that list of cheats is on, replacing the previous list. |
+| `0x40` cheats | `u8 0x40, u32 length, payload` (type `0x19` in older files, which RMG-K still reads). The payload is what `CoreSerializeNetplayCheats()` writes: `"RMGKCHT1"`, `u32` cheat count, then per cheat `str name, str author (empty), str note (empty), u8 hasOptions (0), u32 option count (0), u32 code count`, then per code `u32 address, i32 value, u8 useOptions (0), i32 optionIndex (0), i32 optionSize (0)` (`str` is `u32 length` + bytes). It sits right after the input record of the transmission's last frame: from the next input record on, exactly that list of cheats is on, replacing the previous list. |
 
 Cheats are named `cheat 0`, `cheat 1`, ... (Project64k sends no names).
 Addresses and values are kept as sent: `80xxxxxx` codes write 8 bits and

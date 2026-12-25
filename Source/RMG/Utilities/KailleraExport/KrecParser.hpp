@@ -38,7 +38,7 @@ struct KrecPortChange
     std::string name; // empty when the port was left
 };
 
-// A cheats record (0x19), in effect from input record `record` on: exactly
+// A cheats record (0x40, or 0x19 in older files), in effect from input record `record` on: exactly
 // these cheats are on, replacing whatever was before. `payload` is RMG-Core's
 // CoreSerializeNetplayCheats() bytes; an empty list turns every cheat off.
 struct KrecCheatChange
@@ -61,6 +61,9 @@ struct KrecData
     // The host's per-game ROM settings it ran on (its 0x18 record, RMG-Core's
     // serialized section), empty for the ROM database's.
     std::string romSettings;
+    // The game fixes it was played with (its 0x19 record, RMG-Core's
+    // serialized section), empty when none.
+    std::string gameFixes;
     std::vector<KrecChatLine> chat;
     std::vector<KrecPortChange> portChanges;
     // In file order, so by record.

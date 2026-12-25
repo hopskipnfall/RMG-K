@@ -67,6 +67,7 @@ set(RMG_SOURCES
     UserInterface/MainWindowChrome.cpp
     UserInterface/AppTheme.cpp
     UserInterface/Dialog/Lobby/LobbyTheme.cpp
+    UserInterface/Dialog/Lobby/LobbyWidgets.cpp
     UserInterface/Widget/RomBrowser/RomBrowserWidget.cpp
     UserInterface/Widget/RomBrowser/RomBrowserItems.cpp
     UserInterface/Widget/RomBrowser/RomLibrary.cpp
@@ -79,6 +80,7 @@ set(RMG_SOURCES
     UserInterface/Widget/Render/OGLWidget.cpp
     UserInterface/Widget/Render/VKWidget.cpp
     UserInterface/Widget/KeybindButton.cpp
+    UserInterface/Widget/EditableComboBox.cpp
     UserInterface/Dialog/SettingsDialog.cpp
     UserInterface/Dialog/SettingsDialog.ui
     UserInterface/Dialog/Cheats/CheatsCommon.cpp
@@ -108,6 +110,7 @@ set(RMG_SOURCES
     Utilities/QtKeyToSdl3Key.cpp
     Utilities/QtMessageBox.cpp
     Utilities/Translation.cpp
+    Utilities/GpuSelect.cpp
     OnScreenDisplay.cpp
     Callbacks.cpp
     VidExt.cpp
@@ -147,7 +150,6 @@ if (NETPLAY)
         UserInterface/Dialog/Kaillera/KailleraP2PDialog.cpp
         UserInterface/Dialog/Kaillera/KailleraWaitingGamesDialog.cpp
         UserInterface/Dialog/Lobby/LobbyClient.cpp
-        UserInterface/Dialog/Lobby/LobbyWidgets.cpp
         UserInterface/Dialog/Lobby/LobbyBrowsePanels.cpp
         UserInterface/Dialog/Lobby/LobbyPanelLayout.cpp
         UserInterface/Dialog/Lobby/LobbyRoomWindow.cpp
@@ -274,11 +276,12 @@ install(FILES ${RMG_TRANSLATION_QM_FILES}
 )
 
 if (WIN32)
-    target_link_libraries(RMG opengl32 gdi32 user32)
+    target_link_libraries(RMG opengl32 gdi32 user32 dwrite)
 endif(WIN32)
 
 if (NOT WIN32)
-    target_link_libraries(RMG Qt6::DBus)
+    find_package(Fontconfig REQUIRED)
+    target_link_libraries(RMG Qt6::DBus Fontconfig::Fontconfig)
 endif(NOT WIN32)
 
 if (UPDATER)
