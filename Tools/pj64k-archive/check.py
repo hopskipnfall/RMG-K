@@ -46,7 +46,7 @@ HIT_EVIDENCE_WINDOW = 120        # frames before a stock loss
 TIMER_END_SLACK = 15             # frames around time_limit * 3600
 MIN_MATCH_FRAMES = 300           # shorter than 5 s is not a match
 QUICK_RESET_FRAMES = 1800        # an abort this early is a player resetting
-SESSION_MIN_FRACTION = 0.4       # matches / session frames (needs --session-frames)
+SESSION_MIN_FRACTION = 0.25      # matches / session frames (needs --session-frames); see CHECKER.md
 
 LEVEL_DESYNC = "desync"
 LEVEL_SUSPECT = "suspect"
@@ -151,7 +151,11 @@ def _is_remix(m):
 
 def _hit_evidence(s, i):
     """Was this port hit (damage, hitstun, knockback state) shortly before i?"""
-    for j in range(max(0, i - HIT_EVIDENCE_WINDOW), i + 1):
+    # Only frames before the stock loss, while alive: the game sets 45 frames
+    # of hitstun on the death frame itself, which is not evidence of a hit.
+    for j in range(max(0, i - HIT_EVIDENCE_WINDOW), i):
+        if s.action[j] <= rmgr.AS_DEAD_LAST:
+            continue
         if s.hitstun[j] > 0 or s.combo_hits[j] > 0 or 0x25 <= s.action[j] <= 0x39:
             return True
         if j > 0 and s.damage[j] > s.damage[j - 1]:
@@ -159,7 +163,7 @@ def _hit_evidence(s, i):
     return False
 
 
-def analyze_match(m, exp=None, is_last=False):
+def analyze_match(m, exp=None, is_last=False, humans=None):
     """Return (reasons, stats) for a parsed Match."""
     reasons = []
     stats = {"frames": m.length, "end_reason": m.end_reason,
@@ -201,7 +205,8 @@ def analyze_match(m, exp=None, is_last=False):
                               "stage id 0x%02X is not a versus stage" % s["stage"], 0))
     if len(ports) < 2:
         reasons.append(Reason("few_players", LEVEL_DESYNC, "%d seated port(s)" % len(ports), 0))
-    if any(m.slot_types[p] == 1 for p in ports):
+    # a krec with one human (a 1P krec) is played against CPUs: not a sign
+    if humans != 1 and any(m.slot_types[p] == 1 for p in ports):
         reasons.append(Reason("cpu_slot", LEVEL_SUSPECT,
                               "a CPU player is seated; krec sessions are human-only", 0))
     if s["stock_setting"] >= ODD_STOCK_SETTING and s["game_type"] != 1:
@@ -369,7 +374,7 @@ def expand(paths):
     return sorted(out, key=natural_key)
 
 
-def check_session(files, name=None, exp=None, session_frames=None):
+def check_session(files, name=None, exp=None, session_frames=None, humans=None):
     """Score the .rmgr files of one session. Returns a JSON-able dict."""
     files = sorted(files, key=natural_key)
     exp = exp or {}
@@ -382,7 +387,7 @@ def check_session(files, name=None, exp=None, session_frames=None):
             unreadable.append({"file": f, "error": str(e)})
     matches = []
     for idx, (f, m) in enumerate(parsed):
-        reasons, stats = analyze_match(m, exp, is_last=(idx == len(parsed) - 1))
+        reasons, stats = analyze_match(m, exp, is_last=(idx == len(parsed) - 1), humans=humans)
         matches.append({"file": f, "index": idx + 1, "reasons": reasons, "stats": stats})
 
     # session-level: settings outliers against the session's usual rules
@@ -488,6 +493,8 @@ def main(argv=None):
     ap.add_argument("--expect", help="known rules, e.g. stock:4,items:off,mode:stock,time:3,teams:off,stage:6")
     ap.add_argument("--session-frames", type=int,
                     help="length of the source krec in frames, to sanity-check match coverage")
+    ap.add_argument("--humans", type=int,
+                    help="human players in the krec; 1 means CPU opponents are expected")
     ap.add_argument("--by-stem", action="store_true",
                     help="group files into sessions by '<name>-N.rmgr' stem (default: one session)")
     ap.add_argument("--name", help="session name (default: file stem)")
@@ -507,7 +514,7 @@ def main(argv=None):
             groups.setdefault(session_stem(f), []).append(f)
     else:
         groups[a.name or session_stem(files[0])] = files
-    sessions = [check_session(fs, n, exp, a.session_frames) for n, fs in groups.items()]
+    sessions = [check_session(fs, n, exp, a.session_frames, a.humans) for n, fs in groups.items()]
     report = {"expect": exp, "sessions": to_json(sessions)}
     if a.json:
         with open(a.json, "w") as f:

@@ -20,7 +20,7 @@ import sys
 import time
 import zlib
 
-CONVERTER_VERSION = "2"
+CONVERTER_VERSION = "3"
 
 # Project64k side
 PJ64K_MAGIC = b"KRC1"
@@ -28,6 +28,17 @@ PJ64K_BODY_OFFSET = 0x200      # u32 inflated size, then the zlib stream at 0x20
 PJ64K_BLOCK = 24               # bytes per player per input record
 PJ64K_SYNC_FLAG = 0x04         # byte 1 of a block: cheat-sync block
 PJ64K_LIST_END_VALUE = 0x00FF0000
+
+# --cheats modes: what cheats the converted krec carries
+CHEATS_FILE = "file"      # the file's own cheat transmissions (default)
+CHEATS_NONE = "none"      # no cheats at all
+CHEATS_SETTEI = "settei"  # the user's "0_設定" cheat, on from the first frame
+CHEATS_MODES = (CHEATS_FILE, CHEATS_NONE, CHEATS_SETTEI)
+# The "0_設定" cheat as sent in 251001203505-pj64k-68dd11e90102 (frames
+# 439-445), which replays correctly at CF 2: match settings (stock etc.).
+SETTEI_CHEAT = ("0_設定", [(0x810A28F8, 0x0FF0), (0x800A28F7, 0x00FF),
+                          (0x800A2CCB, 0x0002), (0x800A2CCF, 0x0003),
+                          (0x800A2CE4, 0x0000)])
 
 # RMG-K side (see Source/n02/n02_client.h)
 RMGK_HEADER_SIZE = 400
@@ -276,10 +287,12 @@ def parse_names_arg(text):
     return parts + [""] * (4 - len(parts))
 
 
-def convert_bytes(data, cf, name_overrides=None):
+def convert_bytes(data, cf, name_overrides=None, cheats=CHEATS_FILE):
     """Returns (krec bytes, meta dict). Deterministic."""
     if name_overrides is None:
         name_overrides = [""] * 4
+    if cheats not in CHEATS_MODES:
+        raise ConvertError(f"unknown cheats mode {cheats!r}")
     info, records = parse_pj64k(data)
     players = info["players"]
 
@@ -321,6 +334,14 @@ def convert_bytes(data, cf, name_overrides=None):
                     active = bool(t["cheats"])
             timeline.append(t)
     ignored_ports = [p for p in per_port if p != port]
+    if cheats != CHEATS_FILE:
+        # the file's own transmissions are not written
+        for t in timeline:
+            t["applied"] = False
+            t.pop("record_position", None)
+        after_frame = {}
+        if cheats == CHEATS_SETTEI:
+            after_frame = {0: [serialize_netplay_cheats([SETTEI_CHEAT])]}
 
     # pass 2: records
     names = [b""] * 4
@@ -383,6 +404,7 @@ def convert_bytes(data, cf, name_overrides=None):
         frames=total_frames, timestamp=info["stamp"],
         names=[n.decode("utf-8") for n in names], name_sources=name_src,
         cheat_port=port, ignored_cheat_ports=ignored_ports, timeline=timeline,
+        cheats_mode=cheats,
         rom_settings=dict(save_type=ROM_DB_SAVE_TYPE_SRAM, disable_extra_mem=bool(ROM_DB_DISABLE_EXTRA_MEM),
                           transfer_pak=bool(ROM_DB_TRANSFER_PAK), count_per_op=cf,
                           si_dma_duration=ROM_DB_SI_DMA_DURATION),
@@ -390,9 +412,10 @@ def convert_bytes(data, cf, name_overrides=None):
     return krec, meta
 
 
-def output_name(stamp, cf, src_name):
+def output_name(stamp, cf, src_name, cheats=CHEATS_FILE):
     base = time.strftime("%y%m%d%H%M%S", time.localtime(stamp))
-    return f"{base}-pj64k-cf{cf}-{src_name}"
+    tag = "" if cheats == CHEATS_FILE else f"-{cheats}"
+    return f"{base}-pj64k-cf{cf}{tag}-{src_name}"
 
 
 def _sha256(b):
@@ -414,13 +437,14 @@ def _timeline_json(timeline):
     return out
 
 
-def build_manifest(src_name, src_bytes, krec, meta, cf, name_overrides, out_name):
+def build_manifest(src_name, src_bytes, krec, meta, cf, name_overrides, out_name, cheats=CHEATS_FILE):
     return dict(
         converter="pj64k-archive/convert.py",
         converter_version=CONVERTER_VERSION,
         source=dict(name=src_name, sha256=_sha256(src_bytes), size=len(src_bytes)),
         output=dict(name=out_name, sha256=_sha256(krec), size=len(krec)),
         cf=cf,
+        cheats_mode=cheats,
         name_overrides=name_overrides,
         names=meta["names"],
         name_sources=meta["name_sources"],
@@ -439,16 +463,16 @@ def manifest_text(manifest):
     return json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
-def convert_file(src, out_dir, cf, name_overrides=None, forced_out_name=None):
+def convert_file(src, out_dir, cf, name_overrides=None, forced_out_name=None, cheats=CHEATS_FILE):
     """Converts one file; writes the krec and its manifest. Returns (path, manifest, meta)."""
     with open(src, "rb") as f:
         data = f.read()
     if name_overrides is None:
         name_overrides = [""] * 4
-    krec, meta = convert_bytes(data, cf, name_overrides)
+    krec, meta = convert_bytes(data, cf, name_overrides, cheats)
     src_name = os.path.basename(src)
-    out_name = forced_out_name or output_name(meta["timestamp"], cf, src_name)
-    manifest = build_manifest(src_name, data, krec, meta, cf, name_overrides, out_name)
+    out_name = forced_out_name or output_name(meta["timestamp"], cf, src_name, cheats)
+    manifest = build_manifest(src_name, data, krec, meta, cf, name_overrides, out_name, cheats)
     os.makedirs(out_dir, exist_ok=True)
     dst = os.path.join(out_dir, out_name)
     with open(dst, "wb") as f:
@@ -461,6 +485,7 @@ def convert_file(src, out_dir, cf, name_overrides=None, forced_out_name=None):
 def summary(dst, manifest, meta):
     lines = [f"{os.path.basename(dst)} | {meta['source_game']} | {manifest['players']} players, "
              f"local P{manifest['local_player']} | {manifest['frames']} frames | cf {manifest['cf']} | "
+             f"cheats {manifest['cheats_mode']} | "
              f"{manifest['names']}"]
     lines += [describe_transmission(t) for t in meta["timeline"]]
     return "\n".join(lines)
@@ -482,6 +507,9 @@ def main(argv=None):
     ap.add_argument("--cf", type=int, help="counter factor the match ran on (1-6); required")
     ap.add_argument("--out", required=True, help="output directory")
     ap.add_argument("--names", help='player names for ports 1-4, "a,b,c,d"; empty entries keep what the file had')
+    ap.add_argument("--cheats", choices=CHEATS_MODES, default=CHEATS_FILE,
+                    help="file: the file's own cheats (default); none: no cheats; "
+                         "settei: the '0_設定' cheat from the first frame")
     ap.add_argument("--from-manifest", action="store_true",
                     help="redo the conversion each manifest (SRC) describes")
     ap.add_argument("--source-dir", help="with --from-manifest: where the source krecs are")
@@ -501,7 +529,7 @@ def main(argv=None):
                 if sha != m["source"]["sha256"]:
                     raise ConvertError(f"{src}: source SHA-256 differs from the manifest")
                 dst, manifest, meta = convert_file(src, args.out, m["cf"], m["name_overrides"],
-                                                   m["output"]["name"])
+                                                   m["output"]["name"], m.get("cheats_mode", CHEATS_FILE))
                 print(summary(dst, manifest, meta))
                 if manifest["output"]["sha256"] != m["output"]["sha256"]:
                     print(f"  MISMATCH: output SHA-256 differs from the manifest "
@@ -522,7 +550,7 @@ def main(argv=None):
         ap.error(str(e))
     for src in _gather(args.sources):
         try:
-            dst, manifest, meta = convert_file(src, args.out, args.cf, overrides)
+            dst, manifest, meta = convert_file(src, args.out, args.cf, overrides, cheats=args.cheats)
             print(summary(dst, manifest, meta))
         except (ConvertError, OSError) as e:
             print(f"{src}: {e}", file=sys.stderr)

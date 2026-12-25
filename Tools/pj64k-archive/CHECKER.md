@@ -9,7 +9,8 @@ only.
 | `rmgr.py` | Small `.rmgr` reader (format versions 5 and 6; header, core events, smash64 events; unknown events and trailing fields are skipped using the file's own `EventPayloads`). |
 | `check.py` | Scores one or more `.rmgr` files as a session: `ok`, `suspect` or `desync` per match and per session, with reasons and frames. |
 | `archive.py` | Batch workflow: convert each krec at counter factor 1 and 2, export, score, pick the counter factor, write reports. Resumable. |
-| `test_check.py`, `test_archive.py`, `testutil.py` | Tests (`python3 -I test_check.py`, `python3 -I test_archive.py`). |
+| `players.py` | Who played in a Project64k krec (see the README). |
+| `test_check.py`, `test_archive.py`, `test_players.py`, `testutil.py` | Tests (`python3 -I test_check.py`, `python3 -I test_archive.py`, `python3 -I test_players.py`). |
 
 ## Why
 
@@ -22,7 +23,7 @@ game on its default rules. A desynced replay still writes valid-looking
 
 ```
 python3 check.py [--expect stock:4,items:off,mode:stock,time:3,teams:off,stage:6]
-                 [--session-frames N] [--by-stem] [--json out.json] [-v] FILE_OR_DIR...
+                 [--session-frames N] [--humans N] [--by-stem] [--json out.json] [-v] FILE_OR_DIR...
 ```
 
 The files are one session (a krec's `<name>-1.rmgr`, `-2`, ...); with
@@ -52,12 +53,12 @@ Thresholds come from the samples below. "Good" is live-recorded matches
 | All players neutral (`all_neutral_run`), one port neutral on over 90% of frames | weak (inactivity) | above 600 frames / 90% | at most 273 frames / 47% | 455 frames / 39% (not flagged) |
 | Huge match | weak | above 30000 frames | at most 19003 | 52335, 94074 |
 | Odd stock count | weak | 21 or more stocks | 4 | 99 (menus drifted), 2 of 2 |
-| CPU player seated | weak | any | none | 2 of 2 |
+| CPU player seated (not with `--humans 1`: a one-player krec is played against CPUs) | weak | any | none | 2 of 2 |
 | Aborted match | weak | not the last match, not reset within 30 s | none | 1 of 2 |
 | Stock match ended with several sides alive (vanilla ROM only) | weak | any | none | none |
 | Setting outlier against the session's majority | weak | sessions of 4+ matches, majority 60%+ | none | n/a |
 | Self-destructs (stock lost with no damage, hitstun or knockback state in the 120 frames before) | weak | 3+ and half of all stock losses | 0 in every match | 0 (see below) |
-| Match covers under 40% of the krec (`--session-frames`), or more than 100% | weak / desync | | not calibrated | not calibrated |
+| Matches cover under 25% of the krec (`--session-frames`), or more than 100% | weak / desync | 0.25 | 31% to 53% in the sample run's plausible sessions | 5% to 11% (the wrong counter factor ended the run of matches early) |
 
 ### Results on the calibration sets
 
@@ -92,26 +93,59 @@ The damage and position signals can only catch a desync that changes how the
 players play. A desync that lands on the same rules and plausible play would
 pass, which is why an archive run should still spot-check the listed frames.
 
+### Sample run on old Project64k krecs
+
+The first run on real Project64k krecs (10 vanilla J files, six candidates
+each: counter factor 2 and 1, each with the file's cheats, with the "0_設定"
+cheat forced and with no cheats) changed three things:
+
+- A krec that covers a lot of lobby and menu time has a low share of match
+  time even when it is in sync (plausible sessions: 31%, 34%, 46%, 51%, 53%), so
+  the coverage threshold went from 0.4 to 0.25. The candidates that clearly
+  went wrong stopped producing matches early: 5% to 11%.
+- `cpu_slot` is skipped with `--humans 1` (`archive.py` passes the krec's
+  player count): one-player krecs are played against CPUs.
+- `archive.py` also ranks candidates by the frames in matches whose own
+  verdict is ok (`ok_frames`): a replay that drifts early gets few. In the
+  sample, the wrong candidate nearly always had 0 or 1 ok matches where the
+  right one had 2 to 4.
+
+With no cheats at all the run almost never gets through the menus to a match
+with the played rules (timed matches with items appear, or no match at all),
+and with the wrong counter factor it ends up with a few matches and "suspect"
+signs (frozen fighter, long damage-free gaps). Nothing separated counter
+factors 1 and 2 when both ran the same menus cleanly (two of ten files); those
+stay ambiguous and are listed for a human.
+
 ## archive.py
 
 ```
 python3 archive.py SRC_KREC_OR_DIR... --out OUT --rom ROM.z64 --rmg /path/to/RMG
-                   [--cfs 1,2] [--expect stock:4,items:off]
+                   [--cfs 1,2 | --candidates 2,1,2:settei,2:none,1:settei,1:none] [--first-ok]
+                   [--good-dir DIR] [--accept SESSION=CANDIDATE] [--expect stock:4,items:off]
                    [--convert convert.py] [--convert-cmd TEMPLATE] [--export-cmd TEMPLATE]
                    [--timeout SECONDS] [--force]
 ```
 
-Per source krec it runs, for each counter factor:
+Per source krec it runs, for each candidate (a counter factor and a cheats
+mode: `2` is counter factor 2 with the file's cheats, `2:settei` forces the
+"0_設定" cheat, `2:none` has no cheats; they are tried in the order given, and
+`--first-ok` stops at the first whose check is ok):
 
-1. `python3 convert.py SRC --cf N --out OUT/sessions/<name>/cfN/convert`, which
-   must write `<name>.krec` (and `<name>.krec.json`) there.
+1. `python3 convert.py SRC --cf N --cheats MODE --out OUT/sessions/<name>/<label>/convert`
+   (label `cf2`, `cf2-settei`, `cf1-none`, ...), which must write
+   `<name>.krec` (and `<name>.krec.json`) there.
 2. `RMG --export-krec KREC --export-rom ROM --export-rmgr-output
-   OUT/sessions/<name>/cfN/rmgr/<name>.rmgr`, which must write `<name>-1.rmgr`,
-   `-2`, ... next to that path.
-3. `check.py` on the exported files (`cfN/check.json`).
+   OUT/sessions/<name>/<label>/rmgr/<name>.rmgr`, which must write `<name>-1.rmgr`,
+   `-2`, ... next to that path. All paths are made absolute first: the exporter
+   resolves a relative output path against its own install directory. An
+   export that finishes cleanly and writes nothing means the recorder saw no
+   VS match (status `no_matches`).
+3. `check.py` on the exported files (`<label>/check.json`), with the krec's
+   length and human count from the converter's manifest.
 
 Both commands are templates (`--convert-cmd`: `{python} {convert} {src} {cf}
-{out_dir}`; `--export-cmd`: `{rmg} {krec} {rom} {out_rmgr}`), so they can be
+{cheats} {out_dir}`; `--export-cmd`: `{rmg} {krec} {rom} {out_rmgr}`), so they can be
 changed when the real converter or exporter differs. Logs go in `cfN/logs/`.
 
 The session result, in `sessions/<name>/report.json` and `report.md`, and
@@ -119,14 +153,21 @@ summarized in `index.json` and `REPORT.md`:
 
 | Status | Meaning |
 | --- | --- |
-| `in_sync` | Exactly one counter factor looks in sync; it is chosen. |
-| `both_ok` | Both look in sync (the check cannot tell them apart); the report asks for the first match at each to be compared. |
-| `neither_ok` | Neither does; the best score is named as a guess and the flagged matches and frames are listed. |
+| `in_sync` | Exactly one candidate looks in sync, or several at the same counter factor (the cheats do not matter; the first in preference order is chosen). |
+| `both_ok` | Different counter factors both look in sync (the check cannot tell them apart); the report asks for the first match at each to be compared. |
+| `neither_ok` | None does; the candidate with the most frames in ok matches is named as a guess and the flagged matches and frames are listed. |
+| `no_matches` | The exports ran but the recorder saw no VS match (training or another mode, or only menus, or nobody pressing anything). |
 | `single_ok_partial` | One looks in sync but the other failed to run. |
 | `failed` | Nothing could be scored (convert or export failed). |
 
 Anything but a clean `in_sync` (and an `in_sync` choice with flagged matches)
 is listed under "To spot-check" with the counter factor, match and frame.
+
+`--good-dir DIR` copies the `.rmgr` files of every session that is `in_sync`
+with nothing flagged, plus `<session>.json` (source hash, counter factor,
+cheats mode and timeline, players, converter version, checker verdict, score
+and reasons). `--accept SESSION=CANDIDATE` writes a session a person has
+reviewed (`accepted_by_review` in its manifest).
 
 Resuming: a finished convert or export step (marked by `.ok`) is skipped on
 the next run; failed steps are retried; scoring is always redone. `--force`
@@ -134,7 +175,8 @@ redoes everything. Everything is written under `--out`.
 
 ## Not tested
 
-`archive.py` was tested only against stub converter and exporter scripts that
-follow the interfaces above (`test_archive.py`); it has not run against the
-real `convert.py` or the Linux headless exporter, which were not merged when
-this was written. `--session-frames` coverage checks are not calibrated.
+`test_archive.py` uses stub converter and exporter scripts that follow the
+interfaces above. `archive.py` has run against the real `convert.py` and the
+Linux headless exporter on 10 Project64k krecs (see the README), which is
+too few to calibrate the checker beyond the numbers above. The checker cannot
+tell counter factor 1 from 2 when both replays run the same clean menus.

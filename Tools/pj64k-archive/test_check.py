@@ -106,6 +106,15 @@ class SyntheticCheckerTests(unittest.TestCase):
         reasons, _ = check.analyze_match(m, {}, is_last=False)
         return check.verdict_of(reasons), {r.code for r in reasons}
 
+    def test_cpu_slot_is_expected_in_a_one_human_krec(self):
+        m = rmgr.parse(build_rmgr(frames=7200, slot_types=[0, 1, 2, 2]))
+        codes = {r.code for r in check.analyze_match(m, {}, is_last=False)[0]}
+        self.assertIn("cpu_slot", codes)
+        codes = {r.code for r in check.analyze_match(m, {}, is_last=False, humans=1)[0]}
+        self.assertNotIn("cpu_slot", codes)
+        codes = {r.code for r in check.analyze_match(m, {}, is_last=False, humans=2)[0]}
+        self.assertIn("cpu_slot", codes)
+
     def test_healthy_match_is_ok(self):
         v, codes = self.verdict(frames=7200)
         self.assertEqual((v, codes), ("ok", set()))
