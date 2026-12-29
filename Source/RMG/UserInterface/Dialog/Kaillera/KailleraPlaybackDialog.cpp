@@ -10,6 +10,7 @@
 #include "KailleraPlaybackDialog.hpp"
 #include "KailleraTableStyle.hpp"
 #include "PlaybackTimeline.hpp"
+#include "ReplayExportPanel.hpp"
 #include "UserInterface/MainWindow.hpp"
 #include "Utilities/KailleraExport/FfmpegEncoder.hpp"
 #include "Utilities/KailleraExport/KrecParser.hpp"
@@ -17,9 +18,11 @@
 #ifdef NETPLAY
 
 #include <RMG-Core/Archive.hpp>
+#include <RMG-Core/CachedRomHeaderAndSettings.hpp>
 #include <RMG-Core/Directories.hpp>
 #include <RMG-Core/Settings.hpp>
 #include <RMG-Core/Kaillera.hpp>
+#include <RMG-Core/Replay/KrecConversion.hpp>
 #include <RMG-Core/Emulation.hpp>
 #include <RMG-Core/Error.hpp>
 #include <RMG-Core/Cheats.hpp>
@@ -136,7 +139,7 @@ static QString buildPlaybackStyleSheet()
         QLabel#KailleraPaneMeta { color: @muted; }
         QLabel#PlaybackCaption { color: @heading; }
 
-        QFrame#KailleraPaneGameList, QFrame#PlaybackPlayerCard {
+        QFrame#KailleraPaneGameList, QFrame#PlaybackPlayerCard, QFrame#ReplayExportPanel {
             background-color: @panel; border: 1px solid @line; border-radius: 10px;
         }
         QFrame#FieldRule { background-color: @line; max-height: 1px; min-height: 1px; border: none; }
@@ -809,6 +812,13 @@ void KailleraPlaybackDialog::setupUI()
                                        QStringLiteral(":/icons/white/svg/delete-bin-line.svg"), this);
     m_btnExport = makePlaybackButton(tr("Export MP4"), LobbyButton::Kind::Secondary,
                                      QStringLiteral(":/icons/white/svg/clapperboard-line.svg"), this);
+    if (CoreSettingsGetBoolValue(SettingsID::Replay_MatchRecordingEnabled))
+    {
+        m_btnExportReplays = makePlaybackButton(tr("Export Replays"), LobbyButton::Kind::Secondary,
+                                                QStringLiteral(":/icons/white/svg/file-list-line.svg"), this);
+        m_btnExportReplays->setToolTip(tr("Save each match of the recording as a match replay (.rmgr)"));
+        connect(m_btnExportReplays, &QPushButton::clicked, this, &KailleraPlaybackDialog::onPlaybackExportReplays);
+    }
     m_btnOpenFolder = makePlaybackButton(tr("Open Folder"), LobbyButton::Kind::Secondary,
                                          QStringLiteral(":/icons/white/svg/folder-open-line.svg"), this);
 
@@ -875,12 +885,19 @@ void KailleraPlaybackDialog::setupUI()
     playerLayout->addWidget(m_bookmarkScroll);
     mainLayout->addWidget(playerCard);
 
+    m_replayExports = new ReplayExportPanel(this);
+    mainLayout->addWidget(m_replayExports);
+
     // What's done with the selected recording at the left, the window's own
     // at the right
     auto* bottomLayout = new QHBoxLayout();
     bottomLayout->setSpacing(8);
     bottomLayout->addWidget(m_btnPBDelete);
     bottomLayout->addWidget(m_btnExport);
+    if (m_btnExportReplays != nullptr)
+    {
+        bottomLayout->addWidget(m_btnExportReplays);
+    }
     bottomLayout->addStretch();
     bottomLayout->addWidget(m_btnOpenFolder);
     auto* btnClose = makePlaybackButton(tr("Close"), LobbyButton::Kind::Secondary, QString(), this);
@@ -982,6 +999,10 @@ void KailleraPlaybackDialog::updateListState()
     if (m_btnExport != nullptr)
     {
         m_btnExport->setEnabled(selected && m_exportProcess == nullptr);
+    }
+    if (m_btnExportReplays != nullptr)
+    {
+        m_btnExportReplays->setEnabled(selected);
     }
 }
 
@@ -2012,24 +2033,7 @@ void KailleraPlaybackDialog::startExportProcess(const QString& recordingPath,
     m_exportProcess = new QProcess(this);
     m_exportProcess->setProcessChannelMode(QProcess::MergedChannels);
 
-    QString program = QCoreApplication::applicationFilePath();
-
-    /* Hack for AppImages - this normally runs the RMG-K binary directly, which doesn't have the environment
-     * that would be set by AppRun and thus fails to load libRMG-Core
-     *
-     * This is also true for upstream RMG, but they don't invoke a separate process like this
-     * so it's a problem only in this case
-     *
-     * Thus if it's the AppImage, run AppRun inside the AppImage instead of the RMG-K binary
-     * The "APPIMAGE" and "APPDIR" envvars are set for app images
-     */
-    if (getenv("APPIMAGE"))
-    {
-        //APPDIR is the root directory inside the app image
-        program = QString(getenv("APPDIR")) + "/AppRun";
-    }
-
-    m_exportProcess->setProgram(program);
+    m_exportProcess->setProgram(replayExportProgram());
 
     QStringList exportArguments = {
         "--export-krec", recordingPath,
@@ -2852,6 +2856,39 @@ void KailleraPlaybackDialog::onPlaybackExport()
                        exportSettings.includeChat,
                        exportSettings.labelPorts,
                        totalFrames);
+}
+
+void KailleraPlaybackDialog::onPlaybackExportReplays()
+{
+    const QString title = tr("Export Replays");
+    QString recordingPath;
+    const QString gameName = getSelectedRecordingGameName(&recordingPath);
+    if (gameName.isEmpty())
+    {
+        QMessageBox::warning(this, title, tr("Failed to read the selected recording."));
+        return;
+    }
+
+    auto* mainWindow = qobject_cast<UserInterface::MainWindow*>(parentWidget());
+    const QString romPath = mainWindow != nullptr ? mainWindow->ResolveKailleraRomByName(gameName) : QString();
+    if (romPath.isEmpty())
+    {
+        QMessageBox::warning(this, title,
+                             tr("Could not find a ROM for:\n%1\n\nMake sure the ROM is in the selected ROM "
+                                "directory and the ROM list is refreshed.").arg(gameName));
+        return;
+    }
+
+    CoreRomSettings romSettings;
+    if (CoreGetCachedRomHeaderAndSettings(std::filesystem::path(romPath.toStdU16String()), nullptr, nullptr, nullptr,
+                                          &romSettings) &&
+        !CoreCanRecordRomMatches(romSettings.MD5))
+    {
+        QMessageBox::information(this, title, tr("Match replays can't be made from this game:\n%1").arg(gameName));
+        return;
+    }
+
+    m_replayExports->add(QFileInfo(recordingPath).absoluteFilePath(), romPath);
 }
 
 void KailleraPlaybackDialog::onExportProcessOutput()
