@@ -36,6 +36,10 @@ static EmulatorProxy::CoreDoCommandFn s_DoCommand = nullptr;
 static std::vector<unsigned char>* s_JoinState = nullptr;
 static bool s_JoinStateLoading = false; // queued in the core
 static bool s_JoinStateFailed = false;
+static void (*s_StateLoadedCallback)(void) = nullptr;
+
+static constexpr int kMaxFramesWithoutInput = 3600;
+static constexpr int kMaxFramesAfterLastInput = 120;
 
 void InitializePifReplay(const KrecData* krecData)
 {
@@ -50,6 +54,7 @@ void InitializePifReplay(const KrecData* krecData)
     s_JoinState = nullptr;
     s_JoinStateLoading = false;
     s_JoinStateFailed = false;
+    s_StateLoadedCallback = nullptr;
 }
 
 void SetPifReplayJoinState(EmulatorProxy::CoreDoCommandFn doCommand, std::vector<unsigned char>* state)
@@ -70,6 +75,15 @@ void PifReplayStateLoaded(bool loaded)
         s_JoinStateFailed = true;
         s_ReplayFinished = true;
     }
+    else if (s_StateLoadedCallback != nullptr)
+    {
+        s_StateLoadedCallback();
+    }
+}
+
+void SetPifReplayStateLoadedCallback(void (*loaded)(void))
+{
+    s_StateLoadedCallback = loaded;
 }
 
 bool PifReplayJoinStateFailed(void)
@@ -109,6 +123,12 @@ int GetPifReplayPakMapAtFrameEnd(void)
 bool IsPifReplayFinished(void)
 {
     return s_ReplayFinished;
+}
+
+bool HasPifReplayStalled(void)
+{
+    const bool inputsLeft = s_KrecData != nullptr && s_InputFrameIndex < s_KrecData->totalInputFrames;
+    return s_FramesSinceInput > (inputsLeft ? kMaxFramesWithoutInput : kMaxFramesAfterLastInput);
 }
 
 void PifReplayCallback(struct pif* pifState)

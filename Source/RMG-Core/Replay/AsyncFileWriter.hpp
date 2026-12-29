@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -39,6 +40,17 @@ std::string BuildSessionFolderName(
     const std::array<std::array<char, 32>, 4>& playerNames,
     std::size_t maxBytes);
 
+// Where the matches of a converted recording ended up, in order. A recording can be converted
+// again, so a match whose file is already there keeps that one.
+struct PublishedFiles
+{
+    std::mutex mutex;
+    // Matches handed to the writer. One that's in neither list below couldn't be written.
+    std::size_t queued = 0;
+    std::vector<std::filesystem::path> written;
+    std::vector<std::filesystem::path> alreadyThere;
+};
+
 // Completed match payload moved off the emulation thread to AsyncFileWriter so
 // zlib compression, filename formatting, and disk I/O never stall frame pacing.
 // Either targetPath (explicit full path) or outputDir (worker formats stem + ".rmgr")
@@ -54,6 +66,8 @@ struct WriteJob
     // named after this time and the players of the session's first match, so every match of
     // one session shares a folder. 0 puts the file directly in outputDir.
     std::uint64_t sessionStartedAtEpochMillis = 0;
+    // Set for a converted recording's matches.
+    std::shared_ptr<PublishedFiles> published{};
 };
 
 // Persistent single-thread worker that deflate-compresses and atomically publishes

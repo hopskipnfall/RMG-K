@@ -1,12 +1,15 @@
 #ifndef CORE_REPLAY_REPLAYSESSION_HPP
 #define CORE_REPLAY_REPLAYSESSION_HPP
 
+#include "Cheats.hpp"
 #include "Replay/AsyncFileWriter.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -81,6 +84,16 @@ struct SessionRomPatches
     std::vector<Option> options;
 };
 
+// What a recording being converted knows about its session, in place of what a live one reads
+// from netplay, the clock and RMG-Core's own cheats and plugins.
+struct ConvertedSession
+{
+    std::uint64_t startedAtEpochMillis = 0;
+    std::vector<CoreAppliedCheatCode> cheats;
+    std::string gfxPluginFile;
+    std::string rspPluginFile;
+};
+
 // Session lifecycle hooks called from Emulation.cpp, Callback.cpp, and rmgk_gekko.cpp.
 // outputDir is where .rmgr files are written; the caller passes an absolute path so the
 // writer never depends on the working directory. netplaySession is true for Kaillera and
@@ -89,7 +102,14 @@ struct SessionRomPatches
 // so nothing says the game's memory still is where the recorder reads it.
 void OnEmulationStart(
     bool enabled, std::filesystem::path outputDir, bool netplaySession = false,
-    SessionRomPatches romPatches = {}) noexcept;
+    SessionRomPatches romPatches = {}, std::optional<ConvertedSession> converted = std::nullopt) noexcept;
+// A converted session's frame hook, in place of OnFrameSlow: the time the frame was played, and
+// who held each port then.
+void OnConvertedFrame(
+    std::uint64_t epochMillis, const std::array<std::array<char, 32>, 4>& playerNames) noexcept;
+// Where this converted session's matches went. Complete after FlushPendingWrites; null when
+// nothing was converted.
+std::shared_ptr<PublishedFiles> ConvertedFiles() noexcept;
 void OnEmulationStop() noexcept;
 void OnRollbackSessionStart() noexcept;
 // Flushes unconfirmed rollback matches on session reset. Pass continueRollback = true

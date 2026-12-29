@@ -900,6 +900,66 @@ void TestRomPatches()
     OnEmulationStop();
 }
 
+// A .krec played back to make its .rmgr files: everything a live session reads from its
+// surroundings comes from the recording instead.
+void TestConvertedSession()
+{
+    using namespace rmgk::replay;
+
+    UseSmash64UsRom();
+    SetPlayerNames("Live"); // of the netplay session this process may be in
+    constexpr std::uint64_t kStart = 1700000000000ULL;
+    std::array<std::array<char, 32>, 4> names{};
+    std::memcpy(names[0].data(), "Alice", 5u);
+    TempDirGuard dir("converted");
+
+    const auto convert = [&]() {
+        ConvertedSession session;
+        session.startedAtEpochMillis = kStart;
+        session.cheats.push_back({0u, 0x80123456u, 0x00000007u});
+        session.gfxPluginFile = "RMG-Video-Null.so";
+        session.rspPluginFile = "mupen64plus-rsp-hle.so";
+        OnEmulationStart(true, dir.path, true, {}, std::move(session));
+        CHECK(IsReplayArmed());
+        SetupMinimalVanillaNaMatch(0x16u, 1u);
+        OnConvertedFrame(kStart + 90000u, names);
+        SetupMinimalVanillaNaMatch(0x16u, 5u);
+        OnConvertedFrame(kStart + 90016u, names);
+        OnEmulationStop();
+        FlushWriter();
+        return ConvertedFiles();
+    };
+
+    const auto first = convert();
+    CHECK(first && first->queued == 1u && first->written.size() == 1u && first->alreadyThere.empty());
+    const auto files = ReadAllRmgr(dir.path);
+    CHECK(files.size() == 1u);
+    if (files.size() == 1u && files[0].ok)
+    {
+        const RmgrContents& file = files[0];
+        CHECK(file.recordedAtEpochMillis == kStart + 90000u);
+        CHECK(file.path.parent_path().filename().string().ends_with("-Alice"));
+        const std::size_t start = file.MatchStartPayload("Alice");
+        CHECK(start != 0u);
+        CHECK(FixedString(file.events, start + 133u + 0x10u, 32u) == "RMG-Video-Null");
+        CHECK(FixedString(file.events, start + 133u + 0x30u, 32u) == "mupen64plus-rsp-hle");
+        CHECK(file.SessionSetting(start, 0x50u) == 0xFFu);
+        // SessionSettings is followed by the recording's cheat.
+        CHECK(file.events[start + 133u + 81u] == static_cast<std::uint8_t>(CoreEventCode::CheatCode));
+        CHECK(ReadLe(file.events, start + 133u + 82u + 6u, 4u) == 0x80123456u);
+    }
+
+    // The same recording again: its match is left as it is.
+    const auto again = convert();
+    CHECK(again && again->queued == 1u && again->written.empty() && again->alreadyThere.size() == 1u);
+    CHECK(CountRmgrFiles(dir.path) == 1u);
+
+    // A live session after it takes nothing from it.
+    TempDirGuard live("after_converted");
+    CHECK(RecordOfflineMatch(live.path, false).MatchStartPayload("Live") != 0u);
+    CHECK(!ConvertedFiles());
+}
+
 void TestRollbackLoadAndConfirmHooks()
 {
     using namespace rmgk::replay;
@@ -1077,6 +1137,7 @@ int main()
     TestStateLoadDropsMatchInProgress();
     TestSessionFolders();
     TestRomPatches();
+    TestConvertedSession();
     TestRollbackLoadAndConfirmHooks();
     TestRollbackTimestamps();
 

@@ -4,6 +4,7 @@
 #include <RMG-Core/GameOptions.hpp>
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <utility>
@@ -291,7 +292,7 @@ class EmulatorProxy
 {
 public:
     bool init(const EmulatorConfig& config);
-    bool openRom(const std::string& romPath);
+    bool openRom(const std::filesystem::path& romPath);
     bool attachPlugins();
     void applyDeterministicSettings();
     // Starts the game from the save its match did, in memory only. Each
@@ -328,6 +329,7 @@ public:
     void readScreen(void* destination, int* width, int* height);
     void shutdown();
     m64p_dynlib_handle getAudioPluginHandle() const;
+    m64p_dynlib_handle getCoreHandle() const;
 
     using CoreDoCommandFn = m64p_error (*)(m64p_command, int, void*);
     CoreDoCommandFn coreDoCommand = nullptr;

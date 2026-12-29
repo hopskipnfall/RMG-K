@@ -5,8 +5,8 @@
 #include "FfmpegEncoder.hpp"
 #include "FrameCapture.hpp"
 #include "KrecParser.hpp"
+#include "KrecReplaySetup.hpp"
 #include "PifReplay.hpp"
-#include "n02_client.h"
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
@@ -15,15 +15,7 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 
-#include <RMG-Core/Cheats.hpp>
-#include <RMG-Core/Compression.hpp>
 #include <RMG-Core/Directories.hpp>
-#include <RMG-Core/Error.hpp>
-#include <RMG-Core/GameOptions.hpp>
-#include <RMG-Core/GameFixes.hpp>
-#include <RMG-Core/NetplaySave.hpp>
-#include <RMG-Core/NetplayControllers.hpp>
-#include <RMG-Core/RomSettings.hpp>
 #include <RMG-Core/Settings.hpp>
 
 #include <algorithm>
@@ -80,45 +72,28 @@ static void printExportError(const std::string& message)
     fprintf(stderr, "Replay export failed: %s\n", message.c_str());
 }
 
-static bool copyFileIfPresent(const std::filesystem::path& source, const std::filesystem::path& target)
-{
-    std::error_code errorCode;
-    if (!std::filesystem::exists(source, errorCode))
-    {
-        return false;
-    }
-
-    std::filesystem::create_directories(target.parent_path(), errorCode);
-    std::filesystem::copy_file(
-        source,
-        target,
-        std::filesystem::copy_options::overwrite_existing,
-        errorCode);
-    return !errorCode;
-}
-
 static void prepareConfigDirectory(const std::filesystem::path& configDirectory)
 {
     const std::filesystem::path userConfigDirectory = CoreGetUserConfigDirectory();
     const std::filesystem::path sharedDataDirectory = CoreGetSharedDataDirectory();
 
-    copyFileIfPresent(sharedDataDirectory / "mupen64plus.ini", configDirectory / "mupen64plus.ini");
+    CopyReplayFileIfPresent(sharedDataDirectory / "mupen64plus.ini", configDirectory / "mupen64plus.ini");
 
     const bool copiedPrimary =
-        copyFileIfPresent(userConfigDirectory / "GLideN64.ini", configDirectory / "GLideN64.ini") ||
-        copyFileIfPresent(sharedDataDirectory / "GLideN64.ini", configDirectory / "GLideN64.ini");
+        CopyReplayFileIfPresent(userConfigDirectory / "GLideN64.ini", configDirectory / "GLideN64.ini") ||
+        CopyReplayFileIfPresent(sharedDataDirectory / "GLideN64.ini", configDirectory / "GLideN64.ini");
 
     const bool copiedCustom =
-        copyFileIfPresent(userConfigDirectory / "GLideN64.custom.ini", configDirectory / "GLideN64.custom.ini") ||
-        copyFileIfPresent(sharedDataDirectory / "GLideN64.custom.ini", configDirectory / "GLideN64.custom.ini");
+        CopyReplayFileIfPresent(userConfigDirectory / "GLideN64.custom.ini", configDirectory / "GLideN64.custom.ini") ||
+        CopyReplayFileIfPresent(sharedDataDirectory / "GLideN64.custom.ini", configDirectory / "GLideN64.custom.ini");
 
     if (!copiedPrimary && copiedCustom)
     {
-        copyFileIfPresent(configDirectory / "GLideN64.custom.ini", configDirectory / "GLideN64.ini");
+        CopyReplayFileIfPresent(configDirectory / "GLideN64.custom.ini", configDirectory / "GLideN64.ini");
     }
     if (!copiedCustom && copiedPrimary)
     {
-        copyFileIfPresent(configDirectory / "GLideN64.ini", configDirectory / "GLideN64.custom.ini");
+        CopyReplayFileIfPresent(configDirectory / "GLideN64.ini", configDirectory / "GLideN64.custom.ini");
     }
 }
 
@@ -224,31 +199,6 @@ static bool parseOptions(const QCommandLineParser& parser,
     return true;
 }
 
-static std::filesystem::path getPluginPath(const char* category, const char* fileName)
-{
-    std::filesystem::path pluginDirectory = CoreGetPluginDirectory();
-    pluginDirectory /= category;
-    pluginDirectory /= fileName;
-    return pluginDirectory;
-}
-
-static bool requireExistingFile(const std::filesystem::path& path,
-                                const char* label,
-                                std::string* errorMessage)
-{
-    std::error_code errorCode;
-    if (std::filesystem::exists(path, errorCode))
-    {
-        return true;
-    }
-
-    if (errorMessage != nullptr)
-    {
-        *errorMessage = std::string("Missing ") + label + ": " + path.string();
-    }
-    return false;
-}
-
 static void removeFileIfPresent(const std::filesystem::path& path)
 {
     std::error_code errorCode;
@@ -301,20 +251,20 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
 #endif
 
     const std::filesystem::path corePath = CoreGetCoreDirectory() / (coreLibFileName + fileExt);
-    const std::filesystem::path inputPluginPath = getPluginPath("Input", ("RMG-Input" + fileExt).c_str());
-    const std::filesystem::path rspPluginPath = getPluginPath("RSP", ("mupen64plus-rsp-hle" + fileExt).c_str());
-    const std::filesystem::path gfxPluginPath = getPluginPath("GFX", ("mupen64plus-video-GLideN64" + fileExt).c_str());
-    const std::filesystem::path audioPluginPath = getPluginPath("Audio", ("RMG-Audio-Capture" + fileExt).c_str());
+    const std::filesystem::path inputPluginPath = KrecReplayPluginPath("Input", ("RMG-Input" + fileExt).c_str());
+    const std::filesystem::path rspPluginPath = KrecReplayPluginPath("RSP", ("mupen64plus-rsp-hle" + fileExt).c_str());
+    const std::filesystem::path gfxPluginPath = KrecReplayPluginPath("GFX", ("mupen64plus-video-GLideN64" + fileExt).c_str());
+    const std::filesystem::path audioPluginPath = KrecReplayPluginPath("Audio", ("RMG-Audio-Capture" + fileExt).c_str());
 
     const std::filesystem::path dataDirectory = CoreGetSharedDataDirectory();
 
-    if (!requireExistingFile(options.krecPath, "recording", errorMessage) ||
-        !requireExistingFile(options.romPath, "ROM", errorMessage) ||
-        !requireExistingFile(corePath, "core DLL/lib", errorMessage) ||
-        !requireExistingFile(inputPluginPath, "input plugin", errorMessage) ||
-        !requireExistingFile(rspPluginPath, "RSP plugin", errorMessage) ||
-        !requireExistingFile(gfxPluginPath, "graphics plugin", errorMessage) ||
-        !requireExistingFile(audioPluginPath, "audio capture plugin", errorMessage))
+    if (!RequireReplayFile(options.krecPath, "recording", errorMessage) ||
+        !RequireReplayFile(options.romPath, "ROM", errorMessage) ||
+        !RequireReplayFile(corePath, "core DLL/lib", errorMessage) ||
+        !RequireReplayFile(inputPluginPath, "input plugin", errorMessage) ||
+        !RequireReplayFile(rspPluginPath, "RSP plugin", errorMessage) ||
+        !RequireReplayFile(gfxPluginPath, "graphics plugin", errorMessage) ||
+        !RequireReplayFile(audioPluginPath, "audio capture plugin", errorMessage))
     {
         return false;
     }
@@ -355,7 +305,7 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
         getBytesWrittenFn = reinterpret_cast<AudioCaptureGetBytesWrittenFn>(GET_PROC(audioHandle, "audio_capture_get_bytes_written"));
     }
 
-    if (!emulator.openRom(options.romPath.string()))
+    if (!emulator.openRom(options.romPath))
     {
         shutdownGuard();
         if (errorMessage != nullptr)
@@ -378,205 +328,11 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
 
     emulator.applyDeterministicSettings();
 
-    // A match that started from save data has to replay from it too.
+    KrecReplaySetup replaySetup;
+    if (!SetUpKrecReplay(emulator, krecData, options.romPath, replaySetup, errorMessage))
     {
-        CoreNetplaySaveData saveData;
-        if (!krecData.saveData.empty() &&
-            !CoreDeserializeNetplaySaveData(krecData.saveData, saveData))
-        {
-            shutdownGuard();
-            if (errorMessage != nullptr)
-            {
-                *errorMessage = "The replay's save data is damaged";
-            }
-            return false;
-        }
-        std::vector<std::vector<uint8_t>> kinds(saveData.Kinds.begin(), saveData.Kinds.end());
-        if (!emulator.setSaveData(kinds))
-        {
-            shutdownGuard();
-            if (errorMessage != nullptr)
-            {
-                *errorMessage = "Failed to set the replay's save data";
-            }
-            return false;
-        }
-    }
-
-    // On the host's per-game ROM settings, when the match ran on those.
-    if (!krecData.romSettings.empty())
-    {
-        CoreNetplayRomSettings romSettings;
-        if (!CoreDeserializeNetplayRomSettings(krecData.romSettings, romSettings) ||
-            !emulator.setRomSettings(romSettings.SaveType, romSettings.DisableExtraMem, romSettings.TransferPak,
-                                     romSettings.CountPerOp, romSettings.SiDMADuration))
-        {
-            shutdownGuard();
-            if (errorMessage != nullptr)
-            {
-                *errorMessage = "Failed to set the replay's ROM settings";
-            }
-            return false;
-        }
-    }
-
-    // On its own controllers, when the match had them: its ports with their
-    // paks, or without any when the file has no record.
-    if (krecData.sessionControllers)
-    {
-        CoreNetplayControllers controllers;
-        if (!krecData.controllers.empty() &&
-            !CoreDeserializeNetplayControllers(krecData.controllers, controllers))
-        {
-            shutdownGuard();
-            if (errorMessage != nullptr)
-            {
-                *errorMessage = "The replay's controllers are damaged";
-            }
-            return false;
-        }
-        unsigned char paks[4] = {};
-        for (size_t i = 0; i < controllers.Paks.size(); i++)
-        {
-            paks[i] = static_cast<unsigned char>(controllers.Paks[i]);
-        }
-        if (!emulator.setSessionControllers(std::clamp(krecData.header.numPlayers, 1, 4), paks))
-        {
-            shutdownGuard();
-            if (errorMessage != nullptr)
-            {
-                *errorMessage = "Failed to set the replay's controllers";
-            }
-            return false;
-        }
-    }
-
-    // And with the game options it was played with: by id, made from this
-    // client's pack for this ROM.
-    {
-        CoreNetplayGameOptions gameOptions;
-        std::string romMd5;
-        if ((!krecData.gameOptions.empty() &&
-             !CoreDeserializeNetplayGameOptions(krecData.gameOptions, gameOptions, true)) ||
-            (!gameOptions.IsEmpty() &&
-             (!emulator.romMd5(romMd5) || !CoreResolveNetplayGameOptions(romMd5, gameOptions, true))))
-        {
-            const std::string error = !gameOptions.IsEmpty() && romMd5.empty()
-                ? "Failed to read the ROM's MD5 for the replay's game options" : CoreGetError();
-            shutdownGuard();
-            if (errorMessage != nullptr)
-            {
-                *errorMessage = error;
-            }
-            return false;
-        }
-        std::vector<CoreGameOptionPatch> patches;
-        for (const CoreNetplayGameOption& option : gameOptions.Options)
-        {
-            patches.insert(patches.end(), option.Patches.begin(), option.Patches.end());
-        }
-        if (!emulator.patchRom(patches))
-        {
-            shutdownGuard();
-            if (errorMessage != nullptr)
-            {
-                *errorMessage = "The replay's game options don't fit this ROM";
-            }
-            return false;
-        }
-        if (!emulator.setExtraRam(gameOptions.ExtraRam))
-        {
-            shutdownGuard();
-            if (errorMessage != nullptr)
-            {
-                *errorMessage = "Failed to set the replay's extra RAM";
-            }
-            return false;
-        }
-    }
-
-    // Then its game fixes, as CoreApplyGameFixes does: each where this ROM
-    // still has the code it fixes.
-    {
-        uint32_t gameFixes = 0;
-        if (!krecData.gameFixes.empty() && !CoreDeserializeNetplayGameFixes(krecData.gameFixes, gameFixes, true))
-        {
-            const std::string error = CoreGetError();
-            shutdownGuard();
-            if (errorMessage != nullptr)
-            {
-                *errorMessage = error;
-            }
-            return false;
-        }
-        if (gameFixes != 0)
-        {
-            for (const CoreGameFix& fix : CoreFindGameFixes(options.romPath, gameFixes))
-            {
-                emulator.patchRom(fix.Patches);
-            }
-        }
-    }
-
-    // And its host's cheats, as CoreApplyNetplayCheats does: one whose option
-    // is missing is left out, as it was in the match.
-    {
-        std::vector<CoreCheat> cheats;
-        std::string error;
-        if (!krecData.cheats.empty() && !CoreDeserializeReplayCheats(krecData.cheats, cheats))
-        {
-            error = CoreGetError();
-        }
-        // with the limits a match and its playback have
-        else if (!CoreSetNetplayCheats(cheats))
-        {
-            error = CoreGetError();
-        }
-        std::vector<CoreCheatCode> codes;
-        for (const CoreCheat& cheat : cheats)
-        {
-            if (error.empty() && CoreGetNetplayCheatCodes(cheat, codes) && !emulator.addCheat(cheat.Name, codes))
-            {
-                error = "Failed to set the replay's cheats";
-                break;
-            }
-        }
-        if (!error.empty())
-        {
-            shutdownGuard();
-            if (errorMessage != nullptr)
-            {
-                *errorMessage = error;
-            }
-            return false;
-        }
-    }
-
-    // A late joiner's replay starts from the state they joined from. From
-    // the file, so bounded before anything is allocated for it.
-    std::vector<unsigned char> joinState;
-    if (!krecData.joinState.empty())
-    {
-        uint32_t stateSize = 0;
-        if (n02::krecJoinStateSize(krecData.joinState, stateSize))
-        {
-            joinState.resize(stateSize);
-            if (!CoreZlibInflateExact(krecData.joinState.data() + 4, krecData.joinState.size() - 4,
-                                      joinState.data(), joinState.size()))
-            {
-                joinState.clear();
-            }
-        }
-        if (joinState.empty())
-        {
-            shutdownGuard();
-            if (errorMessage != nullptr)
-            {
-                *errorMessage = "The replay's game state is damaged";
-            }
-            return false;
-        }
-        std::string().swap(krecData.joinState);
+        shutdownGuard();
+        return false;
     }
 
     const std::filesystem::path tempVideoPath = options.outputPath.string() + ".tmp_v.mp4";
@@ -596,24 +352,6 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
     encoderConfig.height = options.renderHeight;
     encoderConfig.fps = options.fps;
     encoderConfig.crf = options.crf;
-
-    // A lobby match's replay needs the interrupt timing the match had.
-    if (!emulator.setRollbackMatchTiming(krecData.lobbyMatch))
-    {
-        shutdownGuard();
-        if (errorMessage != nullptr)
-        {
-            *errorMessage = "The core can't play the replay with its match's timing";
-        }
-        return false;
-    }
-
-    InitializePifReplay(&krecData);
-    if (!joinState.empty())
-    {
-        SetPifReplayJoinState(emulator.coreDoCommand, &joinState);
-    }
-    emulator.setPifCallback(PifReplayCallback);
 
     PortLabelConfig portLabelConfig;
     portLabelConfig.enabled = options.labelPorts;

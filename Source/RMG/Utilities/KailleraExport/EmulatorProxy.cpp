@@ -2,7 +2,11 @@
 #include "PifReplay.hpp"
 #include "VidExtProxy.hpp"
 
+#include <RMG-Core/Archive.hpp>
+#include <RMG-Core/File.hpp>
+
 #include <algorithm>
+#include <cctype>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
@@ -392,34 +396,25 @@ bool EmulatorProxy::init(const EmulatorConfig& config)
     return true;
 }
 
-bool EmulatorProxy::openRom(const std::string& romPath)
+bool EmulatorProxy::openRom(const std::filesystem::path& romPath)
 {
-    FILE* file = fopen(romPath.c_str(), "rb");
-    if (file == nullptr)
+    std::string extension = romPath.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    std::vector<char> romData;
+    std::filesystem::path extractedPath;
+    bool isDisk = false;
+    const bool read = extension == ".zip" || extension == ".7z"
+        ? CoreReadArchiveFile(romPath, extractedPath, isDisk, romData)
+        : CoreReadFile(romPath, romData);
+    if (!read || isDisk || romData.empty())
     {
-        writeLog(M64MSG_ERROR, "Cannot open ROM: %s", romPath.c_str());
+        writeLog(M64MSG_ERROR, "Failed to read ROM: %s", reinterpret_cast<const char*>(romPath.u8string().c_str()));
         return false;
     }
 
-    if (fseek(file, 0, SEEK_END) != 0)
-    {
-        fclose(file);
-        return false;
-    }
-
-    const long length = ftell(file);
-    rewind(file);
-
-    std::vector<uint8_t> romData(static_cast<size_t>(length));
-    if (fread(romData.data(), 1, romData.size(), file) != romData.size())
-    {
-        fclose(file);
-        writeLog(M64MSG_ERROR, "Failed to read ROM");
-        return false;
-    }
-    fclose(file);
-
-    const m64p_error result = coreDoCommand(M64CMD_ROM_OPEN, static_cast<int>(length), romData.data());
+    const m64p_error result = coreDoCommand(M64CMD_ROM_OPEN, static_cast<int>(romData.size()), romData.data());
     if (result != M64ERR_SUCCESS)
     {
         writeLog(M64MSG_ERROR, "M64CMD_ROM_OPEN failed with error %d", result);
@@ -746,6 +741,11 @@ void EmulatorProxy::shutdown()
     }
 
     ShutdownVidExt();
+}
+
+m64p_dynlib_handle EmulatorProxy::getCoreHandle() const
+{
+    return m_CoreHandle;
 }
 
 m64p_dynlib_handle EmulatorProxy::getAudioPluginHandle() const

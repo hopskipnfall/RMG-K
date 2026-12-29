@@ -112,6 +112,15 @@ uint32_t CoreGetNetplayGameFixes(void);
 std::string CoreSerializeNetplayGameFixes(uint32_t fixes);
 bool CoreDeserializeNetplayGameFixes(const std::string& in, uint32_t& fixes, bool replay = false);
 
+struct CoreAppliedGameFix
+{
+    // one of the CoreGameFix* bits
+    uint32_t Id = 0;
+    // CoreHashGameOptionPatches of the patches it made, in every copy of the
+    // code it fixes
+    uint64_t Hash = 0;
+};
+
 #ifdef CORE_INTERNAL
 // CoreOpenRom, with a cartridge open: finds the fixes the open ROM has a place
 // for in the bytes it opened (image), before anything patches them. A disk
@@ -123,15 +132,6 @@ void CoreFindOpenRomGameFixes(const void* image, size_t size);
 // setting's; synced: the staged ones; other netplay: none), each one only
 // where the ROM still has the code it expects. Logs each fix it applies.
 void CoreApplyGameFixes(bool offline, bool synced);
-
-struct CoreAppliedGameFix
-{
-    // one of the CoreGameFix* bits
-    uint32_t Id = 0;
-    // CoreHashGameOptionPatches of the patches it made, in every copy of the
-    // code it fixes
-    uint64_t Hash = 0;
-};
 
 // The fixes the last CoreApplyGameFixes put in the open ROM, by Id.
 std::vector<CoreAppliedGameFix> CoreGetAppliedGameFixes(void);

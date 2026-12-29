@@ -248,6 +248,28 @@ std::filesystem::path QueueTargetForLog(const WriteJob& job) noexcept
     return job.targetPath.empty() ? job.outputDir : job.targetPath;
 }
 
+// The file in dir that an earlier conversion of the same recording made for this match: named
+// for the same time and players, with another random id. Empty when there is none.
+std::filesystem::path FindConvertedFile(
+    const std::filesystem::path& dir, const std::filesystem::path& fileName)
+{
+    using View = std::basic_string_view<std::filesystem::path::value_type>;
+    constexpr std::size_t kIdAndExtension = 2u * kFileNameIdBytes + 5u; // 5: ".rmgr"
+    const View wanted = fileName.native();
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(dir, error), end; !error && it != end; it.increment(error))
+    {
+        const std::filesystem::path found = it->path().filename();
+        const View name = found.native();
+        if (name.size() == wanted.size() && found.extension() == ".rmgr" &&
+            name.substr(0, name.size() - kIdAndExtension) == wanted.substr(0, wanted.size() - kIdAndExtension))
+        {
+            return it->path();
+        }
+    }
+    return {};
+}
+
 // Full file path a job is (or would be) written to; runs on the worker thread only.
 std::filesystem::path DescribeJobTarget(const WriteJob& job) noexcept
 {
@@ -534,6 +556,17 @@ bool AsyncFileWriter::WriteJobToDisk(const WriteJob& job)
     const std::filesystem::path logTarget =
         !job.targetPath.empty() ? job.targetPath : (dir.empty() ? fileName : (dir / fileName));
 
+    if (job.published && job.targetPath.empty())
+    {
+        const std::filesystem::path existing = FindConvertedFile(dir, fileName);
+        if (!existing.empty())
+        {
+            std::lock_guard<std::mutex> lock(job.published->mutex);
+            job.published->alreadyThere.push_back(existing);
+            return true;
+        }
+    }
+
     std::vector<std::uint8_t> compressed;
     std::uint32_t uncompressedLen = 0;
     if (!CompressJobStream(job, compressed, uncompressedLen))
@@ -553,6 +586,11 @@ bool AsyncFileWriter::WriteJobToDisk(const WriteJob& job)
     if (!res.warning.empty())
     {
         this->Notify("Replay: replay published with warning (" + res.warning + ")", *res.path);
+    }
+    if (job.published)
+    {
+        std::lock_guard<std::mutex> lock(job.published->mutex);
+        job.published->written.push_back(*res.path);
     }
     return true;
 }

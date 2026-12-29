@@ -618,6 +618,34 @@ void TestWorkerFileNamingAndCollisionSuffixes()
         CHECK(std::filesystem::exists(folder / "20240101-000030-Bob-00000000.rmgr"));
     }
 
+    // Converting a recording again keeps the files of the first time, whose ids differ, and
+    // reports them; another time or other players are another match.
+    {
+        TempDirGuard convertedDir("worker_converted_again");
+        const auto convert = [&](std::uint64_t recordedAt, const char* player, std::uint8_t id) {
+            const auto files = std::make_shared<PublishedFiles>();
+            AsyncFileWriter writer;
+            CHECK(writer.Start());
+            WriteJob job;
+            job.outputDir = convertedDir.path;
+            job.playerNames = makeNames(player, "", "", "");
+            job.sessionStartedAtEpochMillis = epochMs;
+            job.header.recordedAtEpochMillis = recordedAt;
+            job.header.fileId[0] = id;
+            job.published = files;
+            job.events = MakeValidStream(1);
+            CHECK(writer.Enqueue(std::move(job)));
+            writer.Shutdown(std::chrono::seconds(10));
+            return files;
+        };
+        const auto first = convert(epochMs, "Alice", 0x11u);
+        CHECK(first->written.size() == 1u && first->alreadyThere.empty());
+        const auto again = convert(epochMs, "Alice", 0x22u);
+        CHECK(again->written.empty() && again->alreadyThere == first->written);
+        CHECK(convert(epochMs + 60000u, "Alice", 0x33u)->written.size() == 1u);
+        CHECK(convert(epochMs, "Alicf", 0x44u)->written.size() == 1u);
+    }
+
     // 7. End-to-end worker resolution from outputDir + playerNames with "-2", "-3" collision suffixes,
     // plus targetPath precedence over outputDir, plus the outputDir in warnings on reject/overflow.
     TempDirGuard dir("worker_naming");

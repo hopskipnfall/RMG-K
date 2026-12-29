@@ -40,8 +40,6 @@ enum class EncodeSlotState
 };
 
 static constexpr int kEncodeSlotCount = 2;
-static constexpr int kMaxFramesWithoutInput = 3600;
-static constexpr int kMaxFramesAfterLastInput = 120;
 static constexpr std::array<int, 4> kPortLabelCenterOffset720p = { 19, 0, -19, -70 };
 
 static EmulatorProxy* s_Emulator = nullptr;
@@ -52,8 +50,6 @@ static std::atomic<int> s_CapturedFrames = 0;
 static int s_SubmittedFrames = 0;
 static std::atomic<int> s_ExpectedFrameCount = 0; // so far, and one for each input left
 static int s_InputCount = 0;
-static int s_InputsRead = 0;
-static int s_FramesSinceInput = 0;
 static bool s_SpeedLimiterDisabled = false;
 static bool s_EncodeThreadStarted = false;
 static bool s_EncodeShutdown = false;
@@ -461,20 +457,6 @@ static void stopEncodeThread()
     s_EncodeThreadStarted = false;
 }
 
-// Once per frame: has the game stopped reading its controllers, so that it
-// won't get to the end of the replay? The number of frames can't tell: many
-// games read them in every second frame only, and loading screens may not
-// read them at all.
-static bool hasStoppedReadingInputs()
-{
-    const int inputsRead = GetPifReplayFrameIndex();
-    const int inputsLeft = std::max(0, s_InputCount - inputsRead);
-    s_FramesSinceInput = inputsRead != s_InputsRead ? 0 : s_FramesSinceInput + 1;
-    s_InputsRead = inputsRead;
-    s_ExpectedFrameCount = s_SubmittedFrames + 1 + inputsLeft;
-    return s_FramesSinceInput >= (inputsLeft > 0 ? kMaxFramesWithoutInput : kMaxFramesAfterLastInput);
-}
-
 } // namespace
 
 void InitializeFrameCapture(EmulatorProxy* emulator,
@@ -492,8 +474,6 @@ void InitializeFrameCapture(EmulatorProxy* emulator,
     s_SubmittedFrames = 0;
     s_ExpectedFrameCount = inputCount;
     s_InputCount = inputCount;
-    s_InputsRead = 0;
-    s_FramesSinceInput = 0;
     s_SpeedLimiterDisabled = false;
     s_EncodeThreadStarted = false;
     s_EncodeShutdown = false;
@@ -590,12 +570,13 @@ void FrameCaptureCallback(unsigned int)
         s_Emulator->setSessionPakMap(pakMap);
     }
 
-    if (s_ExpectedFrameCount > 0 &&
-        hasStoppedReadingInputs())
+    const int inputsRead = GetPifReplayFrameIndex();
+    s_ExpectedFrameCount = s_SubmittedFrames + 1 + std::max(0, s_InputCount - inputsRead);
+    if (HasPifReplayStalled())
     {
         fprintf(stderr,
                 "The game has stopped reading its controllers (%d of %d inputs read), stopping.\n",
-                s_InputsRead,
+                inputsRead,
                 s_InputCount);
         s_Emulator->stop();
         return;

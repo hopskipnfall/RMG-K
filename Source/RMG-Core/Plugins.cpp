@@ -428,6 +428,10 @@ CORE_EXPORT std::vector<CorePlugin> CoreGetAllPlugins(void)
     {
         std::string path = entry.path().string();
         std::string file = entry.path().filename().string();
+        if (entry.path().stem() == "RMG-Video-Null")
+        { // draws nothing: only for exporting match replays
+            continue;
+        }
         if (!entry.is_directory() &&
             path.ends_with(CORE_LIBRARY_EXT_STR))
         {

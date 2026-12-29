@@ -134,6 +134,9 @@ struct SessionState
     std::uint64_t startedAtEpochMillis = 0; // names the folder this session's files share
     std::array<std::array<char, 32>, 4> playerNamesScratch{};
     bool netplaySession = false;
+    std::optional<ConvertedSession> converted;
+    std::shared_ptr<PublishedFiles> convertedFiles;
+    std::array<std::array<char, 32>, 4> convertedNames{};
     std::vector<CoreAppliedCheatCode> rawCheatsScratch;
     std::vector<smash64::AppliedCheatView> cheatViewsScratch;
     std::uint64_t appliedCheatsGen = 0;
@@ -189,7 +192,7 @@ struct SessionState
     // so live UI cheat edits take effect on the next match without racing or blocking.
     void RefreshCheatsIfIdleOrWaiting() noexcept
     {
-        if (!this->recorder) { return; }
+        if (!this->recorder || this->converted) { return; }
         const auto phase = this->recorder->CurrentPhase();
         if (phase != smash64::Smash64Recorder::Phase::WaitingForMatch &&
             phase != smash64::Smash64Recorder::Phase::Idle) { return; }
@@ -207,7 +210,7 @@ struct SessionState
         // The idle-frame refresh can lose a try_lock race with the UI; a recording must
         // not miss a cheat change, so catch up with a blocking copy as the match opens.
         const std::uint64_t cheatsGen = CoreGetAppliedCheatsGeneration();
-        if (cheatsGen != this->appliedCheatsGen)
+        if (!this->converted && cheatsGen != this->appliedCheatsGen)
         {
             try
             {
@@ -221,10 +224,11 @@ struct SessionState
         for (std::size_t p = 0; p < 4u; ++p)
         {
             this->playerNamesScratch[p].fill('\0');
+            if (this->converted) { this->playerNamesScratch[p] = this->convertedNames[p]; }
 #ifdef RMGK_HAVE_P2P_TRANSPORT
             // recording_player_names is filled by netplay and playback and never cleared,
             // so an offline session must not read it.
-            if (this->netplaySession)
+            else if (this->netplaySession)
             {
                 std::memcpy(this->playerNamesScratch[p].data(), recording_player_names[p], 31u);
             }
@@ -236,6 +240,12 @@ struct SessionState
             view.playerNames[p] = std::string_view(this->playerNamesScratch[p].data(), len);
         }
         view.sessionSettings = ReadSessionSettings(this->romSettings, this->loadedFromState);
+        if (this->converted)
+        {
+            view.sessionSettings.gfxPlugin = MakePluginId(this->converted->gfxPluginFile);
+            view.sessionSettings.rspPlugin = MakePluginId(this->converted->rspPluginFile);
+            view.sessionSettings.frameBufferEmulation = kFbEmulationUnknown;
+        }
         view.cheats = this->cheatViewsScratch;
         std::uint32_t saveGen = 0;
         if (CoreGetRunningSaveData(this->saveScratch, saveGen))
@@ -265,7 +275,7 @@ std::optional<std::string_view> LookupSupportedRomGoodNameByMd5(std::string_view
 
 void OnEmulationStart(
     bool enabled, std::filesystem::path outputDir, bool netplaySession,
-    SessionRomPatches romPatches) noexcept
+    SessionRomPatches romPatches, std::optional<ConvertedSession> converted) noexcept
 {
     g_ReplayArmed.store(false, std::memory_order_relaxed);
     SessionState& s = Session();
@@ -316,7 +326,9 @@ void OnEmulationStart(
         s.romSettings = std::move(romSettings);
         s.netplaySession = netplaySession;
         s.outputDir = std::move(outputDir);
-        s.startedAtEpochMillis = NowEpochMillis();
+        s.converted = std::move(converted);
+        s.startedAtEpochMillis = s.converted ? s.converted->startedAtEpochMillis : NowEpochMillis();
+        s.convertedFiles = s.converted ? std::make_shared<PublishedFiles>() : nullptr;
         if (!s.recorder) { s.recorder = std::make_unique<smash64::RollbackRecorder>(); }
         // The writer outlives emulation sessions: matches queued when a session stops are
         // written in the background, and FlushPendingWrites() drains it at shutdown.
@@ -327,7 +339,8 @@ void OnEmulationStart(
         s.rawCheatsScratch.reserve(64u);
         s.cheatViewsScratch.reserve(64u);
         s.appliedCheatsGen = CoreGetAppliedCheatsGeneration();
-        CoreGetAppliedCheatCodes(s.rawCheatsScratch);
+        if (s.converted) { s.rawCheatsScratch = s.converted->cheats; }
+        else { CoreGetAppliedCheatCodes(s.rawCheatsScratch); }
         s.SyncCheatViewsFromRaw();
 
         smash64::SessionConfig cfg{
@@ -346,6 +359,12 @@ void OnEmulationStart(
                     WriteJob job;
                     job.outputDir = s.outputDir;
                     job.sessionStartedAtEpochMillis = s.startedAtEpochMillis;
+                    job.published = s.convertedFiles;
+                    if (job.published)
+                    {
+                        std::lock_guard<std::mutex> filesLock(job.published->mutex);
+                        ++job.published->queued;
+                    }
                     job.playerNames = match.playerNames;
                     job.header = std::move(match.header);
                     job.events = std::move(match.events);
@@ -384,6 +403,24 @@ void OnFrameSlow() noexcept
     if (!s.recorder) { return; }
     s.RefreshCheatsIfIdleOrWaiting();
     s.recorder->StepFrame(s.LiveRdram(), NowEpochMillis());
+}
+
+void OnConvertedFrame(
+    std::uint64_t epochMillis, const std::array<std::array<char, 32>, 4>& playerNames) noexcept
+{
+    if (!IsReplayArmed()) { return; }
+    SessionState& s = Session();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.recorder || !s.converted) { return; }
+    s.convertedNames = playerNames;
+    s.recorder->StepFrame(s.LiveRdram(), epochMillis);
+}
+
+std::shared_ptr<PublishedFiles> ConvertedFiles() noexcept
+{
+    SessionState& s = Session();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.convertedFiles;
 }
 
 void OnRollbackFrameSlow(int gekkoFrame) noexcept
