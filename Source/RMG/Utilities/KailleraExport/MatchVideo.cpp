@@ -38,7 +38,7 @@ bool MatchVideo::capture(int inputsRead)
     // The callback runs after the input was consumed. Keep all rendered
     // frames between reads, including pauses, on the same source clock.
     const bool writing = inputsRead > range.start && inputsRead <= range.start + range.length;
-    if (m_lastProgress < 0 || inputsRead - m_lastProgress >= 60 || (writing && !m_frames))
+    if (m_lastProgress < 0 || inputsRead - m_lastProgress >= 60 || (writing && (!m_frames || lastFrame(inputsRead))))
     {
         fprintf(stderr, "Match progress: %d %d %d %d %d %d\n", range.number, m_index + 1,
                 int(m_ranges.size()), int(writing), inputsRead, m_ranges.last().start + m_ranges.last().length);

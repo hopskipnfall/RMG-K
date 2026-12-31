@@ -8,10 +8,12 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 #include "PlaybackList.hpp"
+#include "ReplayMatches.hpp"
 #include "UserInterface/Dialog/Lobby/LobbyTheme.hpp"
 
 #include <QComboBox>
 #include <QHeaderView>
+#include <QScrollBar>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QMenu>
@@ -35,6 +37,14 @@ bool PlaybackItem::operator<(const QTreeWidgetItem& other) const
         return treeWidget()->header()->sortIndicatorOrder() == Qt::AscendingOrder ? game < next : game > next;
     }
     const int column = treeWidget()->sortColumn();
+    if (column == ColumnPlayers)
+    {
+        auto names = [](const QTreeWidgetItem& item) {
+            const QStringList sides = item.data(0, kScoreNamesRole).toStringList();
+            return sides.isEmpty() ? item.text(ColumnPlayers) : sides.join(QLatin1Char(' '));
+        };
+        return QString::localeAwareCompare(names(*this).toCaseFolded(), names(other).toCaseFolded()) < 0;
+    }
     if (column == ColumnDate || column == ColumnDuration)
         return data(column, Qt::UserRole).toLongLong() < other.data(column, Qt::UserRole).toLongLong();
     return QTreeWidgetItem::operator<(other);
@@ -54,21 +64,23 @@ QColor playerInk(int player)
     return Theme::mix(hue, t.ink, t.dark ? 0.63 : 0.55);
 }
 
-QString disclosure(int games)
+QString disclosure(int games, bool includesUnreadable)
 {
+    if (includesUnreadable)
+        return games == 1 ? PlaybackList::tr("1 file") : PlaybackList::tr("%1 files").arg(games);
     return games == 1 ? PlaybackList::tr("1 match") : PlaybackList::tr("%1 matches").arg(games);
 }
 
-QRect disclosureRect(const QRect& row, int games)
+QRect disclosureRect(const QRect& row, const QString& caption)
 {
-    const int width = QFontMetrics(Theme::uiFont(12, QFont::DemiBold)).horizontalAdvance(disclosure(games)) + 44;
+    const int width = QFontMetrics(Theme::uiFont(12, QFont::DemiBold)).horizontalAdvance(caption) + 44;
     return QRect(row.right() - width - 14, row.center().y() - 15, width, 31);
 }
 
-QRect buildRect(const QRect& row, int games, const QString& caption)
+QRect buildRect(const QRect& row, const QString& disclosureText, const QString& caption)
 {
     const int width = qMin(row.width() / 2, QFontMetrics(Theme::uiFont(12, QFont::DemiBold)).horizontalAdvance(caption) + 24);
-    const int end = games ? disclosureRect(row, games).left() - 9 : row.right() - 14;
+    const int end = disclosureText.isEmpty() ? row.right() - 14 : disclosureRect(row, disclosureText).left() - 9;
     return QRect(end - width, row.center().y() - 15, width, 31);
 }
 
@@ -160,14 +172,13 @@ public:
         QStringList info = {field(ColumnGame)};
         if (number)
         {
-            label(QRect(row.left() + 16, row.top(), 36, row.height()), QString::number(number), bold, t.muted, Qt::AlignCenter);
+            label(QRect(row.left() + 16, row.top(), 36, row.height()), index.data(kUnreadableRole).toBool() ? QStringLiteral("⚠") : QString::number(number), bold, t.muted, Qt::AlignCenter);
             title = index.data(kLineupRole).toString();
             if (!index.data(kDesyncRole).toString().isEmpty())
                 info.prepend(QStringLiteral("⚠  ") + index.data(kDesyncRole).toString());
             QString outcome = field(ColumnResult);
-            const QString rating = index.data(kRatingRole).toString();
-            if (rating == PlaybackList::tr("Unsupported") && index.parent().data(kLooseRole).toBool())
-                info.prepend(QStringLiteral("⚠  ") + rating);
+            if (index.data(kRatingRole).toInt() == int(ReplayMatches::Match::Rating::Unsupported))
+                info.prepend(QStringLiteral("⚠  ") + PlaybackList::tr("Unsupported"));
             const QString stocks = index.data(kStocksRole).toString();
             const QFontMetrics metrics(bold);
             const int needed = metrics.horizontalAdvance(outcome) + 28;
@@ -206,15 +217,17 @@ public:
             info << field(ColumnDate);
             if (index.data(kLooseRole).toBool())
                 info << PlaybackList::tr("Match files only");
+            QString disclosureText;
             if (games)
             {
-                const QRect box = disclosureRect(row, games);
+                disclosureText = disclosure(games, index.model()->index(games - 1, 0, index).data(kUnreadableRole).toBool());
+                const QRect box = disclosureRect(row, disclosureText);
                 end = box.left();
                 p->setPen(expanded ? t.accent : t.line2);
                 p->setBrush(expanded ? t.accentTint : t.panel2);
                 p->drawRoundedRect(box, 7, 7);
                 p->setBrush(Qt::NoBrush);
-                label(box.adjusted(11, 0, -23, 0), disclosure(games), bold, t.ink);
+                label(box.adjusted(11, 0, -23, 0), disclosureText, bold, t.ink);
                 const QPoint c(box.right() - 15, box.center().y());
                 const int dy = expanded ? -2 : 2;
                 p->setPen(QPen(t.ink2, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
@@ -222,12 +235,14 @@ public:
             }
             const QString action = index.data(kBuildActionRole).toString();
             QString status = index.data(kBuildLabelRole).toString();
-            if (!games && status.isEmpty() && action.isEmpty())
+            if (index.data(kUnreadableRole).toBool())
+                status = PlaybackList::tr("Can’t read");
+            else if (!games && status.isEmpty() && action.isEmpty())
                 status = index.data(kScanningRole).toBool() ? PlaybackList::tr("Finding matches…")
                                                             : PlaybackList::tr("Whole recording only");
             if (!action.isEmpty() && (!games || !status.isEmpty()))
             {
-                const QRect box = buildRect(row, games, action);
+                const QRect box = buildRect(row, disclosureText, action);
                 end = box.left() - 6;
                 p->setPen(t.line2);
                 p->setBrush(t.panel2);
@@ -273,6 +288,12 @@ public:
 };
 } // namespace
 
+static QString disclosureText(const QTreeWidgetItem* item)
+{
+    const int n = item->childCount();
+    return n ? disclosure(n, item->child(n - 1)->data(0, kUnreadableRole).toBool()) : QString();
+}
+
 void PlaybackItem::updateDescription()
 {
     QStringList lines;
@@ -280,19 +301,83 @@ void PlaybackItem::updateDescription()
         if (!text(column).isEmpty())
             lines << text(column);
     if (childCount())
-        lines << disclosure(childCount());
+        lines << disclosureText(this);
     if (data(0, kStocksRole).isValid())
         lines << data(0, kStocksRole).toString();
     for (int column : {ColumnPlayers, ColumnDuration})
         if (!toolTip(column).isEmpty())
             lines << toolTip(column);
-    for (int role : {kBuildLabelRole, kBuildActionRole, kBuildReasonRole, kRatingRole, kReasonRole, kDesyncRole})
+    if (data(0, kRatingRole).isValid())
+    {
+        using Rating = ReplayMatches::Match::Rating;
+        const auto rating = Rating(data(0, kRatingRole).toInt());
+        lines << (rating == Rating::Replayable ? PlaybackList::tr("Replayable")
+                : rating == Rating::Unsupported ? PlaybackList::tr("Unsupported") : PlaybackList::tr("Unknown"));
+    }
+    for (int role : {kBuildLabelRole, kBuildActionRole, kBuildReasonRole, kReasonRole, kDesyncRole})
         if (!data(0, role).toString().isEmpty())
             lines << data(0, role).toString();
     if (!text(ColumnFile).isEmpty())
         lines << text(ColumnFile) + QStringLiteral("  ·  ") + text(ColumnSize);
     setData(0, Qt::AccessibleTextRole, lines.join(QStringLiteral(", ")));
     setToolTip(0, QStringLiteral("<div>") + lines.join('\n').toHtmlEscaped().replace('\n', QStringLiteral("<br>")) + QStringLiteral("</div>"));
+}
+
+// Several groups can share a folder, and two recordings can share a
+// match file. Identify a row by its session and its own file together.
+static QString rowKey(const QTreeWidgetItem* item)
+{
+    if (!item)
+        return {};
+    const auto* session = item->parent() ? item->parent() : item;
+    QString key = session->data(0, kPathRole).toString();
+    if (session->data(0, kLooseRole).toBool() && session->childCount())
+        key += QChar(0) + session->child(0)->data(0, kPathRole).toString();
+    if (item->parent())
+        key += QChar(0) + item->data(0, kPathRole).toString();
+    return key;
+}
+
+PlaybackList::ViewState PlaybackList::saveView() const
+{
+    ViewState state;
+    state.selected = rowKey(selectedItems().value(0));
+    state.scroll = verticalScrollBar()->value();
+    if (auto* top = itemAt(QPoint(1, 0)))
+    {
+        state.top = rowKey(top);
+        state.offset = visualItemRect(top).top();
+    }
+    for (int i = 0; i < topLevelItemCount(); ++i)
+        if (topLevelItem(i)->isExpanded())
+            state.expanded.insert(rowKey(topLevelItem(i)));
+    return state;
+}
+
+void PlaybackList::restoreView(const ViewState& state)
+{
+    QTreeWidgetItem* selected = nullptr;
+    QTreeWidgetItem* top = nullptr;
+    for (int i = 0; i < topLevelItemCount(); ++i)
+    {
+        auto* session = topLevelItem(i);
+        session->setExpanded(session->childCount() && state.expanded.contains(rowKey(session)));
+        for (int j = -1; j < (session->isExpanded() ? session->childCount() : 0); ++j)
+        {
+            auto* item = j < 0 ? session : session->child(j);
+            const QString key = rowKey(item);
+            if (!key.isEmpty() && key == state.selected)
+                selected = item;
+            if (key == state.top)
+                top = item;
+        }
+    }
+    if (!selected)
+        clearSelection();
+    setCurrentItem(selected);
+    doItemsLayout();
+    auto* bar = verticalScrollBar();
+    bar->setValue(top ? bar->value() + visualItemRect(top).top() - state.offset : state.scroll);
 }
 
 PlaybackList::PlaybackList(QWidget* parent) : QTreeWidget(parent)
@@ -335,7 +420,7 @@ QComboBox* PlaybackList::makeSortBox(QWidget* parent)
 bool PlaybackList::onDisclosure(const QPoint& pos) const
 {
     auto* item = itemAt(pos);
-    return item && item->childCount() && disclosureRect(visualItemRect(item), item->childCount()).contains(pos);
+    return item && item->childCount() && disclosureRect(visualItemRect(item), disclosureText(item)).contains(pos);
 }
 
 bool PlaybackList::onBuild(const QPoint& pos) const
@@ -344,7 +429,7 @@ bool PlaybackList::onBuild(const QPoint& pos) const
     if (!item || (item->childCount() && item->data(0, kBuildLabelRole).toString().isEmpty()))
         return false;
     const QString action = item->data(0, kBuildActionRole).toString();
-    return !action.isEmpty() && buildRect(visualItemRect(item), item->childCount(), action).contains(pos);
+    return !action.isEmpty() && buildRect(visualItemRect(item), disclosureText(item), action).contains(pos);
 }
 
 void PlaybackList::contextMenuEvent(QContextMenuEvent* event)
@@ -387,7 +472,9 @@ void PlaybackList::mousePressEvent(QMouseEvent* event)
 
 void PlaybackList::mouseDoubleClickEvent(QMouseEvent* event)
 {
-    if (!onDisclosure(event->pos()) && !onBuild(event->pos()))
+    if (onDisclosure(event->pos()))
+        mousePressEvent(event);
+    else if (!onBuild(event->pos()))
         QTreeWidget::mouseDoubleClickEvent(event);
 }
 

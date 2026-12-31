@@ -164,6 +164,8 @@ void ReplayBuildQueue::readLine(const QString& line)
         m_written = match.captured(1).toInt();
         m_alreadyThere = match.captured(2).toInt();
     }
+    else if (line.startsWith(QStringLiteral("Wrote ")))
+        ++m_written;
     else if (line.startsWith(QStringLiteral("Replay export incomplete: ")))
     {
         m_incomplete = true;
@@ -183,7 +185,13 @@ void ReplayBuildQueue::finish(const QString& problem)
     if (m_canceling)
         report(path, {Canceled});
     else if (!problem.isEmpty() || m_incomplete)
-        report(path, {Failed, -1, !problem.isEmpty() ? problem : tr("Playback ended early.")});
+    {
+        const int count = m_written + m_alreadyThere;
+        QString reason = !problem.isEmpty() ? problem : tr("Playback ended early.");
+        if (count)
+            reason.prepend(count == 1 ? tr("Found one match. ") : tr("Found %1 matches. ").arg(count));
+        report(path, {Failed, -1, reason});
+    }
     else
         report(path, {m_written + m_alreadyThere > 0 ? Finished : NoGames});
     // Even a failed job may have produced some files.

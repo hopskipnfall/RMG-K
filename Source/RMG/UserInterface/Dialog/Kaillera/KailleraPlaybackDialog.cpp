@@ -216,7 +216,7 @@ static QTreeWidgetItem* selectedPlaybackItem(const QTreeWidget* list)
         return nullptr;
     }
     const QList<QTreeWidgetItem*> selected = list->selectedItems();
-    return selected.isEmpty() ? list->currentItem() : selected.first();
+    return selected.value(0);
 }
 
 // the recording's row a row is or belongs to
@@ -609,6 +609,10 @@ void KailleraPlaybackDialog::setupUI()
 
     connect(m_playbackList, &PlaybackList::playRequested, this, &KailleraPlaybackDialog::onPlaybackPlay);
     connect(m_playbackList, &QTreeWidget::itemSelectionChanged, this, &KailleraPlaybackDialog::onPlaybackSelectionChanged);
+    // A user's new selection supersedes a pending refresh.
+    connect(m_playbackList, &QTreeWidget::itemSelectionChanged, this, [this]() { m_refreshView.reset(); });
+    connect(m_playbackList, &QTreeWidget::itemExpanded, this, [this]() { m_refreshView.reset(); });
+    connect(m_playbackList, &QTreeWidget::itemCollapsed, this, [this]() { m_refreshView.reset(); });
     // a selected entry that's folded away hands the selection to its recording
     connect(m_playbackList, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem* recording) {
         QTreeWidgetItem* selected = selectedPlaybackItem(m_playbackList);
@@ -879,7 +883,8 @@ void KailleraPlaybackDialog::updateNowShowing()
     const QString path = timelineRecordingPath();
     auto* entry = selectedPlaybackItem(m_playbackList);
     const auto* session = recordingRow(entry);
-    const bool loose = path.isEmpty() && session && session->data(0, kLooseRole).toBool();
+    const bool unreadable = path.isEmpty() && entry && entry->data(0, kUnreadableRole).toBool();
+    const bool loose = unreadable || (path.isEmpty() && session && session->data(0, kLooseRole).toBool());
     m_timeline->setVisible(!loose);
     m_speedLabel->setVisible(!loose);
     m_speedCombo->setVisible(!loose);
@@ -890,13 +895,19 @@ void KailleraPlaybackDialog::updateNowShowing()
         m_titleLabel->setRole(LobbyTheme::Role::Ink);
         m_subtitleLabel->setRole(LobbyTheme::Role::Muted);
         const QString reason = entry->data(0, kReasonRole).toString();
-        if (entry->parent())
+        if (unreadable)
         {
-            const QString rating = entry->data(0, kRatingRole).toString();
+            m_titleLabel->setText(entry->text(ColumnFile));
+            m_subtitleLabel->setText(reason);
+        }
+        else if (entry->parent())
+        {
+            using Rating = ReplayMatches::Match::Rating;
+            const auto rating = Rating(entry->data(0, kRatingRole).toInt());
             m_titleLabel->setText(tr("%1 · %2").arg(entry->text(ColumnDate), entry->text(ColumnPlayers)));
-            if (rating == tr("Unknown"))
+            if (rating == Rating::Unknown)
                 m_subtitleLabel->setText(tr("RMG-K can’t play match files without the session recording yet. This kind of match is untested."));
-            else if (rating == tr("Unsupported"))
+            else if (rating == Rating::Unsupported)
                 m_subtitleLabel->setText(reason.isEmpty() ? tr("Unsupported match.") : reason);
             else
                 m_subtitleLabel->setText(tr("RMG-K can’t play match files without the session recording yet."));
@@ -943,6 +954,8 @@ void KailleraPlaybackDialog::updateNowShowing()
         const auto* selection = match ? match : item;
         m_frameLabel->setText(selection ? selection->text(ColumnDuration) : QString());
     }
+    if (match && !match->data(0, kReasonRole).toString().isEmpty())
+        m_subtitleLabel->setText(match->data(0, kReasonRole).toString());
     if (!match && item && !item->data(0, kBuildReasonRole).toString().isEmpty())
         m_subtitleLabel->setText(item->data(0, kBuildReasonRole).toString());
     m_shownMatchKey = matchKey(match);
@@ -974,18 +987,19 @@ void KailleraPlaybackDialog::updateListState()
     m_btnShowFile->setText(hasFile ? tr("Show File") : tr("Open Folder"));
     m_btnShowFile->setToolTip(hasFile ? plainToolTip(entry->data(0, kPathRole).toString()) : QString());
     m_btnPlay->setText(match ? tr("Play Match") : tr("Play Entire Session"));
-    m_btnPlay->setEnabled(entry && !loose);
+    const bool playable = entry && !loose && !entry->data(0, kUnreadableRole).toBool();
+    m_btnPlay->setEnabled(playable);
     m_btnPlay->setToolTip(loose ? tr("This version requires a session recording (.krec) for playback.") : QString());
-    m_btnExport->setEnabled(entry && !loose && !m_exportProcess);
+    m_btnExport->setEnabled(playable && !m_exportProcess);
 
     const QString path = session ? session->data(0, kPathRole).toString() : QString();
     const auto state = m_replayExports->status(path).state;
     const bool busy = (!path.isEmpty() && path == m_activeRecordingPath) || m_exportProcess ||
         state == ReplayBuildQueue::Waiting || state == ReplayBuildQueue::Building;
     m_btnPBDelete->setText(match ? tr("Delete Match…") : tr("Delete Session…"));
-    m_btnPBDelete->setEnabled(entry && !busy && !session->data(0, kScanningRole).toBool());
+    m_btnPBDelete->setEnabled(entry && !busy && !m_scanPending);
     m_btnPBDelete->setToolTip(busy ? tr("Wait for playback, building or export to finish.")
-        : session && session->data(0, kScanningRole).toBool() ? tr("Wait while RMG-K finds this session’s matches.") : QString());
+        : m_scanPending ? tr("Wait while RMG-K finds this session’s matches.") : QString());
 }
 
 void KailleraPlaybackDialog::applyPlaybackTheme()
@@ -1178,6 +1192,7 @@ void KailleraPlaybackDialog::populatePlaybackList()
 {
     if (!m_playbackList) return;
 
+    QSignalBlocker block(m_playbackList);
     m_matchScanner.cancel();
     m_matchStarts.clear();
     m_buildRoms.clear();
@@ -1211,7 +1226,12 @@ void KailleraPlaybackDialog::populatePlaybackList()
         file.seekg(0, std::ios::beg);
         char* filebuf = (char*)malloc((size_t)len + 1);
         if (!filebuf) { file.close(); continue; }
-        file.read(filebuf, len);
+        if (!file.read(filebuf, len) ||
+            ReplayMatches::IsProject64kRecording(reinterpret_cast<const std::uint8_t*>(filebuf), size_t(len)))
+        {
+            free(filebuf);
+            continue;
+        }
         file.close();
 
         char VER[5];
@@ -1324,7 +1344,8 @@ void KailleraPlaybackDialog::populatePlaybackList()
                 if (type == 0x12)
                 {
                     if (scan + 2 > scanEnd) break;
-                    unsigned short rlen = *(unsigned short*)scan;
+                    unsigned short rlen;
+                    memcpy(&rlen, scan, sizeof(rlen));
                     scan += 2;
                     if (rlen > 0)
                     {
@@ -1424,12 +1445,20 @@ void KailleraPlaybackDialog::populatePlaybackList()
     }
 
     m_playbackList->setSortingEnabled(true);
-    if (m_playbackList->topLevelItemCount())
+    if (m_refreshView)
+    {
+        auto view = *m_refreshView;
+        if (ReplayMatchScanner::isAvailable())
+            view.selected.clear();
+        m_playbackList->restoreView(view);
+    }
+    else if (m_playbackList->topLevelItemCount())
         m_playbackList->setCurrentItem(m_playbackList->topLevelItem(0));
-
-    updateListState();
-    updateNowShowing();
+    block.unblock();
     startMatchScan();
+    onPlaybackSelectionChanged();
+    if (!m_scanPending)
+        m_refreshView.reset();
 }
 
 void KailleraPlaybackDialog::startMatchScan()
@@ -1439,10 +1468,7 @@ void KailleraPlaybackDialog::startMatchScan()
         return;
     }
 
-    // A new scan may link previously standalone files to recordings.
-    for (int row = m_playbackList->topLevelItemCount() - 1; row >= 0; --row)
-        if (m_playbackList->topLevelItem(row)->data(0, kLooseRole).toBool())
-            delete m_playbackList->takeTopLevelItem(row);
+    m_scanPending = true;
     updateListState();
 
     // in the order listed: the ones in view first
@@ -1450,9 +1476,11 @@ void KailleraPlaybackDialog::startMatchScan()
     QVector<ReplayMatchScanner::Recording> recordings;
     for (int row = 0; row < m_playbackList->topLevelItemCount(); row++)
     {
-        const QTreeWidgetItem* item = m_playbackList->topLevelItem(row);
+        auto* item = m_playbackList->topLevelItem(row);
         if (item->data(0, kLooseRole).toBool())
             continue;
+        item->setData(0, kScanningRole, true);
+        updateBuildAction(item);
         recordings.append({recordsDir.absoluteFilePath(item->text(ColumnFile)),
                            item->data(ColumnDate, kTimestampRole).toLongLong(),
                            item->data(ColumnDuration, Qt::UserRole).toLongLong()});
@@ -1465,6 +1493,8 @@ void KailleraPlaybackDialog::startMatchScan()
 
 void KailleraPlaybackDialog::takeMatchResults()
 {
+    if (!m_scanPending)
+        return;
     // Check completion before draining results so the final batch is
     // consumed even when the worker finishes during this timer tick.
     const bool finished = !m_matchScanner.isRunning();
@@ -1472,25 +1502,28 @@ void KailleraPlaybackDialog::takeMatchResults()
     std::vector<ReplayMatchScanner::LooseSession> loose;
     if (finished)
         loose = m_matchScanner.takeLooseSessions();
-    if (results.empty() && loose.empty())
+    if (results.empty() && !finished)
     {
         return;
     }
 
+    QSignalBlocker block(m_playbackList);
+    auto view = m_refreshView ? *m_refreshView : m_playbackList->saveView();
+    if (m_refreshView && !finished)
+        view.selected.clear();
+    m_playbackList->setSortingEnabled(false);
     QHash<QString, QTreeWidgetItem*> rows;
-    for (int row = 0; row < m_playbackList->topLevelItemCount(); row++)
+    for (int row = m_playbackList->topLevelItemCount() - 1; row >= 0; --row)
     {
-        QTreeWidgetItem* item = m_playbackList->topLevelItem(row);
+        auto* item = m_playbackList->topLevelItem(row);
+        if (item->data(0, kLooseRole).toBool())
+        {
+            if (finished)
+                delete m_playbackList->takeTopLevelItem(row);
+            continue;
+        }
         rows.insert(item->text(ColumnFile), item);
     }
-
-    // the selection is put back once everything is sorted again
-    QTreeWidgetItem* selected = selectedPlaybackItem(m_playbackList);
-    QTreeWidgetItem* recording = recordingRow(selected);
-    const bool child = selected != nullptr && selected != recording;
-    const qint64 start = child ? selected->data(ColumnDate, kStartRole).toLongLong() : 0;
-
-    m_playbackList->setSortingEnabled(false);
     for (const ReplayMatchScanner::Result& result : results)
     {
         const auto row = rows.constFind(QFileInfo(result.path).fileName());
@@ -1508,6 +1541,7 @@ void KailleraPlaybackDialog::takeMatchResults()
         setMatches(*row, result.matches);
         updateBuildAction(*row);
     }
+    QHash<QString, PlaybackItem*> looseRows;
     for (const auto& session : loose)
     {
         if (session.matches.empty())
@@ -1521,29 +1555,68 @@ void KailleraPlaybackDialog::takeMatchResults()
         item->setText(ColumnPlayers, QStringLiteral("?"));
         item->setText(ColumnGame, session.game);
         setMatches(item, session.matches);
+        looseRows.insert(session.folder, item);
         item->updateDescription();
         m_playbackList->addTopLevelItem(item);
     }
-    m_playbackList->setSortingEnabled(true);
-    if (!selected && m_playbackList->topLevelItemCount())
-        m_playbackList->setCurrentItem(m_playbackList->topLevelItem(0));
-
-    if (child && selectedPlaybackItem(m_playbackList) != selected)
+    if (finished)
     {
-        // rebuilt: the same match, else the recording
-        QTreeWidgetItem* again = recording;
-        for (int i = 0; i < recording->childCount(); i++)
+        // Refresh unreadable entries even when the playable matches did not change.
+        for (auto* row : rows)
         {
-            const QTreeWidgetItem* other = recording->child(i);
-            if (other->data(ColumnDate, kStartRole).toLongLong() == start)
-            {
-                again = recording->child(i);
-            }
+            while (row->childCount() && row->child(row->childCount() - 1)->data(0, kUnreadableRole).toBool())
+                delete row->takeChild(row->childCount() - 1);
+            static_cast<PlaybackItem*>(row)->updateDescription();
         }
-        m_playbackList->setCurrentItem(again);
+        for (const auto& file : m_matchScanner.takeUnreadableFiles())
+        {
+            using Kind = ReplayMatchScanner::UnreadableFile::Kind;
+            if (file.kind == Kind::BeingWritten)
+                continue;
+            auto* parent = file.recording.isEmpty() ? looseRows.value(file.looseSession)
+                : rows.value(QFileInfo(file.recording).fileName());
+            const QFileInfo info(file.path);
+            auto* item = new PlaybackItem();
+            item->setData(0, kUnreadableRole, true);
+            item->setData(0, kReasonRole, file.reason);
+            item->setData(0, kPathRole, info.absoluteFilePath());
+            item->setText(ColumnFile, info.fileName());
+            item->setText(ColumnSize, playbackSizeText(info.size()));
+            item->setText(ColumnGame, file.kind == Kind::NewerVersion ? tr("Update RMG-K to read this file") : tr("Unreadable match file"));
+            if (parent)
+            {
+                item->setData(0, kEntryRole, parent->childCount() + 1);
+                item->setData(0, kLineupRole, info.fileName());
+                parent->addChild(item);
+                static_cast<PlaybackItem*>(parent)->updateDescription();
+            }
+            else
+            {
+                item->setData(0, kLooseRole, true);
+                item->setData(0, Qt::UserRole, info.lastModified().toSecsSinceEpoch());
+                item->setText(ColumnDate, QLocale().toString(info.lastModified(), tr("MMM d, yyyy  HH:mm")));
+                item->setText(ColumnPlayers, info.fileName());
+                m_playbackList->addTopLevelItem(item);
+            }
+            item->updateDescription();
+        }
     }
-    updateListState();
-    updateNowShowing();
+    m_playbackList->setSortingEnabled(true);
+    m_playbackList->restoreView(view);
+    if (finished)
+    {
+        m_scanPending = false;
+        m_refreshView.reset();
+    }
+    block.unblock();
+    onPlaybackSelectionChanged();
+}
+
+// Keep each player's writing direction local to their name. Otherwise a
+// right-to-left name can reverse the order of the numbers in a score.
+static std::string isolatedName(const std::string& name)
+{
+    return "\u2068" + name + "\u2069";
 }
 
 void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
@@ -1555,6 +1628,8 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
     {
         key += QStringLiteral("%1:%2:%3:%4:%5:%6;").arg(QString::fromStdString(match.path))
             .arg(match.start).arg(match.size).arg(int(match.rating)).arg(int(match.desync)).arg(match.desyncFrame);
+        for (const auto& copy : match.copies)
+            key += QStringLiteral("%1:%2;").arg(QString::fromStdString(copy.path)).arg(copy.size);
     }
     if (recording->data(ColumnDate, kMatchesKeyRole).toString() == key)
     {
@@ -1564,6 +1639,7 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
     qDeleteAll(recording->takeChildren());
     recording->setText(ColumnResult, QString());
     recording->setData(0, kScoreRole, false);
+    recording->setData(0, kScoreNamesRole, QStringList{});
     if (matches.empty())
     {
         return;
@@ -1576,15 +1652,19 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         for (const auto& label : game.labels)
             if (!label.empty() && !roster.contains(QString::fromStdString(label)))
                 roster << QString::fromStdString(label);
-    for (const auto& side : tally.sides)
-        for (const auto& name : side.names)
+    auto displaySides = tally.sides;
+    for (auto& side : displaySides)
+        for (auto& name : side.names)
+        {
             scoreNames << QString::fromStdString(name);
+            name = isolatedName(name);
+        }
     recording->setData(0, kRosterRole, roster);
     recording->setData(0, kScoreNamesRole, scoreNames);
     const bool unfinished = std::all_of(matches.begin(), matches.end(), [](const auto& match) { return match.aborted; });
     recording->setData(0, kScoreRole, !tally.sides.empty());
     recording->setText(ColumnResult,
-                       !tally.sides.empty() ? QString::fromStdString(ReplayMatches::FormatScore(tally.sides))
+                       !tally.sides.empty() ? QString::fromStdString(ReplayMatches::FormatScore(displaySides))
                        : unfinished         ? tr("Unfinished")
                                             : tr("No result"));
     // an old recording's file name may not say who played
@@ -1626,7 +1706,7 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
             {
                 const QString character = QString::fromStdString(match.ports[port].character);
                 sideCharacters << character;
-                QString player = tr("%1 (%2)").arg(QString::fromStdString(result.labels[port]), character);
+                QString player = tr("%1 (%2)").arg(QString::fromStdString(isolatedName(result.labels[port])), character);
                 sidePlayers << player;
                 if (match.ports[port].damage >= 0)
                 {
@@ -1654,7 +1734,7 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
             for (int port : result.sides[result.winner])
             {
                 winnerNames << QString::fromStdString(result.labels[port]);
-                winners.push_back(result.labels[port]);
+                winners.push_back(isolatedName(result.labels[port]));
             }
             item->setData(0, kWinnersRole, winnerNames);
             outcome = tr("%1 won").arg(QString::fromStdString(ReplayMatches::SideName(winners)));
@@ -1667,9 +1747,7 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         QStringList reasons;
         if (recording->data(0, kLooseRole).toBool())
         {
-            const QString rating = match.rating == Match::Rating::Replayable ? tr("Replayable")
-                                 : match.rating == Match::Rating::Unsupported ? tr("Unsupported") : tr("Unknown");
-            item->setData(0, kRatingRole, rating);
+            item->setData(0, kRatingRole, int(match.rating));
             for (const auto& reason : match.ratingReasons)
                 reasons << QString::fromStdString(reason);
             if (match.rating == Match::Rating::Unsupported && reasons.isEmpty())
@@ -1687,6 +1765,10 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         const QFileInfo replay(QString::fromStdString(match.path));
         item->setText(ColumnFile, replay.fileName());
         item->setData(0, kPathRole, replay.absoluteFilePath());
+        QStringList copies;
+        for (const auto& copy : match.copies)
+            copies << QFileInfo(QString::fromStdString(copy.path)).absoluteFilePath();
+        item->setData(0, kCopiesRole, copies);
         item->updateDescription();
         recording->addChild(item);
     }
@@ -1699,8 +1781,9 @@ QList<qint64> KailleraPlaybackDialog::matchStarts(const QString& krecPath) const
 
 QString KailleraPlaybackDialog::getSelectedRecordingPath() const
 {
-    const QTreeWidgetItem* item = recordingRow(selectedPlaybackItem(m_playbackList));
-    if (!item || item->data(0, kLooseRole).toBool())
+    auto* entry = selectedPlaybackItem(m_playbackList);
+    const auto* item = recordingRow(entry);
+    if (!item || entry->data(0, kUnreadableRole).toBool() || item->data(0, kLooseRole).toBool())
         return {};
     return item->data(0, kPathRole).toString();
 }
@@ -3076,12 +3159,40 @@ void KailleraPlaybackDialog::onPlaybackDelete()
     const QString recording = recorded ? session->data(0, kPathRole).toString() : QString();
     const bool damaged = !recorded && !session->childCount();
     QStringList matches;
+    int copied = 0;
+    int unreadable = 0;
+    auto includeMatch = [&](const QTreeWidgetItem* item) {
+        matches << item->data(0, kPathRole).toString();
+        if (item->data(0, kUnreadableRole).toBool())
+            ++unreadable;
+        const auto copies = item->data(0, kCopiesRole).toStringList();
+        if (!copies.isEmpty())
+            ++copied;
+        matches << copies;
+    };
     if (single || damaged)
-        matches << selected->data(0, kPathRole).toString();
+        includeMatch(selected);
     else
         for (int i = 0; i < session->childCount(); ++i)
-            matches << session->child(i)->data(0, kPathRole).toString();
+            includeMatch(session->child(i));
     matches.removeDuplicates();
+    const int count = single || damaged ? 1 : session->childCount();
+    const QSet<QString> pathsToCheck(matches.begin(), matches.end());
+    bool shared = false;
+    for (int i = 0; i < m_playbackList->topLevelItemCount() && !shared; ++i)
+    {
+        const auto* other = m_playbackList->topLevelItem(i);
+        if (other == session)
+            continue;
+        for (int j = 0; j < other->childCount() && !shared; ++j)
+        {
+            auto* item = other->child(j);
+            shared = pathsToCheck.contains(item->data(0, kPathRole).toString());
+            const auto copies = item->data(0, kCopiesRole).toStringList();
+            for (const auto& copy : copies)
+                shared |= pathsToCheck.contains(copy);
+        }
+    }
 
     QDialog dialog(this);
     const QString title = single || damaged ? tr("Delete Match") : tr("Delete Session");
@@ -3137,7 +3248,26 @@ void KailleraPlaybackDialog::onPlaybackDelete()
     };
     const QStringList recordings = recorded && !single ? QStringList{recording} : QStringList{};
     option(recordingBox, tr("Session recording (.krec)"), recordings);
-    option(matchesBox, matches.size() == 1 ? tr("1 match replay (.rmgr)") : tr("%1 match replays (.rmgr)").arg(matches.size()), matches);
+    QString matchLabel = count == 1 ? tr("1 match replay (.rmgr)") : tr("%1 match replays (.rmgr)").arg(count);
+    if (unreadable)
+        matchLabel = count == 1 ? tr("1 unreadable file (.rmgr)") : tr("%1 match files (.rmgr), %2 unreadable").arg(count).arg(unreadable);
+    option(matchesBox, matchLabel, matches);
+    if (copied)
+    {
+        const int extra = matches.size() - count;
+        auto* copies = new QLabel(extra == 1
+            ? tr("Includes one extra copy (%1 files total).").arg(matches.size())
+            : tr("Includes %1 extra copies of %2 match replays (%3 files total).").arg(extra).arg(copied).arg(matches.size()), &dialog);
+        copies->setWordWrap(true);
+        copies->setToolTip(matchesBox->toolTip());
+        body->addWidget(copies);
+    }
+    if (shared)
+    {
+        auto* warning = new QLabel(tr("Another session uses these match files. Moving them removes them from both sessions."), &dialog);
+        warning->setWordWrap(true);
+        body->addWidget(warning);
+    }
     if (snapshots.isEmpty() || snapshots.size() != recordings.size() + matches.size())
         return;
     if (single || damaged)
@@ -3225,11 +3355,14 @@ void KailleraPlaybackDialog::onPlaybackDelete()
     }
     if (!changed.isEmpty())
         QMessageBox::warning(this, title, tr("%1 file(s) changed, went missing or could not be removed.").arg(changed.size()));
+    m_refreshView = m_playbackList->saveView();
+    m_refreshView->selected = single ? recording : QString();
     populatePlaybackList();
 }
 
 void KailleraPlaybackDialog::onPlaybackRefresh()
 {
+    m_refreshView = m_playbackList->saveView();
     populatePlaybackList();
 }
 
@@ -3349,13 +3482,18 @@ void KailleraPlaybackDialog::onPlaybackExport()
     if (const auto* entry = selectedPlaybackItem(m_playbackList))
     {
         const auto append = [&](const QTreeWidgetItem* match) {
+            if (match->data(0, kUnreadableRole).toBool())
+                return;
             const auto* session = match->parent();
             const int index = match->data(0, kEntryRole).toInt() - 1;
             const int start = match->data(0, kStartRole).toInt();
             qint64 end = std::min<qint64>(totalFrames, qint64(start) + match->data(0, kLengthRole).toInt() + kMatchTailRecords);
-            if (index + 1 < session->childCount())
+            if (index + 1 < session->childCount() && !session->child(index + 1)->data(0, kUnreadableRole).toBool())
                 end = std::min(end, session->child(index + 1)->data(0, kStartRole).toLongLong());
-            exportSettings.matches.append({match->data(0, kEntryRole).toInt(), start, int(end - start)});
+            // The first match input still displays the stage selection
+            // screen. Cut picture and sound together at the following read.
+            const int first = end - start > 1 ? start + 1 : start;
+            exportSettings.matches.append({index + 1, first, int(end - first)});
         };
         exportSettings.singleMatch = entry->parent() != nullptr;
         if (exportSettings.singleMatch)
@@ -3394,7 +3532,14 @@ void KailleraPlaybackDialog::updateBuildAction(QTreeWidgetItem* session)
               : job.percent < 0 ? tr("Building…") : tr("Building… %1%").arg(job.percent);
         action = tr("Cancel");
     }
-    else if (!session->data(0, kScanningRole).toBool() && !session->data(0, kLooseRole).toBool()
+    else if (session->data(0, kScanningRole).toBool())
+        label = tr("Finding matches…");
+    else if (job.state == ReplayBuildQueue::Finished && !ReplayMatchScanner::isAvailable())
+    {
+        label = tr("Replays built");
+        reason = tr("This build can save match files but cannot list them.");
+    }
+    else if (!session->data(0, kLooseRole).toBool()
              && CoreSettingsGetBoolValue(SettingsID::Replay_MatchRecordingEnabled))
     {
         // Resolve each distinct ROM at most once per refresh. A name alone
@@ -3413,7 +3558,7 @@ void KailleraPlaybackDialog::updateBuildAction(QTreeWidgetItem* session)
                 m_buildRoms.insert(game, QStringLiteral(""));
         }
         rom = m_buildRoms.value(game);
-        if (rom.isNull())
+        if (rom.isNull() && !session->childCount())
             label = tr("ROM needed: %1").arg(game);
         else if (!rom.isEmpty())
         {
@@ -3423,6 +3568,12 @@ void KailleraPlaybackDialog::updateBuildAction(QTreeWidgetItem* session)
                 label = session->childCount() ? tr("Build incomplete") : tr("Build failed");
                 action = tr("Retry");
                 reason = job.reason;
+            }
+            else if (job.state == ReplayBuildQueue::Finished && !session->childCount())
+            {
+                label = tr("No matches linked");
+                reason = tr("No match files are linked to this recording. You can try building them again.");
+                action = tr("Retry");
             }
             else if (job.state == ReplayBuildQueue::NoGames && !session->childCount())
             {
@@ -3783,6 +3934,9 @@ void KailleraPlaybackDialog::updateExportProgressDialog()
         if (m_exportProgressDialog->value() != boundedValue)
         {
             m_exportProgressDialog->setValue(boundedValue);
+            // Modal setValue processes events, including worker completion.
+            if (!m_exportProgressDialog)
+                return;
         }
     }
     else if (m_exportProgressDialog->maximum() != 0)

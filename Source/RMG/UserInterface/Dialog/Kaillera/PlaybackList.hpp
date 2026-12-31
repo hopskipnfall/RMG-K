@@ -10,6 +10,7 @@
 #pragma once
 
 #include <QTreeWidget>
+#include <QSet>
 class QComboBox;
 
 // Only the first field is visible. The others hold the recording metadata
@@ -49,7 +50,9 @@ enum PlaybackRole
     kRatingRole,
     kReasonRole,
     kDesyncRole,
-    kRomNameRole
+    kRomNameRole,
+    kCopiesRole,
+    kUnreadableRole
 };
 
 class PlaybackItem final : public QTreeWidgetItem
@@ -64,6 +67,16 @@ class PlaybackList final : public QTreeWidget
     Q_OBJECT
 
 public:
+    struct ViewState
+    {
+        QString selected;
+        QSet<QString> expanded;
+        QString top;
+        int offset = 0;
+        int scroll = 0;
+    };
+    ViewState saveView() const;
+    void restoreView(const ViewState& state);
     explicit PlaybackList(QWidget* parent);
     QComboBox* makeSortBox(QWidget* parent);
 

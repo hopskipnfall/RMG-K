@@ -13,6 +13,8 @@
 #ifdef NETPLAY
 
 #include "ReplayMatchScanner.hpp"
+#include "PlaybackList.hpp"
+#include <optional>
 #include "Utilities/KailleraExport/MatchVideo.hpp"
 #include <QTemporaryDir>
 #include <memory>
@@ -35,7 +37,6 @@
 
 #include <functional>
 
-class PlaybackList;
 class PlaybackTimeline;
 class ReplayBuildQueue;
 class QAbstractButton;
@@ -178,6 +179,8 @@ private:
     int m_styledDark = -1;
     PlaybackList* m_playbackList = nullptr;
     ReplayMatchScanner m_matchScanner;
+    bool m_scanPending = false;
+    std::optional<PlaybackList::ViewState> m_refreshView;
     QHash<QString, QList<qint64>> m_matchStarts; // by recording
     // the match being played: playback stops at m_matchStop unless the user
     // jumps outside it, -1 when a whole recording plays
