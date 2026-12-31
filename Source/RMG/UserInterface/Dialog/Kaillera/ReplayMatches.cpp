@@ -29,11 +29,6 @@ bool IsInTimeSpan(std::uint64_t recordedAtMillis, std::int64_t timestamp, std::i
     return at >= timestamp - kEarlySeconds && at <= timestamp + seconds + seconds / 4 + kLateSeconds;
 }
 
-std::int64_t EstimateRecord(std::uint64_t recordedAtMillis, std::int64_t timestamp)
-{
-    return (static_cast<std::int64_t>(recordedAtMillis) - timestamp * 1000) * 60 / 1000;
-}
-
 void SortAndDeduplicate(std::vector<Match>& matches)
 {
     std::sort(matches.begin(), matches.end(), [](const Match& a, const Match& b) {
@@ -48,8 +43,7 @@ void SortAndDeduplicate(std::vector<Match>& matches)
             continue;
         }
         Match& other = kept.back();
-        if ((other.approximate && !match.approximate) ||
-            (other.approximate == match.approximate && match.length > other.length))
+        if (match.length > other.length)
         {
             other = std::move(match);
         }

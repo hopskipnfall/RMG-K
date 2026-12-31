@@ -51,22 +51,18 @@ pub unsafe extern "C" fn rmgk_replays_summary(data: *const u8, len: usize) -> *m
 }
 
 /// # Safety
-/// `records` must point to `count * width` readable bytes and `names` to
-/// `names_len`.
+/// `records` must point to `count * width` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn rmgk_replays_krec_new(
     records: *const u8,
     count: usize,
     width: usize,
-    names: *const u8,
-    names_len: usize,
 ) -> *mut Krec {
     let Some(len) = count.checked_mul(width) else {
         return std::ptr::null_mut();
     };
     let records = bytes(records, len);
-    let names = bytes(names, names_len);
-    guard(|| Krec::new(records, width, &String::from_utf8_lossy(names)))
+    guard(|| Krec::new(records, width))
         .map_or(std::ptr::null_mut(), |krec| Box::into_raw(Box::new(krec)))
 }
 
@@ -87,7 +83,6 @@ pub unsafe extern "C" fn rmgk_replays_locate(
     krec: *const Krec,
     data: *const u8,
     len: usize,
-    estimate: i64,
 ) -> *mut c_char {
     let Some(krec) = krec.as_ref() else {
         return std::ptr::null_mut();
@@ -95,7 +90,7 @@ pub unsafe extern "C" fn rmgk_replays_locate(
     let data = bytes(data, len);
     to_c(guard(|| {
         let replay = rmgr::parse_replay(data).ok()?;
-        let link = krec.locate(&replay, estimate);
+        let link = krec.locate(&replay);
         Some(serde_json::json!({ "summary": summarize(&replay), "link": link }))
     }))
 }

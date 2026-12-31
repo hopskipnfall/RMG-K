@@ -43,7 +43,7 @@ struct Match
     std::uint64_t size = 0;
     std::int64_t start = 0;  // the input record its first frame read
     std::int64_t length = 0; // in records, 60 a second
-    bool approximate = false; // placed by time, not by inputs
+    bool approximate = false; // never set now; the dialog still reads it
     bool aborted = false;
     int gameType = 0; // 1 time, 2 stock, 3 both
     std::string stage;
@@ -57,8 +57,6 @@ constexpr std::int64_t kSameMatchRecords = 120;
 // timestamp (in seconds) and holds this many input records. Wide: pauses and
 // lag make a recording take longer than its records add up to.
 bool IsInTimeSpan(std::uint64_t recordedAtMillis, std::int64_t timestamp, std::int64_t records);
-// The record a match's time puts it at.
-std::int64_t EstimateRecord(std::uint64_t recordedAtMillis, std::int64_t timestamp);
 // In the order played, one per match: of two files of one, the one placed by
 // its inputs, then the longer.
 void SortAndDeduplicate(std::vector<Match>& matches);

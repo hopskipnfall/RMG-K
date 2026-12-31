@@ -45,7 +45,7 @@ namespace
 {
 
 // change when matching or what's kept changes, to search again
-constexpr int kCacheVersion = 4;
+constexpr int kCacheVersion = 5;
 // far more than a match of an hour takes
 constexpr qint64 kMaxReplaySize = 64 * 1024 * 1024;
 constexpr qint64 kReplayHeaderSize = 152;
@@ -89,7 +89,6 @@ static ReplayMatches::Match toMatch(const ReplayFile& file, const QJsonObject& s
     match.size = static_cast<std::uint64_t>(file.size);
     match.start = link.value("start").toInteger();
     match.length = link.value("length").toInteger();
-    match.approximate = link.value("approximate").toBool();
     match.aborted = summary.value("aborted").toBool(true);
     match.gameType = summary.value("gameType").toInt();
     match.stage = summary.value("stage").toString().toStdString();
@@ -175,17 +174,7 @@ public:
         {
             return;
         }
-        std::string names;
-        for (const std::string& name : data.header.playerNames)
-        {
-            names += name + '\n';
-        }
-        for (const KailleraExport::KrecPortChange& change : data.portChanges)
-        {
-            names += change.name + '\n';
-        }
-        m_krec = rmgk_replays_krec_new(data.inputData.data(), count, width,
-                                       reinterpret_cast<const uint8_t*>(names.data()), names.size());
+        m_krec = rmgk_replays_krec_new(data.inputData.data(), count, width);
     }
     ~KrecHandle() { rmgk_replays_krec_free(m_krec); }
     KrecHandle(const KrecHandle&) = delete;
@@ -291,8 +280,7 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
                     {
                         const QByteArray data = replay.readAll();
                         const QJsonObject located = takeJson(rmgk_replays_locate(
-                            krec->get(), bytes(data), data.size(),
-                            ReplayMatches::EstimateRecord(file->recordedAt, recording.timestamp)));
+                            krec->get(), bytes(data), data.size()));
                         if (located.value("link").isObject())
                         {
                             pair.insert("link", located.value("link"));

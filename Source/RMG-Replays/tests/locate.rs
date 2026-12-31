@@ -181,15 +181,14 @@ fn finds_matches_with_pauses_by_their_inputs() {
     let first = make([1, 2], 900, Some(300));
     let second = make([3, 4], 700, None);
     let records = recording(1234, &[&first, &second]);
-    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let krec = Krec::new(&records, 8).expect("krec");
 
     let (_, replay) = parsed(&first.replay);
-    let link = krec.locate(&replay, 0).expect("first");
+    let link = krec.locate(&replay).expect("first");
     assert_eq!((link.start, link.length), (1234, 1050));
-    assert!(!link.approximate);
 
     let (_, replay) = parsed(&second.replay);
-    let link = krec.locate(&replay, 0).expect("second");
+    let link = krec.locate(&replay).expect("second");
     assert_eq!((link.start, link.length), (1234 + 1050 + 500, 800));
 }
 
@@ -200,9 +199,9 @@ fn follows_swapped_ports() {
     for record in swapped.chunks_exact_mut(8) {
         record.rotate_left(4);
     }
-    let krec = Krec::new(&swapped, 8, "Alice\nBob\n").expect("krec");
+    let krec = Krec::new(&swapped, 8).expect("krec");
     let (_, replay) = parsed(&made.replay);
-    assert_eq!(krec.locate(&replay, 0).expect("linked").start, 300);
+    assert_eq!(krec.locate(&replay).expect("linked").start, 300);
 }
 
 #[test]
@@ -210,9 +209,9 @@ fn another_recording_does_not_link() {
     let made = make([7, 8], 900, None);
     let other = make([9, 10], 900, None);
     let records = recording(300, &[&other]);
-    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let krec = Krec::new(&records, 8).expect("krec");
     let (_, replay) = parsed(&made.replay);
-    assert_eq!(krec.locate(&replay, 300), None);
+    assert_eq!(krec.locate(&replay), None);
 }
 
 #[test]
@@ -224,34 +223,27 @@ fn altered_inputs_do_not_link() {
     for i in 2..records.len() / 8 {
         records[8 * i..8 * i + 4].copy_from_slice(&before[8 * (i - 2)..8 * (i - 2) + 4]);
     }
-    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let krec = Krec::new(&records, 8).expect("krec");
     let (_, replay) = parsed(&made.replay);
-    assert_eq!(krec.locate(&replay, 300), None);
+    assert_eq!(krec.locate(&replay), None);
 }
 
 #[test]
-fn idle_players_are_placed_by_time_when_the_names_agree() {
+fn a_match_nobody_pressed_in_is_left_unlinked() {
     let made = make([0, 0], 600, None);
     let records = recording(400, &[&made]);
     let (_, replay) = parsed(&made.replay);
-
-    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
-    let link = krec.locate(&replay, 420).expect("linked");
-    assert!(link.approximate);
-    assert_eq!(link.start, 420);
-    assert_eq!(krec.locate(&replay, 1_000_000), None);
-
-    let strangers = Krec::new(&records, 8, "Carl\nDan\n").expect("krec");
-    assert_eq!(strangers.locate(&replay, 420), None);
+    let krec = Krec::new(&records, 8).expect("krec");
+    assert_eq!(krec.locate(&replay), None);
 }
 
 #[test]
 fn a_match_longer_than_the_recording_does_not_link() {
     let made = make([13, 14], 900, None);
     let records = recording(0, &[&made]);
-    let krec = Krec::new(&records[..8 * 200], 8, "Alice\nBob\n").expect("krec");
+    let krec = Krec::new(&records[..8 * 200], 8).expect("krec");
     let (_, replay) = parsed(&made.replay);
-    assert_eq!(krec.locate(&replay, 0), None);
+    assert_eq!(krec.locate(&replay), None);
 }
 
 #[test]
@@ -278,13 +270,7 @@ fn damaged_files_are_refused() {
 
     let records = recording(0, &[&made]);
     let krec = unsafe {
-        rmgk_replays_krec_new(
-            records.as_ptr(),
-            records.len() / 8,
-            8,
-            b"Alice\n".as_ptr(),
-            6,
-        )
+        rmgk_replays_krec_new(records.as_ptr(), records.len() / 8, 8)
     };
     assert!(!krec.is_null());
     let mut damaged: Vec<Vec<u8>> = vec![
@@ -304,7 +290,7 @@ fn damaged_files_are_refused() {
             for string in [
                 rmgk_replays_header(data.as_ptr(), data.len()),
                 rmgk_replays_summary(data.as_ptr(), data.len()),
-                rmgk_replays_locate(krec, data.as_ptr(), data.len(), 0),
+                rmgk_replays_locate(krec, data.as_ptr(), data.len()),
             ] {
                 rmgk_replays_string_free(string);
             }
@@ -313,7 +299,7 @@ fn damaged_files_are_refused() {
     for data in &damaged[..4] {
         unsafe {
             assert!(rmgk_replays_summary(data.as_ptr(), data.len()).is_null());
-            assert!(rmgk_replays_locate(krec, data.as_ptr(), data.len(), 0).is_null());
+            assert!(rmgk_replays_locate(krec, data.as_ptr(), data.len()).is_null());
         }
     }
     unsafe { rmgk_replays_krec_free(krec) };
@@ -321,9 +307,9 @@ fn damaged_files_are_refused() {
 
 #[test]
 fn nonsense_records_make_no_handle() {
-    assert!(Krec::new(&[0; 10], 8, "").is_none());
-    assert!(Krec::new(&[0; 12], 6, "").is_none());
-    assert!(Krec::new(&[0; 40], 20, "").is_none());
+    assert!(Krec::new(&[0; 10], 8).is_none());
+    assert!(Krec::new(&[0; 12], 6).is_none());
+    assert!(Krec::new(&[0; 40], 20).is_none());
 }
 
 #[test]
@@ -332,9 +318,9 @@ fn a_match_between_cpus_is_found_by_the_watchers_inputs() {
     made.replay.match_start.slot_type[0] = SlotType::Cpu;
     made.replay.match_start.slot_type[1] = SlotType::Cpu;
     let records = recording(200, &[&made]);
-    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let krec = Krec::new(&records, 8).expect("krec");
     let (_, replay) = parsed(&made.replay);
-    assert_eq!(krec.locate(&replay, 0).expect("linked").start, 200);
+    assert_eq!(krec.locate(&replay).expect("linked").start, 200);
 }
 
 #[test]
@@ -356,9 +342,9 @@ fn processed_inputs_of_older_replays_are_still_found() {
         data.input.stick_y = kept.stick_y;
     }
     let records = recording(500, &[&made]);
-    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let krec = Krec::new(&records, 8).expect("krec");
     let (_, replay) = parsed(&made.replay);
-    let link = krec.locate(&replay, 0).expect("linked");
+    let link = krec.locate(&replay).expect("linked");
     // the records hold the countdown the replay left out
     assert_eq!(
         link.start,
@@ -456,9 +442,9 @@ fn an_older_replay_is_found_around_a_pause_it_did_not_keep() {
         let mut made = make([19, 20], 1500, Some(pause_after));
         as_older_recorders_did(&mut made.replay);
         let records = recording(500, &[&made]);
-        let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+        let krec = Krec::new(&records, 8).expect("krec");
         let (_, replay) = parsed(&made.replay);
-        let link = krec.locate(&replay, 0).expect("linked");
+        let link = krec.locate(&replay).expect("linked");
         let first = 500 + i64::from(COUNTDOWN);
         assert_eq!(
             link.start,
@@ -482,13 +468,13 @@ fn an_older_replay_may_have_one_port_that_agrees_a_little_less() {
         }
     };
     spoil(&mut made.replay, 1);
-    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let krec = Krec::new(&records, 8).expect("krec");
     let (_, replay) = parsed(&made.replay);
-    assert!(krec.locate(&replay, 0).is_some());
+    assert!(krec.locate(&replay).is_some());
     // not two of them
     spoil(&mut made.replay, 0);
     let (_, replay) = parsed(&made.replay);
-    assert!(krec.locate(&replay, 0).is_none());
+    assert!(krec.locate(&replay).is_none());
 }
 
 #[test]
@@ -497,7 +483,7 @@ fn an_older_replay_still_needs_its_own_recording() {
     as_older_recorders_did(&mut made.replay);
     let other = make([25, 26], 3000, None);
     let records = recording(500, &[&other]);
-    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let krec = Krec::new(&records, 8).expect("krec");
     let (_, replay) = parsed(&made.replay);
-    assert!(krec.locate(&replay, 0).is_none());
+    assert!(krec.locate(&replay).is_none());
 }

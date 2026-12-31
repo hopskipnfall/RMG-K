@@ -10,7 +10,8 @@ use serde::Serialize;
 
 use crate::summary::{input_sequences, processed};
 
-/// A port with fewer input changes than this can't be placed by them.
+/// A port with fewer input changes than this can't be placed by them; a match
+/// where nobody has as many stays unlinked.
 const MIN_CHANGES: usize = 20;
 /// How many of a port's changes vote for a position.
 const VOTING_CHANGES: usize = 600;
@@ -35,8 +36,6 @@ const RESUME_FRAMES: usize = 600;
 const MAX_OVERHANG: usize = 180;
 /// The countdown a match is recorded from, for replays that leave it out.
 const COUNTDOWN_RECORDS: usize = 390;
-/// Name fields hold this many bytes.
-const NAME_BYTES: usize = 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Link {
@@ -44,8 +43,6 @@ pub struct Link {
     pub start: i64,
     /// Recorded frames, one per input record.
     pub length: i64,
-    /// Placed by its time and players, nobody having pressed enough to tell.
-    pub approximate: bool,
 }
 
 /// One player's inputs in the recording, and where each change between two of
@@ -74,11 +71,6 @@ pub struct Krec {
     columns: Vec<Column>,
     /// the columns as older recorders would have kept them, made when needed
     processed: OnceLock<Vec<Column>>,
-    names: Vec<String>,
-}
-
-fn name_field(name: &str) -> &[u8] {
-    &name.as_bytes()[..name.len().min(NAME_BYTES)]
 }
 
 /// The positions where a sequence differs from the one before.
@@ -118,9 +110,8 @@ fn agreement(sequence: &[u32], changed: &[usize], column: &Column, offset: usize
 }
 
 impl Krec {
-    /// `records` holds records of `width` bytes, 4 per player; `names` the
-    /// players' names, one per line.
-    pub fn new(records: &[u8], width: usize, names: &str) -> Option<Self> {
+    /// `records` holds records of `width` bytes, 4 per player.
+    pub fn new(records: &[u8], width: usize) -> Option<Self> {
         if width < 4 || width % 4 != 0 || width > 4 * PORT_COUNT || records.len() % width != 0 {
             return None;
         }
@@ -142,15 +133,9 @@ impl Krec {
                 )
             })
             .collect();
-        let names = names
-            .lines()
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect();
         Some(Self {
             columns,
             processed: OnceLock::new(),
-            names,
         })
     }
 
@@ -158,24 +143,7 @@ impl Krec {
         self.columns.first().map_or(0, |c| c.values.len())
     }
 
-    /// Whether everyone the match names is one of the recording's players.
-    fn names_agree(&self, replay: &Replay) -> bool {
-        let mut named = 0;
-        for name in replay
-            .match_start
-            .player_names
-            .iter()
-            .filter(|n| !n.is_empty())
-        {
-            if !self.names.iter().any(|n| name_field(n) == name_field(name)) {
-                return false;
-            }
-            named += 1;
-        }
-        named > 0
-    }
-
-    pub fn locate(&self, replay: &Replay, estimate: i64) -> Option<Link> {
+    pub fn locate(&self, replay: &Replay) -> Option<Link> {
         let mut sequences = input_sequences(replay);
         // Older replays hold the game's processed input, so compare like with
         // like.
@@ -215,9 +183,7 @@ impl Krec {
             .filter(|&i| changed[i].len() >= MIN_CHANGES)
             .collect();
         if active.is_empty() {
-            return self
-                .locate_by_time(replay, length, estimate)
-                .map(|link| with_countdown(replay, link));
+            return None;
         }
 
         // Each change of a port's inputs votes for every offset that puts it
@@ -280,25 +246,8 @@ impl Krec {
                 Link {
                     start: start as i64,
                     length: length as i64,
-                    approximate: false,
                 },
             )
-        })
-    }
-
-    fn locate_by_time(&self, replay: &Replay, length: usize, estimate: i64) -> Option<Link> {
-        if !self.names_agree(replay) {
-            return None;
-        }
-        let last = (self.records() + MAX_OVERHANG).checked_sub(length)? as i64;
-        // a little early is still this match; far outside it isn't
-        if estimate < -600 || estimate > last + 600 {
-            return None;
-        }
-        Some(Link {
-            start: estimate.clamp(0, last),
-            length: length as i64,
-            approximate: true,
         })
     }
 }

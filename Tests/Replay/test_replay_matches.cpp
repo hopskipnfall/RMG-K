@@ -143,22 +143,20 @@ void TestTimeSpan()
     CHECK(!IsInTimeSpan(at(-600), kStart, kRecords));
     CHECK(!IsInTimeSpan(at(4000), kStart, kRecords));
     CHECK(!IsInTimeSpan(at(0), 0, kRecords));
-    CHECK(EstimateRecord(at(10), kStart) == 600);
 }
 
 void TestSameMatchTwice()
 {
-    const auto make = [](const char* path, std::int64_t start, std::int64_t length, bool approximate) {
+    const auto make = [](const char* path, std::int64_t start, std::int64_t length) {
         Match match;
         match.path = path;
         match.start = start;
         match.length = length;
-        match.approximate = approximate;
         return match;
     };
     std::vector<Match> matches = {
-        make("b", 5000, 900, false), make("a", 100, 900, true), make("live", 130, 800, false),
-        make("converted", 101, 790, false), make("c", 5121, 300, false),
+        make("b", 5000, 900), make("a", 100, 780), make("live", 130, 800),
+        make("converted", 101, 790), make("c", 5121, 300),
     };
     SortAndDeduplicate(matches);
     CHECK(matches.size() == 3u);

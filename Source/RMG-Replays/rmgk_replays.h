@@ -33,17 +33,16 @@ char* rmgk_replays_header(const uint8_t* data, size_t len);
 char* rmgk_replays_summary(const uint8_t* data, size_t len);
 
 /* The input records of a .krec: `records` holds `count` records of `width`
- * bytes (4 per player), one after the other. `names` are its players' names,
- * each ending in a newline. NULL when the arguments make no sense. */
-RmgkReplaysKrec* rmgk_replays_krec_new(const uint8_t* records, size_t count, size_t width,
-                                       const uint8_t* names, size_t names_len);
+ * bytes (4 per player), one after the other. NULL when the arguments make no
+ * sense. */
+RmgkReplaysKrec* rmgk_replays_krec_new(const uint8_t* records, size_t count, size_t width);
 void rmgk_replays_krec_free(RmgkReplaysKrec* krec);
 
-/* Finds a .rmgr file's match in a recording by the inputs. `estimate` is the
- * record its time puts it at, used only when nobody pressed enough to tell.
+/* Finds a .rmgr file's match in a recording by the inputs alone; a match in
+ * which hardly anything was pressed isn't found.
  * {"summary": {..as above..},
- *  "link": null | {"start", "length", "approximate"}} */
-char* rmgk_replays_locate(const RmgkReplaysKrec* krec, const uint8_t* data, size_t len, int64_t estimate);
+ *  "link": null | {"start", "length"}} */
+char* rmgk_replays_locate(const RmgkReplaysKrec* krec, const uint8_t* data, size_t len);
 
 void rmgk_replays_string_free(char* string);
 
