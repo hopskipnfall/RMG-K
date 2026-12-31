@@ -74,6 +74,7 @@ private slots:
     void onPlaybackDelete();
     void onPlaybackRefresh();
     void onPlaybackOpenFolder();
+    void showSelectedFile();
     void onPlaybackExport();
     void onPlaybackExportReplays();
     void onPlaybackTimer();
@@ -209,6 +210,7 @@ private:
     QPushButton* m_btnExport = nullptr;
     QPushButton* m_btnExportReplays = nullptr; // null while match recording is off
     ReplayExportPanel* m_replayExports = nullptr;
+    QPushButton* m_btnShowFile = nullptr;
     QPushButton* m_btnOpenFolder = nullptr;
     QLabel* m_frameLabel = nullptr;
     QLabel* m_countLabel = nullptr;        // the list heading's count

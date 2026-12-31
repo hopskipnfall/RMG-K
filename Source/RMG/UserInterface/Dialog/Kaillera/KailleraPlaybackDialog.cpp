@@ -43,6 +43,11 @@
 #include <QHBoxLayout>
 #include <QMessageBox>
 #include <QDesktopServices>
+#if defined(Q_OS_LINUX)
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#endif
 #include <QUrl>
 #include <QDir>
 #include <QFileInfo>
@@ -706,6 +711,9 @@ void KailleraPlaybackDialog::setupUI()
         m_btnExportReplays->setToolTip(tr("Save each match of the recording as a match replay (.rmgr)"));
         connect(m_btnExportReplays, &QPushButton::clicked, this, &KailleraPlaybackDialog::onPlaybackExportReplays);
     }
+    m_btnShowFile = makePlaybackButton(tr("Show File"), LobbyButton::Kind::Secondary,
+                                      QStringLiteral(":/icons/white/svg/folder-open-line.svg"), this);
+    connect(m_btnShowFile, &QPushButton::clicked, this, &KailleraPlaybackDialog::showSelectedFile);
     m_btnOpenFolder = makePlaybackButton(tr("Open Folder"), LobbyButton::Kind::Secondary,
                                          QStringLiteral(":/icons/white/svg/folder-open-line.svg"), this);
 
@@ -789,6 +797,7 @@ void KailleraPlaybackDialog::setupUI()
         bottomLayout->addWidget(m_btnExportReplays);
     }
     bottomLayout->addStretch();
+    bottomLayout->addWidget(m_btnShowFile);
     bottomLayout->addWidget(m_btnOpenFolder);
     auto* btnClose = makePlaybackButton(tr("Close"), LobbyButton::Kind::Secondary, QString(), this);
     connect(btnClose, &QPushButton::clicked, this, &QDialog::reject);
@@ -929,7 +938,11 @@ void KailleraPlaybackDialog::updateListState()
 
     // what needs a recording picked waits for one (Export also for the one
     // already exporting)
-    const bool selected = selectedPlaybackItem(m_playbackList) != nullptr;
+    const auto* entry = selectedPlaybackItem(m_playbackList);
+    const bool selected = entry != nullptr;
+    m_btnShowFile->setVisible(selected);
+    m_btnOpenFolder->setVisible(!selected);
+    m_btnShowFile->setToolTip(selected ? entry->data(0, kPathRole).toString() : QString());
     if (m_btnPlay != nullptr)
     {
         m_btnPlay->setEnabled(selected);
@@ -1375,6 +1388,7 @@ void KailleraPlaybackDialog::populatePlaybackList()
         item->setData(ColumnDuration, Qt::UserRole, frames);
         item->setText(ColumnSize, playbackSizeText(static_cast<qint64>(len)));
         item->setText(ColumnFile, fi.fileName());
+        item->setData(0, kPathRole, fi.absoluteFilePath());
         item->setData(ColumnDate, kTimestampRole, timestamp);
         item->setData(0, kScanningRole, ReplayMatchScanner::isAvailable());
         item->updateDescription();
@@ -1496,6 +1510,17 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
     }
 
     const ReplayMatches::SessionTally tally = ReplayMatches::TallyMatches(matches, tr("CPU").toStdString());
+    // First appearance fixes a player's colour even after a seat or team change.
+    QStringList roster, scoreNames;
+    for (const auto& game : tally.matches)
+        for (const auto& label : game.labels)
+            if (!label.empty() && !roster.contains(QString::fromStdString(label)))
+                roster << QString::fromStdString(label);
+    for (const auto& side : tally.sides)
+        for (const auto& name : side.names)
+            scoreNames << QString::fromStdString(name);
+    recording->setData(0, kRosterRole, roster);
+    recording->setData(0, kScoreNamesRole, scoreNames);
     const bool unfinished = std::all_of(matches.begin(), matches.end(), [](const auto& match) { return match.aborted; });
     recording->setData(0, kScoreRole, !tally.sides.empty());
     recording->setText(ColumnResult,
@@ -1565,13 +1590,13 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         else if (result.outcome == ReplayMatches::Outcome::Won)
         {
             std::vector<std::string> winners;
-            QList<int> ports;
+            QStringList winnerNames;
             for (int port : result.sides[result.winner])
             {
-                ports << port + 1;
+                winnerNames << QString::fromStdString(result.labels[port]);
                 winners.push_back(result.labels[port]);
             }
-            item->setData(0, kWinnerPortsRole, QVariant::fromValue(ports));
+            item->setData(0, kWinnersRole, winnerNames);
             outcome = tr("%1 won").arg(QString::fromStdString(ReplayMatches::SideName(winners)));
             item->setData(0, kStocksRole, result.stocksLeft == 1 ? tr("1 stock left")
                                                                 : tr("%1 stocks left").arg(result.stocksLeft));
@@ -1587,7 +1612,9 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         }
         item->setText(ColumnDuration, duration);
         item->setText(ColumnSize, playbackSizeText(static_cast<qint64>(match.size)));
-        item->setText(ColumnFile, QFileInfo(QString::fromStdString(match.path)).fileName());
+        const QFileInfo replay(QString::fromStdString(match.path));
+        item->setText(ColumnFile, replay.fileName());
+        item->setData(0, kPathRole, replay.absoluteFilePath());
         item->updateDescription();
         recording->addChild(item);
     }
@@ -2889,6 +2916,44 @@ void KailleraPlaybackDialog::onPlaybackDelete()
 void KailleraPlaybackDialog::onPlaybackRefresh()
 {
     populatePlaybackList();
+}
+
+void KailleraPlaybackDialog::showSelectedFile()
+{
+    const auto* entry = selectedPlaybackItem(m_playbackList);
+    if (!entry)
+        return;
+    const QFileInfo file(entry->data(0, kPathRole).toString());
+    if (!file.isFile())
+    {
+        QMessageBox::warning(this, tr("Show File"), tr("This file is no longer available. Refresh the list and try again."));
+        return;
+    }
+    const QString path = file.absoluteFilePath();
+    auto openParent = [this, file]() {
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(file.absolutePath())))
+            QMessageBox::warning(this, tr("Show File"), tr("Could not open the folder containing this file."));
+    };
+#if defined(Q_OS_WIN)
+    if (QProcess::startDetached(QStringLiteral("explorer.exe"), {QStringLiteral("/select,"), QDir::toNativeSeparators(path)}))
+        return;
+#elif defined(Q_OS_MACOS)
+    if (QProcess::startDetached(QStringLiteral("/usr/bin/open"), {QStringLiteral("-R"), path}))
+        return;
+#elif defined(Q_OS_LINUX)
+    auto call = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.FileManager1"),
+        QStringLiteral("/org/freedesktop/FileManager1"), QStringLiteral("org.freedesktop.FileManager1"),
+        QStringLiteral("ShowItems"));
+    call << QStringList{QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded)} << QString();
+    auto* watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(call, 3000), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [openParent](QDBusPendingCallWatcher* reply) {
+        reply->deleteLater();
+        if (reply->isError())
+            openParent();
+    });
+    return;
+#endif
+    openParent();
 }
 
 void KailleraPlaybackDialog::onPlaybackOpenFolder()

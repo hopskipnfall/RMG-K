@@ -16,6 +16,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QStyledItemDelegate>
+#include <QTextLayout>
 
 namespace Theme = UserInterface::Dialog::LobbyTheme;
 
@@ -39,6 +40,18 @@ bool PlaybackItem::operator<(const QTreeWidgetItem& other) const
 
 namespace
 {
+QColor playerInk(int player)
+{
+    const auto& t = Theme::appTokens();
+    if (player < 0)
+        return t.ink;
+    // Start with blue and amber. Mix towards the theme ink for contrast
+    // against both the panel and its selection tint.
+    const QColor base[] = {t.port2, t.port3, t.port1, t.port4};
+    const QColor hue = player < 4 ? base[player] : QColor::fromHsl((285 + (player - 4) * 137) % 360, 178, 134);
+    return Theme::mix(hue, t.ink, t.dark ? 0.63 : 0.55);
+}
+
 QString disclosure(int games)
 {
     return games == 1 ? PlaybackList::tr("1 game") : PlaybackList::tr("%1 games").arg(games);
@@ -86,12 +99,46 @@ public:
         const int ruleStart = number ? left : row.left();
         p->fillRect(QRect(ruleStart, row.bottom(), row.right() - ruleStart + 1, 1), t.line);
 
-        auto label = [&](QRect box, const QString& text, const QFont& font, QColor color, Qt::Alignment align = Qt::AlignLeft) {
+        const QStringList roster = (number ? index.parent() : index).data(kRosterRole).toStringList();
+        const QStringList names = index.data(number ? kWinnersRole : kScoreNamesRole).toStringList();
+        auto label = [&](QRect box, const QString& text, const QFont& font, QColor color,
+                         Qt::Alignment align = Qt::AlignLeft, bool colourNames = false) {
             if (box.width() <= 0)
                 return;
             p->setPen(color);
             p->setFont(font);
-            p->drawText(box, align | Qt::AlignVCenter, p->fontMetrics().elidedText(text, Qt::ElideRight, box.width()));
+            const QString visible = p->fontMetrics().elidedText(text, Qt::ElideRight, box.width());
+            if (!colourNames || names.isEmpty())
+            {
+                p->drawText(box, align | Qt::AlignVCenter, visible);
+                return;
+            }
+            // Format plain text in place. Names may contain markup or be
+            // prefixes of one another. The tally supplies their display order.
+            QList<QTextLayout::FormatRange> ranges;
+            int from = 0;
+            for (const auto& name : names)
+            {
+                const int offset = visible.indexOf(name, from);
+                if (offset < 0 || name.isEmpty())
+                    continue;
+                QTextCharFormat format;
+                format.setForeground(playerInk(roster.indexOf(name)));
+                ranges.append({offset, int(name.size()), format});
+                from = offset + name.size();
+            }
+            QTextLayout layout(visible, font);
+            layout.setFormats(ranges);
+            layout.beginLayout();
+            auto line = layout.createLine();
+            if (line.isValid())
+                line.setLineWidth(box.width());
+            layout.endLayout();
+            if (line.isValid())
+            {
+                const qreal x = align == Qt::AlignRight ? box.right() - line.naturalTextWidth() : box.left();
+                line.draw(p, QPointF(x, box.top() + (box.height() - line.height()) / 2));
+            }
         };
         const QFont bold = Theme::uiFont(12, QFont::DemiBold);
         const QFont small = Theme::uiFont(12);
@@ -108,9 +155,8 @@ public:
             title = index.data(kLineupRole).toString();
             QString outcome = field(ColumnResult);
             const QString stocks = index.data(kStocksRole).toString();
-            const auto ports = index.data(kWinnerPortsRole).value<QList<int>>();
             const QFontMetrics metrics(bold);
-            const int needed = metrics.horizontalAdvance(outcome) + ports.size() * 11 + 28;
+            const int needed = metrics.horizontalAdvance(outcome) + 28;
             // Give long lineups both lines at full width. Put the result
             // alongside the stage and duration in that case.
             const bool below = QFontMetrics(heading).horizontalAdvance(title) + needed > right - left;
@@ -119,16 +165,9 @@ public:
             const int width = qMin((right - left) * 3 / 4, metrics.horizontalAdvance(outcome) + 4);
             const int y = below ? row.top() + 37 : top;
             label(QRect(right - width, y, width, !below && stocks.isEmpty() ? 40 : 21), outcome, bold,
-                  stocks.isEmpty() ? t.ink2 : t.ink, Qt::AlignRight);
-            // The text identifies winners independently of port colours.
-            int x = right - width - 6;
-            p->setPen(Qt::NoPen);
-            for (auto port = ports.crbegin(); port != ports.crend(); ++port)
-            {
-                p->setBrush(Theme::portColor(*port));
-                p->drawEllipse(QPoint(x, y + 10), 4, 4);
-                x -= 11;
-            }
+                  names.size() == 1 ? playerInk(roster.indexOf(names.first())) : t.ink2,
+                  Qt::AlignRight, names.size() > 1);
+            const int x = right - width;
             if (below)
                 metadataEnd = x;
             else
@@ -175,6 +214,7 @@ public:
         }
         info << field(ColumnDuration);
         const int width = end - left - 14;
+        const bool score = !number && index.data(kScoreRole).toBool();
         int metadataTop = metadataEnd < right ? row.top() + 38 : top + 21;
         if (width > 0 && QFontMetrics(heading).horizontalAdvance(title) > width)
         {
@@ -187,15 +227,15 @@ public:
                 split = title.lastIndexOf(QLatin1Char(' '), split - 1);
             if (split > 0 && split < title.size())
             {
-                label(QRect(left, row.top() + 4, width, 17), title.left(split), compact, t.ink);
-                label(QRect(left, row.top() + 21, width, 17), title.mid(split + 1), compact, t.ink);
+                label(QRect(left, row.top() + 4, width, 17), title.left(split), compact, t.ink, Qt::AlignLeft, score);
+                label(QRect(left, row.top() + 21, width, 17), title.mid(split + 1), compact, t.ink, Qt::AlignLeft, score);
                 metadataTop = row.top() + 38;
             }
             else
-                label(QRect(left, top, width, 21), title, compact, t.ink);
+                label(QRect(left, top, width, 21), title, compact, t.ink, Qt::AlignLeft, score);
         }
         else
-            label(QRect(left, top, width, 21), title, heading, t.ink);
+            label(QRect(left, top, width, 21), title, heading, t.ink, Qt::AlignLeft, score);
         label(QRect(left, metadataTop, qMin(end, metadataEnd) - left - 14, 19), info.join(QStringLiteral("   ·   ")), small, t.ink2);
         p->restore();
     }
