@@ -39,6 +39,22 @@ struct Port
 
 struct Match
 {
+    // whether the emulator can play it back, as the replay library judges
+    enum class Rating
+    {
+        Unknown,
+        Replayable,
+        Unsupported
+    };
+
+    // whether the match as recorded looks to have gone out of sync
+    enum class Desync
+    {
+        NotChecked,
+        NoSigns,
+        Possible
+    };
+
     std::string path; // the .rmgr file, UTF-8
     std::uint64_t size = 0;
     std::int64_t start = 0;  // the input record its first frame read
@@ -48,6 +64,10 @@ struct Match
     int gameType = 0; // 1 time, 2 stock, 3 both
     std::string stage;
     std::array<Port, 4> ports;
+    Rating rating = Rating::Unknown;
+    std::vector<std::string> ratingReasons; // the library's, in English
+    Desync desync = Desync::NotChecked;
+    int desyncFrame = -1; // where it seems to start, when Possible
 };
 
 // Matches starting this close to each other in one recording are one match.
@@ -60,6 +80,40 @@ bool IsInTimeSpan(std::uint64_t recordedAtMillis, std::int64_t timestamp, std::i
 // In the order played, one per match: of two files of one, the one placed by
 // its inputs, then the longer.
 void SortAndDeduplicate(std::vector<Match>& matches);
+
+// A match replay, and what tells it apart where there's no recording to place
+// it in.
+struct ReplayEntry
+{
+    Match match;
+    std::uint64_t recordedAt = 0; // in milliseconds
+    std::string game;             // the ROM's name
+    std::string inputs;           // a hash, the same in every copy of the match
+    // the recorder's folder for its session, empty for a file kept elsewhere
+    std::string sessionFolder;
+};
+
+// Matches with no recording, played together.
+struct LooseSession
+{
+    std::string folder;         // of its first match
+    std::int64_t timestamp = 0; // of its first match, in seconds
+    std::string game;
+    std::vector<Match> matches; // in the order played
+};
+
+// The longest break between two matches of one session, for files outside the
+// recorder's session folders.
+constexpr std::uint64_t kSessionGapMillis = 30 * 60 * 1000;
+
+// Whether two files are of one match, such as two players' own.
+bool IsSameMatch(const ReplayEntry& a, const ReplayEntry& b);
+// The sessions of the matches no recording has, oldest first. `claimed` are
+// the matches recordings have: their other copies are left out, as are second
+// copies among `loose`. A session folder is one session; other files go
+// together by game and players, with short breaks.
+std::vector<LooseSession> GroupLooseMatches(std::vector<ReplayEntry> loose,
+                                            const std::vector<ReplayEntry>& claimed);
 
 // A player, or a team, and the matches it won.
 struct Side

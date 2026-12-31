@@ -39,6 +39,15 @@ public:
         std::vector<ReplayMatches::Match> matches;
     };
 
+    // Matches no recording has. `start` is 0 and `length` is the file's.
+    struct LooseSession
+    {
+        QString folder;
+        qint64 timestamp = 0; // of its first match, in seconds
+        QString game;
+        std::vector<ReplayMatches::Match> matches; // in the order played
+    };
+
     // false in a build without the Rust library
     static bool isAvailable();
 
@@ -49,6 +58,9 @@ public:
     void start(const QVector<Recording>& recordings, const QString& replaysDirectory, const QString& cachePath);
     void cancel();
     std::vector<Result> takeResults();
+    // All of them, once, after every recording has been tried; a new start()
+    // gives the whole list again. Collect it after isRunning() turns false.
+    std::vector<LooseSession> takeLooseSessions();
     bool isRunning() const;
 
 private:

@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
+#include <map>
 #include <set>
 
 namespace ReplayMatches
@@ -49,6 +51,132 @@ void SortAndDeduplicate(std::vector<Match>& matches)
         }
     }
     matches = std::move(kept);
+}
+
+// who sat down, however the ports fell
+static std::vector<std::string> seated(const Match& match)
+{
+    std::vector<std::string> players;
+    for (const Port& port : match.ports)
+    {
+        if (port.slot != Port::Slot::Empty)
+        {
+            players.push_back(port.slot == Port::Slot::Cpu ? std::string("\x01") : port.name);
+        }
+    }
+    std::sort(players.begin(), players.end());
+    return players;
+}
+
+bool IsSameMatch(const ReplayEntry& a, const ReplayEntry& b)
+{
+    const std::uint64_t apart = a.recordedAt > b.recordedAt ? a.recordedAt - b.recordedAt
+                                                            : b.recordedAt - a.recordedAt;
+    // the players' clocks may differ
+    constexpr std::uint64_t kClocksApart = 10 * 60 * 1000;
+    // no match, its countdown included, is over this soon
+    constexpr std::uint64_t kSameStart = 5 * 1000;
+    if (apart > kClocksApart || a.game != b.game || seated(a.match) != seated(b.match) ||
+        a.match.stage != b.match.stage)
+    {
+        return false;
+    }
+    if (!a.inputs.empty() && a.inputs == b.inputs)
+    {
+        return true;
+    }
+    // a copy cut short has fewer inputs
+    for (int port = 0; port < 4; port++)
+    {
+        if (a.match.ports[port].character != b.match.ports[port].character)
+        {
+            return false;
+        }
+    }
+    return apart <= kSameStart;
+}
+
+std::vector<LooseSession> GroupLooseMatches(std::vector<ReplayEntry> loose,
+                                            const std::vector<ReplayEntry>& claimed)
+{
+    const auto earlier = [](const ReplayEntry& a, const ReplayEntry& b) {
+        return a.recordedAt != b.recordedAt ? a.recordedAt < b.recordedAt : a.match.path < b.match.path;
+    };
+    std::sort(loose.begin(), loose.end(), earlier);
+    std::vector<ReplayEntry> others = claimed;
+    std::sort(others.begin(), others.end(), earlier);
+
+    // copies are within minutes of each other, so only the neighbours are tried
+    constexpr std::uint64_t kNear = 10 * 60 * 1000;
+    std::vector<ReplayEntry> kept;
+    for (ReplayEntry& entry : loose)
+    {
+        const std::uint64_t from = entry.recordedAt > kNear ? entry.recordedAt - kNear : 0;
+        bool copy = false;
+        for (auto other = std::lower_bound(others.begin(), others.end(), from,
+                 [](const ReplayEntry& e, std::uint64_t at) { return e.recordedAt < at; });
+             !copy && other != others.end() && other->recordedAt <= entry.recordedAt + kNear; ++other)
+        {
+            copy = IsSameMatch(entry, *other);
+        }
+        for (auto other = kept.rbegin(); !copy && other != kept.rend() && other->recordedAt >= from; ++other)
+        {
+            if (IsSameMatch(entry, *other))
+            {
+                copy = true;
+                // the fuller of the two, where its first was
+                if (entry.match.length > other->match.length)
+                {
+                    other->match = entry.match;
+                    other->inputs = entry.inputs;
+                }
+            }
+        }
+        if (!copy)
+        {
+            kept.push_back(std::move(entry));
+        }
+    }
+
+    struct Open
+    {
+        std::size_t session = 0;
+        std::uint64_t end = 0;
+    };
+    std::vector<LooseSession> sessions;
+    std::map<std::string, std::size_t> folders;
+    std::map<std::pair<std::string, std::vector<std::string>>, Open> elsewhere;
+    for (ReplayEntry& entry : kept)
+    {
+        const auto begin = [&]() {
+            const auto folder = std::filesystem::u8path(entry.match.path).parent_path().u8string();
+            sessions.push_back({std::string(folder.begin(), folder.end()),
+                                static_cast<std::int64_t>(entry.recordedAt / 1000), entry.game, {}});
+            return sessions.size() - 1;
+        };
+        std::size_t session = 0;
+        if (!entry.sessionFolder.empty())
+        {
+            const auto found = folders.find(entry.sessionFolder);
+            session = found != folders.end() ? found->second
+                                             : folders.emplace(entry.sessionFolder, begin()).first->second;
+        }
+        else
+        {
+            const auto key = std::make_pair(entry.game, seated(entry.match));
+            const std::uint64_t end =
+                entry.recordedAt + static_cast<std::uint64_t>(entry.match.length) * 1000 / 60;
+            auto found = elsewhere.find(key);
+            if (found == elsewhere.end() || entry.recordedAt > found->second.end + kSessionGapMillis)
+            {
+                found = elsewhere.insert_or_assign(key, Open{begin(), end}).first;
+            }
+            found->second.end = std::max(found->second.end, end);
+            session = found->second.session;
+        }
+        sessions[session].matches.push_back(std::move(entry.match));
+    }
+    return sessions;
 }
 
 // How each port's player is named: by name across port changes, and with the

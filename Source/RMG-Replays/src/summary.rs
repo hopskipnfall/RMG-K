@@ -57,6 +57,9 @@ pub struct Summary {
     pub aborted: bool,
     /// Emulated frames recorded, countdown and pause frames included.
     pub frames: u64,
+    /// A hash of every recorded input, the same in each player's file of a
+    /// match.
+    pub inputs: String,
     pub replayability: &'static str,
     pub reasons: Vec<String>,
     /// Whether the file says which ROM patches were applied; older ones don't.
@@ -145,6 +148,7 @@ pub fn summarize(replay: &Replay) -> Summary {
         teams,
         aborted: replay.match_end.end_reason != GameEndReason::Normal,
         frames: (replay.countdown_frames.len() + replay.frames.len() + pause_frames) as u64,
+        inputs: fingerprint(&input_sequences(replay)),
         replayability: match report.status {
             ReplayabilityStatus::Replayable => "replayable",
             ReplayabilityStatus::Unsupported => "unsupported",
@@ -156,6 +160,18 @@ pub fn summarize(replay: &Replay) -> Summary {
         required_rom_patches: patches(&report.required_rom_patches),
         ports,
     }
+}
+
+/// FNV-1a over the ports' inputs.
+fn fingerprint(sequences: &[Vec<u32>; PORT_COUNT]) -> String {
+    let hash = sequences
+        .iter()
+        .flatten()
+        .flat_map(|input| input.to_le_bytes())
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+    format!("{hash:016x}")
 }
 
 pub(crate) fn pack(buttons: u16, stick_x: i8, stick_y: i8) -> u32 {

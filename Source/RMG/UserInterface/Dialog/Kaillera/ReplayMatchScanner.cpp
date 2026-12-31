@@ -26,11 +26,13 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
+#include <QSet>
 #include <QThreadPool>
 
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 
 struct ReplayMatchScanner::Job
@@ -39,13 +41,14 @@ struct ReplayMatchScanner::Job
     std::atomic<bool> done = false;
     std::mutex mutex;
     std::vector<Result> results;
+    std::vector<LooseSession> loose;
 };
 
 namespace
 {
 
 // change when matching or what's kept changes, to search again
-constexpr int kCacheVersion = 5;
+constexpr int kCacheVersion = 6;
 // far more than a match of an hour takes
 constexpr qint64 kMaxReplaySize = 64 * 1024 * 1024;
 constexpr qint64 kReplayHeaderSize = 152;
@@ -58,6 +61,7 @@ struct ReplayFile
     qint64 size = 0;
     qint64 modified = 0;
     quint64 recordedAt = 0; // 0 when it isn't a match replay
+    QString sessionFolder;  // relative, when in the recorder's <year>/<session>/
 };
 
 static QJsonObject takeJson(char* string)
@@ -92,6 +96,14 @@ static ReplayMatches::Match toMatch(const ReplayFile& file, const QJsonObject& s
     match.aborted = summary.value("aborted").toBool(true);
     match.gameType = summary.value("gameType").toInt();
     match.stage = summary.value("stage").toString().toStdString();
+    const QString rating = summary.value("replayability").toString();
+    match.rating = rating == QLatin1String("replayable") ? ReplayMatches::Match::Rating::Replayable
+        : rating == QLatin1String("unsupported") ? ReplayMatches::Match::Rating::Unsupported
+        : ReplayMatches::Match::Rating::Unknown;
+    for (const QJsonValue& reason : summary.value("reasons").toArray())
+    {
+        match.ratingReasons.push_back(reason.toString().toStdString());
+    }
     const QJsonArray ports = summary.value("ports").toArray();
     for (int i = 0; i < 4 && i < ports.size(); i++)
     {
@@ -107,6 +119,18 @@ static ReplayMatches::Match toMatch(const ReplayFile& file, const QJsonObject& s
         port.damage = object.value("damage").toInt(-1);
     }
     return match;
+}
+
+static ReplayMatches::ReplayEntry toEntry(const ReplayFile& file, const QJsonObject& summary,
+                                          ReplayMatches::Match match)
+{
+    ReplayMatches::ReplayEntry entry;
+    entry.match = std::move(match);
+    entry.recordedAt = file.recordedAt;
+    entry.game = summary.value("goodName").toString().toStdString();
+    entry.inputs = summary.value("inputs").toString().toStdString();
+    entry.sessionFolder = file.sessionFolder.toStdString();
+    return entry;
 }
 
 // Every .rmgr below the folder, with when each was recorded. Only the headers
@@ -140,6 +164,12 @@ static std::vector<ReplayFile> listReplays(const QString& directory, QJsonObject
                                 {"recordedAt", header.value("recordedAt").toInteger()}};
         }
         seen.insert(file.path, entry);
+        const QStringList parts = QDir(directory).relativeFilePath(file.path).split('/');
+        bool year = false;
+        if (parts.size() == 3 && parts[0].size() == 4 && (parts[0].toUInt(&year), year))
+        {
+            file.sessionFolder = parts[0] + '/' + parts[1];
+        }
         file.recordedAt = static_cast<quint64>(entry.value("recordedAt").toInteger());
         if (file.recordedAt != 0 && file.size <= kMaxReplaySize)
         {
@@ -197,6 +227,56 @@ static QJsonObject readCache(const QString& path)
     return cache.value("version").toInt() == kCacheVersion ? cache : QJsonObject();
 }
 
+// The sessions of the files no recording claimed. What their files hold is
+// kept in `replays` with their headers.
+static std::vector<ReplayMatchScanner::LooseSession> looseSessions(
+    const std::vector<ReplayFile>& files, const QSet<QString>& claimedPaths,
+    const std::vector<ReplayMatches::ReplayEntry>& claimed, QJsonObject& replays,
+    const std::atomic<bool>& canceled, const std::function<void()>& keep)
+{
+    std::vector<ReplayMatches::ReplayEntry> loose;
+    for (const ReplayFile& file : files)
+    {
+        if (canceled)
+        {
+            return {};
+        }
+        if (claimedPaths.contains(file.path))
+        {
+            continue;
+        }
+        QJsonObject entry = replays.value(file.path).toObject();
+        if (!entry.contains("summary"))
+        {
+            QFile replay(file.path);
+            if (!replay.open(QIODevice::ReadOnly))
+            {
+                continue;
+            }
+            const QByteArray data = replay.readAll();
+            // empty for a damaged file, which keeps it from being read again
+            entry.insert("summary", takeJson(rmgk_replays_summary(bytes(data), data.size())));
+            replays.insert(file.path, entry);
+            keep();
+        }
+        const QJsonObject summary = entry.value("summary").toObject();
+        if (summary.isEmpty())
+        {
+            continue;
+        }
+        const QJsonObject whole{{"start", 0}, {"length", summary.value("frames")}};
+        loose.push_back(toEntry(file, summary, toMatch(file, summary, whole)));
+    }
+
+    std::vector<ReplayMatchScanner::LooseSession> sessions;
+    for (ReplayMatches::LooseSession& found : ReplayMatches::GroupLooseMatches(std::move(loose), claimed))
+    {
+        sessions.push_back({QString::fromStdString(found.folder), found.timestamp,
+                            QString::fromStdString(found.game), std::move(found.matches)});
+    }
+    return sessions;
+}
+
 static void writeCache(const QString& path, const QJsonObject& replays, const QJsonObject& recordings)
 {
     QDir().mkpath(QFileInfo(path).absolutePath());
@@ -232,6 +312,8 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
         QElapsedTimer sinceSave;
         sinceSave.start();
         QJsonObject current; // entries of the recordings that are still there
+        QSet<QString> claimedPaths;
+        std::vector<ReplayMatches::ReplayEntry> claimed;
         for (const Recording& recording : recordings)
         {
             if (job->canceled)
@@ -291,8 +373,10 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
                 found.insert(file->path, pair);
                 if (pair.contains("link"))
                 {
-                    result.matches.push_back(
-                        toMatch(*file, pair.value("summary").toObject(), pair.value("link").toObject()));
+                    const QJsonObject summary = pair.value("summary").toObject();
+                    result.matches.push_back(toMatch(*file, summary, pair.value("link").toObject()));
+                    claimedPaths.insert(file->path);
+                    claimed.push_back(toEntry(*file, summary, result.matches.back()));
                 }
             }
             if (job->canceled)
@@ -313,6 +397,17 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
                 writeCache(cachePath, replays, kept);
                 sinceSave.restart();
             }
+        }
+        std::vector<LooseSession> loose = looseSessions(files, claimedPaths, claimed, replays, job->canceled, [&]() {
+            if (sinceSave.elapsed() > kSaveIntervalMs)
+            {
+                writeCache(cachePath, replays, kept);
+                sinceSave.restart();
+            }
+        });
+        {
+            std::lock_guard<std::mutex> lock(job->mutex);
+            job->loose = std::move(loose);
         }
         writeCache(cachePath, replays, job->canceled ? kept : current);
         job->done = true;
@@ -337,6 +432,17 @@ std::vector<ReplayMatchScanner::Result> ReplayMatchScanner::takeResults()
         results.swap(m_job->results);
     }
     return results;
+}
+
+std::vector<ReplayMatchScanner::LooseSession> ReplayMatchScanner::takeLooseSessions()
+{
+    std::vector<LooseSession> sessions;
+    if (m_job != nullptr)
+    {
+        std::lock_guard<std::mutex> lock(m_job->mutex);
+        sessions.swap(m_job->loose);
+    }
+    return sessions;
 }
 
 bool ReplayMatchScanner::isRunning() const
@@ -364,6 +470,11 @@ void ReplayMatchScanner::cancel()
 }
 
 std::vector<ReplayMatchScanner::Result> ReplayMatchScanner::takeResults()
+{
+    return {};
+}
+
+std::vector<ReplayMatchScanner::LooseSession> ReplayMatchScanner::takeLooseSessions()
 {
     return {};
 }
