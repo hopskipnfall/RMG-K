@@ -15,6 +15,7 @@
 #include <QFileInfo>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QStorageInfo>
 
 #include <RMG-Core/Directories.hpp>
 #include <RMG-Core/Settings.hpp>
@@ -270,7 +271,16 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
         return false;
     }
 
-    QTemporaryDir temporaryConfigDirectory;
+    // The GUI supplies an outer directory it can remove if this process
+    // is killed. Direct CLI exports use the destination volume as well.
+    QString scratchTemplate;
+    if (!options.ranges.isEmpty())
+    {
+        const QDir destination = QFileInfo(QString::fromStdString(options.outputPath.string())).absoluteDir();
+        const QString parent = qEnvironmentVariable("RMGK_MATCH_SCRATCH", destination.absolutePath());
+        scratchTemplate = QDir(parent).filePath(".rmgk-match-XXXXXX");
+    }
+    QTemporaryDir temporaryConfigDirectory(scratchTemplate);
     if (!temporaryConfigDirectory.isValid())
     {
         if (errorMessage != nullptr)
@@ -437,7 +447,11 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
         shutdownGuard();
         if (errorMessage != nullptr)
         {
-            *errorMessage = frameCaptureError;
+            // Check before the scratch directory is removed and frees space.
+            const QStorageInfo drive(QFileInfo(QString::fromStdString(options.outputPath.string())).absolutePath());
+            *errorMessage = drive.isReady() && drive.bytesAvailable() == 0
+                ? "No space left on device. Free space on the export drive or choose a different drive."
+                : frameCaptureError;
         }
         removeFileIfPresent(tempVideoPath);
         removeFileIfPresent(tempAudioPath);

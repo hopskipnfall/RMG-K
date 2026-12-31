@@ -186,6 +186,18 @@ static Unreadable unreadableFile(const QString& path, qint64 modified, const QSt
     return file;
 }
 
+// Only the recorder's <year>/<session>/ layout groups files by folder.
+// A folder of imported matches may contain unrelated sessions.
+static QString sessionFolder(const QString& directory, const QString& path)
+{
+    const QStringList parts = QDir(directory).relativeFilePath(path).split('/');
+    if (parts.size() != 3 || parts[0].size() != 4)
+        return {};
+    bool year = false;
+    parts[0].toUInt(&year);
+    return year ? parts[0] + '/' + parts[1] : QString();
+}
+
 // Every .rmgr below the folder, with when each was recorded. Only the headers
 // of files not seen before are read. Failures aren't kept: the file is read
 // again next time.
@@ -226,12 +238,7 @@ static std::vector<ReplayFile> listReplays(const QString& directory, QJsonObject
                                 {"recordedAt", header.value("recordedAt").toInteger()}};
         }
         seen.insert(file.path, entry);
-        const QStringList parts = QDir(directory).relativeFilePath(file.path).split('/');
-        bool year = false;
-        if (parts.size() == 3 && parts[0].size() == 4 && (parts[0].toUInt(&year), year))
-        {
-            file.sessionFolder = parts[0] + '/' + parts[1];
-        }
+        file.sessionFolder = sessionFolder(directory, file.path);
         file.recordedAt = static_cast<quint64>(entry.value("recordedAt").toInteger());
         if (file.size > kMaxReplaySize)
         {
@@ -422,11 +429,14 @@ static std::vector<ReplayMatchScanner::Result> withCopies(
 }
 
 // Says which recording or loose session has each file's session folder.
-static void placeUnreadable(std::vector<Unreadable>& unreadable, const QHash<QString, QString>& recordingOfFolder,
+static void placeUnreadable(const QString& directory, std::vector<Unreadable>& unreadable,
+                            const QHash<QString, QString>& recordingOfFolder,
                             const std::vector<ReplayMatchScanner::LooseSession>& loose)
 {
     for (Unreadable& file : unreadable)
     {
+        if (sessionFolder(directory, file.path).isEmpty())
+            continue;
         const QString folder = QFileInfo(file.path).absolutePath();
         file.recording = recordingOfFolder.value(folder);
         for (const ReplayMatchScanner::LooseSession& session : loose)
@@ -586,7 +596,7 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
                     job->results.push_back(std::move(result));
                 }
             }
-            placeUnreadable(unreadable, recordingOfFolder, loose);
+            placeUnreadable(replaysDirectory, unreadable, recordingOfFolder, loose);
             job->loose = std::move(loose);
             job->unreadable = std::move(unreadable);
         }

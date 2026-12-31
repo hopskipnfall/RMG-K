@@ -197,9 +197,21 @@ int main(int argc, char** argv)
     CHECK(arriving != nullptr && arriving->kind == Unreadable::Kind::BeingWritten);
     CHECK(arriving != nullptr && arriving->recording.isEmpty() && arriving->looseSession.isEmpty());
 
+    // A damaged file beside a loose match in an import folder must not
+    // become part of that session's Delete action, even on a cached scan.
+    write(root.absoluteFilePath(QStringLiteral("Replays/old/unrelated.rmgr")), random, 3600);
+    for (int i = 0; i < 2; ++i)
+    {
+        const Scan imports = scan(root);
+        checkMatches(imports);
+        const Unreadable* unrelated = named(imports, "unrelated.rmgr");
+        CHECK(unrelated != nullptr && unrelated->kind == Unreadable::Kind::Damaged);
+        CHECK(unrelated != nullptr && unrelated->recording.isEmpty() && unrelated->looseSession.isEmpty());
+    }
+
     // finished since: it's read, and no longer reported
     write(root.absoluteFilePath(QStringLiteral("Replays/arriving.rmgr")), whole, 0);
-    CHECK(scan(root).unreadable.size() == 4u);
+    CHECK(scan(root).unreadable.size() == 5u);
 
     return s_Failures == 0 ? 0 : 1;
 }

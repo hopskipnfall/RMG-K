@@ -1371,7 +1371,8 @@ void KailleraPlaybackDialog::populatePlaybackList()
                 {
                     // The match's controllers, after the records below.
                     if (scan + 4 > scanEnd) break;
-                    unsigned int slen = *(unsigned int*)scan;
+                    uint32_t slen;
+                    memcpy(&slen, scan, sizeof(slen));
                     scan += 4;
                     if ((size_t)(scanEnd - scan) < slen) break;
                     scan += slen;
@@ -1384,7 +1385,8 @@ void KailleraPlaybackDialog::populatePlaybackList()
                     // settings, game fixes and host's cheats, right after
                     // the header, and a late joiner's state.
                     if (scan + 4 > scanEnd) break;
-                    unsigned int slen = *(unsigned int*)scan;
+                    uint32_t slen;
+                    memcpy(&slen, scan, sizeof(slen));
                     scan += 4;
                     if ((size_t)(scanEnd - scan) < slen) break;
                     CoreNetplayGameOptions gameOptions;
@@ -2413,16 +2415,16 @@ void KailleraPlaybackDialog::startExportProcess(const QString& recordingPath,
     {
         // Own the scratch directory in the GUI so cancelling the worker
         // also cleans up its uncommitted video and PCM files.
-        m_matchScratch = std::make_unique<QTemporaryDir>();
+        const QDir destination = QFileInfo(settings.outputPath).absoluteDir();
+        m_matchScratch = std::make_unique<QTemporaryDir>(destination.filePath(".rmgk-export-XXXXXX"));
         if (!m_matchScratch->isValid())
         {
             resetExportUi();
-            QMessageBox::warning(this, tr("Export MP4"), tr("Cannot create a temporary folder for the export."));
+            QMessageBox::warning(this, tr("Export MP4"), tr("Cannot create a temporary folder in %1.").arg(QDir::toNativeSeparators(destination.path())));
             return;
         }
         auto environment = QProcessEnvironment::systemEnvironment();
-        for (const char* key : {"TMPDIR", "TMP", "TEMP"})
-            environment.insert(key, QDir::toNativeSeparators(m_matchScratch->path()));
+        environment.insert("RMGK_MATCH_SCRATCH", m_matchScratch->path());
         m_exportProcess->setProcessEnvironment(environment);
         for (const auto& range : settings.matches)
             exportArguments << "--export-match" << QStringLiteral("%1:%2:%3").arg(range.number).arg(range.start).arg(range.length);
@@ -3226,7 +3228,13 @@ void KailleraPlaybackDialog::onPlaybackDelete()
             QFileInfo file(path);
             if (!file.isFile() || file.isSymLink())
             {
-                QMessageBox::warning(this, title, tr("A listed file is missing or is a link. Refresh the list before deleting."));
+                QMessageBox warning(QMessageBox::Warning, title,
+                    file.isSymLink() ? tr("This file is a symbolic link. Nothing was moved.")
+                                     : tr("This file is missing. Refresh the list before deleting."),
+                    QMessageBox::Ok, this);
+                warning.setTextFormat(Qt::PlainText);
+                warning.setInformativeText(QDir::toNativeSeparators(path));
+                warning.exec();
                 return;
             }
             size += file.size();
@@ -3652,7 +3660,12 @@ void KailleraPlaybackDialog::onExportProcessFinished(int exitCode, QProcess::Exi
     }
 
     QString message = m_exportVideoCount > 1 ? tr("Export failed. Any finished videos were kept.") : tr("Export failed.");
-    if (!logSummary.isEmpty())
+    if (m_exportLog.contains("No space left on device", Qt::CaseInsensitive) ||
+        m_exportLog.contains("not enough space on the disk", Qt::CaseInsensitive))
+    {
+        message += tr("\n\nThe export drive is full. Free some space or choose a different drive.");
+    }
+    else if (!logSummary.isEmpty())
     {
         message += "\n\n" + logSummary;
     }
