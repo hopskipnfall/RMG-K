@@ -1,10 +1,10 @@
 //! What the Replays window shows of a match replay.
 
-use rmgr::constants::ButtonBit;
+use rmgr::constants::{ButtonBit, FORMAT_VERSION};
 use rmgr::{
     assess_emulator_replayability, derive_processed_input, get_character_name_for_rom,
     get_stage_name, parse_header, ControllerInput, GameEndReason, Language, Replay,
-    ReplayabilityStatus, RomPatch, SlotType, PORT_COUNT,
+    ReplayError, ReplayabilityStatus, RomPatch, SlotType, PORT_COUNT,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -78,14 +78,29 @@ fn file_id(header: &rmgr::ReplayHeader) -> String {
         .unwrap_or_default()
 }
 
-pub fn header_json(data: &[u8]) -> Option<Value> {
-    let header = parse_header(data).ok()?;
-    Some(json!({
+/// `{"error": ..}` for a file that can't be read: "truncated", "newer",
+/// "older" or "damaged".
+pub fn error_json(error: &ReplayError) -> Value {
+    let kind = match error {
+        ReplayError::Truncated(_) => "truncated",
+        ReplayError::UnsupportedVersion(v) if *v > FORMAT_VERSION => "newer",
+        ReplayError::UnsupportedVersion(_) => "older",
+        _ => "damaged",
+    };
+    json!({ "error": kind })
+}
+
+pub fn header_json(data: &[u8]) -> Value {
+    let header = match parse_header(data) {
+        Ok(header) => header,
+        Err(error) => return error_json(&error),
+    };
+    json!({
         "fileId": file_id(&header),
         "client": header.client_name,
         "goodName": header.good_name,
         "recordedAt": header.recorded_at_epoch_millis,
-    }))
+    })
 }
 
 pub fn summarize(replay: &Replay) -> Summary {

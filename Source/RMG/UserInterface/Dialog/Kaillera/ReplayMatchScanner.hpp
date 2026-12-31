@@ -48,6 +48,25 @@ public:
         std::vector<ReplayMatches::Match> matches; // in the order played
     };
 
+    // A .rmgr file that couldn't be read.
+    struct UnreadableFile
+    {
+        enum class Kind
+        {
+            Damaged,
+            BeingWritten, // cut short, and changed in the last minute
+            NewerVersion
+        };
+
+        QString path;
+        Kind kind = Kind::Damaged;
+        QString reason; // in plain words
+        // when it's in a session folder whose other files were claimed: by
+        // which recording (its path), or which loose session (its folder)
+        QString recording;
+        QString looseSession;
+    };
+
     // false in a build without the Rust library
     static bool isAvailable();
 
@@ -61,6 +80,8 @@ public:
     // All of them, once, after every recording has been tried; a new start()
     // gives the whole list again. Collect it after isRunning() turns false.
     std::vector<LooseSession> takeLooseSessions();
+    // As takeLooseSessions(), of the files that couldn't be read.
+    std::vector<UnreadableFile> takeUnreadableFiles();
     bool isRunning() const;
 
 private:

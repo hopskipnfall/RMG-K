@@ -8,7 +8,7 @@ use std::ffi::{c_char, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub use locate::{Krec, Link};
-pub use summary::{header_json, input_sequences, summarize};
+pub use summary::{error_json, header_json, input_sequences, summarize};
 
 /// A panic must not unwind into C++: it gives `None` instead.
 fn guard<T>(work: impl FnOnce() -> Option<T>) -> Option<T> {
@@ -36,7 +36,7 @@ unsafe fn bytes<'a>(data: *const u8, len: usize) -> &'a [u8] {
 #[no_mangle]
 pub unsafe extern "C" fn rmgk_replays_header(data: *const u8, len: usize) -> *mut c_char {
     let data = bytes(data, len);
-    to_c(guard(|| header_json(data)))
+    to_c(guard(|| Some(header_json(data))))
 }
 
 /// # Safety
@@ -44,9 +44,9 @@ pub unsafe extern "C" fn rmgk_replays_header(data: *const u8, len: usize) -> *mu
 #[no_mangle]
 pub unsafe extern "C" fn rmgk_replays_summary(data: *const u8, len: usize) -> *mut c_char {
     let data = bytes(data, len);
-    to_c(guard(|| {
-        let replay = rmgr::parse_replay(data).ok()?;
-        serde_json::to_value(summarize(&replay)).ok()
+    to_c(guard(|| match rmgr::parse_replay(data) {
+        Ok(replay) => serde_json::to_value(summarize(&replay)).ok(),
+        Err(error) => Some(error_json(&error)),
     }))
 }
 

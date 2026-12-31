@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <filesystem>
 #include <map>
 #include <set>
 
@@ -149,9 +148,9 @@ std::vector<LooseSession> GroupLooseMatches(std::vector<ReplayEntry> loose,
     for (ReplayEntry& entry : kept)
     {
         const auto begin = [&]() {
-            const auto folder = std::filesystem::u8path(entry.match.path).parent_path().u8string();
-            sessions.push_back({std::string(folder.begin(), folder.end()),
-                                static_cast<std::int64_t>(entry.recordedAt / 1000), entry.game, {}});
+            // paths come from Qt, which separates them with /
+            const std::string folder = entry.match.path.substr(0, entry.match.path.find_last_of('/'));
+            sessions.push_back({folder, static_cast<std::int64_t>(entry.recordedAt / 1000), entry.game, {}});
             return sessions.size() - 1;
         };
         std::size_t session = 0;

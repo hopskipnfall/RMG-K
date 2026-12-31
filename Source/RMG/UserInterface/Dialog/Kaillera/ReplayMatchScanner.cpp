@@ -17,11 +17,14 @@
 
 #include <rmgk_replays.h>
 
+#include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -42,18 +45,20 @@ struct ReplayMatchScanner::Job
     std::mutex mutex;
     std::vector<Result> results;
     std::vector<LooseSession> loose;
+    std::vector<UnreadableFile> unreadable;
 };
 
 namespace
 {
 
 // change when matching or what's kept changes, to search again
-constexpr int kCacheVersion = 6;
+constexpr int kCacheVersion = 7;
 // far more than a match of an hour takes
 constexpr qint64 kMaxReplaySize = 64 * 1024 * 1024;
 constexpr qint64 kReplayHeaderSize = 152;
-// how often what's been found is kept, so a search cut short isn't lost
 constexpr int kSaveIntervalMs = 5000;
+// a file cut short that changed this recently may still be arriving
+constexpr qint64 kBeingWrittenMs = 60 * 1000;
 
 struct ReplayFile
 {
@@ -133,9 +138,53 @@ static ReplayMatches::ReplayEntry toEntry(const ReplayFile& file, const QJsonObj
     return entry;
 }
 
+using Unreadable = ReplayMatchScanner::UnreadableFile;
+
+// `error` is the library's, or "open" or "large"
+static Unreadable unreadableFile(const QString& path, qint64 modified, const QString& error)
+{
+    const auto text = [](const char* source) { return QCoreApplication::translate("ReplayMatchScanner", source); };
+    Unreadable file;
+    file.path = path;
+    if ((error == QLatin1String("truncated") || error == QLatin1String("damaged")) &&
+        QDateTime::currentMSecsSinceEpoch() - modified < kBeingWrittenMs)
+    {
+        file.kind = Unreadable::Kind::BeingWritten;
+        file.reason = text("This file is still being written.");
+    }
+    else if (error == QLatin1String("newer"))
+    {
+        file.kind = Unreadable::Kind::NewerVersion;
+        file.reason = text("This replay was made by a newer version. Update to read it.");
+    }
+    else if (error == QLatin1String("truncated"))
+    {
+        file.reason = text("This file is incomplete.");
+    }
+    else if (error == QLatin1String("older"))
+    {
+        file.reason = text("This replay's format is too old to read.");
+    }
+    else if (error == QLatin1String("large"))
+    {
+        file.reason = text("This file is too large to be a replay.");
+    }
+    else if (error == QLatin1String("open"))
+    {
+        file.reason = text("This file could not be opened.");
+    }
+    else
+    {
+        file.reason = text("This file is damaged or is not a replay.");
+    }
+    return file;
+}
+
 // Every .rmgr below the folder, with when each was recorded. Only the headers
-// of files not seen before are read.
+// of files not seen before are read. Failures aren't kept: the file is read
+// again next time.
 static std::vector<ReplayFile> listReplays(const QString& directory, QJsonObject& cache,
+                                           std::vector<Unreadable>& unreadable,
                                            const std::atomic<bool>& canceled)
 {
     std::vector<ReplayFile> files;
@@ -156,10 +205,17 @@ static std::vector<ReplayFile> listReplays(const QString& directory, QJsonObject
             QFile replay(file.path);
             if (!replay.open(QIODevice::ReadOnly))
             {
+                unreadable.push_back(unreadableFile(file.path, file.modified, QStringLiteral("open")));
                 continue;
             }
             const QByteArray head = replay.read(kReplayHeaderSize);
             const QJsonObject header = takeJson(rmgk_replays_header(bytes(head), head.size()));
+            const QString error = header.value("error").toString();
+            if (header.isEmpty() || !error.isEmpty())
+            {
+                unreadable.push_back(unreadableFile(file.path, file.modified, error));
+                continue;
+            }
             entry = QJsonObject{{"size", file.size}, {"modified", file.modified},
                                 {"recordedAt", header.value("recordedAt").toInteger()}};
         }
@@ -171,7 +227,15 @@ static std::vector<ReplayFile> listReplays(const QString& directory, QJsonObject
             file.sessionFolder = parts[0] + '/' + parts[1];
         }
         file.recordedAt = static_cast<quint64>(entry.value("recordedAt").toInteger());
-        if (file.recordedAt != 0 && file.size <= kMaxReplaySize)
+        if (file.size > kMaxReplaySize)
+        {
+            unreadable.push_back(unreadableFile(file.path, file.modified, QStringLiteral("large")));
+        }
+        else if (file.recordedAt == 0)
+        {
+            unreadable.push_back(unreadableFile(file.path, file.modified, QStringLiteral("damaged")));
+        }
+        else
         {
             files.push_back(std::move(file));
         }
@@ -232,7 +296,7 @@ static QJsonObject readCache(const QString& path)
 static std::vector<ReplayMatchScanner::LooseSession> looseSessions(
     const std::vector<ReplayFile>& files, const QSet<QString>& claimedPaths,
     const std::vector<ReplayMatches::ReplayEntry>& claimed, QJsonObject& replays,
-    const std::atomic<bool>& canceled, const std::function<void()>& keep)
+    std::vector<Unreadable>& unreadable, const std::atomic<bool>& canceled, const std::function<void()>& keep)
 {
     std::vector<ReplayMatches::ReplayEntry> loose;
     for (const ReplayFile& file : files)
@@ -251,19 +315,22 @@ static std::vector<ReplayMatchScanner::LooseSession> looseSessions(
             QFile replay(file.path);
             if (!replay.open(QIODevice::ReadOnly))
             {
+                unreadable.push_back(unreadableFile(file.path, file.modified, QStringLiteral("open")));
                 continue;
             }
             const QByteArray data = replay.readAll();
-            // empty for a damaged file, which keeps it from being read again
-            entry.insert("summary", takeJson(rmgk_replays_summary(bytes(data), data.size())));
+            const QJsonObject summary = takeJson(rmgk_replays_summary(bytes(data), data.size()));
+            const QString error = summary.value("error").toString();
+            if (summary.isEmpty() || !error.isEmpty())
+            {
+                unreadable.push_back(unreadableFile(file.path, file.modified, error));
+                continue;
+            }
+            entry.insert("summary", summary);
             replays.insert(file.path, entry);
             keep();
         }
         const QJsonObject summary = entry.value("summary").toObject();
-        if (summary.isEmpty())
-        {
-            continue;
-        }
         const QJsonObject whole{{"start", 0}, {"length", summary.value("frames")}};
         loose.push_back(toEntry(file, summary, toMatch(file, summary, whole)));
     }
@@ -275,6 +342,24 @@ static std::vector<ReplayMatchScanner::LooseSession> looseSessions(
                             QString::fromStdString(found.game), std::move(found.matches)});
     }
     return sessions;
+}
+
+// Says which recording or loose session has each file's session folder.
+static void placeUnreadable(std::vector<Unreadable>& unreadable, const QHash<QString, QString>& recordingOfFolder,
+                            const std::vector<ReplayMatchScanner::LooseSession>& loose)
+{
+    for (Unreadable& file : unreadable)
+    {
+        const QString folder = QFileInfo(file.path).absolutePath();
+        file.recording = recordingOfFolder.value(folder);
+        for (const ReplayMatchScanner::LooseSession& session : loose)
+        {
+            if (file.recording.isEmpty() && session.folder == folder)
+            {
+                file.looseSession = folder;
+            }
+        }
+    }
 }
 
 static void writeCache(const QString& path, const QJsonObject& replays, const QJsonObject& recordings)
@@ -307,13 +392,16 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
         const QJsonObject cache = readCache(cachePath);
         QJsonObject replays = cache.value("replays").toObject();
         QJsonObject kept = cache.value("recordings").toObject();
-        const std::vector<ReplayFile> files = listReplays(replaysDirectory, replays, job->canceled);
+        std::vector<Unreadable> unreadable;
+        const std::vector<ReplayFile> files = listReplays(replaysDirectory, replays, unreadable, job->canceled);
 
         QElapsedTimer sinceSave;
         sinceSave.start();
         QJsonObject current; // entries of the recordings that are still there
         QSet<QString> claimedPaths;
         std::vector<ReplayMatches::ReplayEntry> claimed;
+        // of the recorder's session folders only: others hold anything
+        QHash<QString, QString> recordingOfFolder;
         for (const Recording& recording : recordings)
         {
             if (job->canceled)
@@ -376,6 +464,10 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
                     const QJsonObject summary = pair.value("summary").toObject();
                     result.matches.push_back(toMatch(*file, summary, pair.value("link").toObject()));
                     claimedPaths.insert(file->path);
+                    if (!file->sessionFolder.isEmpty())
+                    {
+                        recordingOfFolder.insert(QFileInfo(file->path).absolutePath(), recording.path);
+                    }
                     claimed.push_back(toEntry(*file, summary, result.matches.back()));
                 }
             }
@@ -398,7 +490,7 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
                 sinceSave.restart();
             }
         }
-        std::vector<LooseSession> loose = looseSessions(files, claimedPaths, claimed, replays, job->canceled, [&]() {
+        std::vector<LooseSession> loose = looseSessions(files, claimedPaths, claimed, replays, unreadable, job->canceled, [&]() {
             if (sinceSave.elapsed() > kSaveIntervalMs)
             {
                 writeCache(cachePath, replays, kept);
@@ -407,7 +499,9 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
         });
         {
             std::lock_guard<std::mutex> lock(job->mutex);
+            placeUnreadable(unreadable, recordingOfFolder, loose);
             job->loose = std::move(loose);
+            job->unreadable = std::move(unreadable);
         }
         writeCache(cachePath, replays, job->canceled ? kept : current);
         job->done = true;
@@ -445,6 +539,17 @@ std::vector<ReplayMatchScanner::LooseSession> ReplayMatchScanner::takeLooseSessi
     return sessions;
 }
 
+std::vector<ReplayMatchScanner::UnreadableFile> ReplayMatchScanner::takeUnreadableFiles()
+{
+    std::vector<UnreadableFile> files;
+    if (m_job != nullptr)
+    {
+        std::lock_guard<std::mutex> lock(m_job->mutex);
+        files.swap(m_job->unreadable);
+    }
+    return files;
+}
+
 bool ReplayMatchScanner::isRunning() const
 {
     return m_job != nullptr && !m_job->done;
@@ -475,6 +580,11 @@ std::vector<ReplayMatchScanner::Result> ReplayMatchScanner::takeResults()
 }
 
 std::vector<ReplayMatchScanner::LooseSession> ReplayMatchScanner::takeLooseSessions()
+{
+    return {};
+}
+
+std::vector<ReplayMatchScanner::UnreadableFile> ReplayMatchScanner::takeUnreadableFiles()
 {
     return {};
 }

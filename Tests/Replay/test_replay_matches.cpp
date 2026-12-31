@@ -1,6 +1,7 @@
 // Who won the matches of a recording, and which match replays belong to it.
 #include "ReplayMatches.hpp"
 
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -163,6 +164,82 @@ void TestSameMatchTwice()
     CHECK(matches.size() == 3u && matches[0].path == "live" && matches[1].path == "b" && matches[2].path == "c");
 }
 
+ReplayEntry Entry(const char* path, std::uint64_t seconds, const char* inputs, const char* folder = "",
+                  const char* first = "Alice", const char* second = "Bob")
+{
+    ReplayEntry entry;
+    entry.match = MakeMatch({{first, 0}, {second, 1}});
+    entry.match.path = path;
+    entry.match.length = 3600;
+    entry.recordedAt = 1800000000000ULL + seconds * 1000;
+    entry.game = "ssb";
+    entry.inputs = inputs;
+    entry.sessionFolder = folder;
+    return entry;
+}
+
+std::string Paths(const std::vector<LooseSession>& sessions)
+{
+    std::string text;
+    for (const LooseSession& session : sessions)
+    {
+        text += "[";
+        for (const Match& match : session.matches)
+        {
+            text += match.path.substr(match.path.rfind('/') + 1);
+        }
+        text += "]";
+    }
+    return text;
+}
+
+void TestLooseSessions()
+{
+    // a session folder is one session, however long its breaks and whoever sat down
+    CHECK(Paths(GroupLooseMatches({Entry("r/2027/s/b", 9000, "2", "2027/s", "Alice", "Carl"),
+                                   Entry("r/2027/s/a", 0, "1", "2027/s")}, {})) == "[ab]");
+
+    // elsewhere: the same players within the gap
+    const std::uint64_t gap = kSessionGapMillis / 1000;
+    CHECK(Paths(GroupLooseMatches({Entry("o/a", 0, "1"), Entry("o/b", 60 + gap, "2"),
+                                   Entry("o/c", 120 + 2 * gap + 1, "3")}, {})) == "[ab][c]");
+    // sets of players never mix, in turns or not, and ports don't matter
+    CHECK(Paths(GroupLooseMatches({Entry("o/a", 0, "1"), Entry("o/b", 100, "2", "", "Alice", "Carl"),
+                                   Entry("o/c", 200, "3", "", "Bob", "Alice")}, {})) == "[ac][b]");
+    ReplayEntry remix = Entry("o/b", 100, "2");
+    remix.game = "remix";
+    CHECK(Paths(GroupLooseMatches({Entry("o/a", 0, "1"), remix}, {})) == "[a][b]");
+
+    const std::vector<LooseSession> one = GroupLooseMatches({Entry("o/a", 7, "1")}, {});
+    CHECK(one.size() == 1u && one[0].folder == "o" && one[0].timestamp == 1800000007 && one[0].game == "ssb");
+}
+
+void TestCopies()
+{
+    // another player's file: the same inputs, a clock a minute off
+    CHECK(IsSameMatch(Entry("a", 0, "1"), Entry("b", 60, "1", "", "Bob", "Alice")));
+    CHECK(!IsSameMatch(Entry("a", 0, "1"), Entry("b", 60, "2")));
+    CHECK(!IsSameMatch(Entry("a", 0, "1"), Entry("b", 3600, "1")));
+    CHECK(!IsSameMatch(Entry("a", 0, "1"), Entry("b", 60, "1", "", "Alice", "Carl")));
+    // cut short: other inputs, but it began at the same moment
+    CHECK(IsSameMatch(Entry("a", 0, "1"), Entry("b", 2, "2")));
+
+    // one of a recording's matches is never loose as well
+    CHECK(GroupLooseMatches({Entry("o/a", 30, "1")}, {Entry("r/a", 0, "1")}).empty());
+
+    ReplayEntry fuller = Entry("y/b", 1, "2");
+    fuller.match.length = 4000;
+    CHECK(Paths(GroupLooseMatches({Entry("x/a", 0, "1"), fuller}, {})) == "[b]");
+}
+
+void TestRating()
+{
+    Match match;
+    CHECK(match.rating == Match::Rating::Unknown);
+    CHECK(match.ratingReasons.empty());
+    CHECK(match.desync == Match::Desync::NotChecked && match.desyncFrame == -1);
+}
+
 } // namespace
 
 int main()
@@ -175,6 +252,9 @@ int main()
     TestNames();
     TestTimeSpan();
     TestSameMatchTwice();
+    TestLooseSessions();
+    TestCopies();
+    TestRating();
     if (g_Failures != 0)
     {
         std::fprintf(stderr, "test_replay_matches: %d check(s) failed\n", g_Failures);

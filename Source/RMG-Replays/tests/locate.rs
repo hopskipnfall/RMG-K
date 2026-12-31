@@ -263,10 +263,38 @@ fn summary_counts_frames_and_stocks() {
 }
 
 #[test]
+fn an_unreadable_file_says_why() {
+    let (bytes, _) = parsed(&make([1, 2], 300, None).replay);
+    let why = |data: &[u8]| {
+        let summary = rmgr::parse_replay(data).map(|_| ());
+        rmgk_replays::error_json(&summary.expect_err("unreadable"))["error"].clone()
+    };
+    assert_eq!(why(&[]), "truncated");
+    assert_eq!(why(&bytes[..bytes.len() / 2]), "truncated");
+    assert_eq!(header_json(&[])["error"], "truncated");
+    let random: Vec<u8> = (0..4000u32).map(|i| (i * 31 + 7) as u8).collect();
+    assert_eq!(why(&random), "damaged");
+    assert_eq!(header_json(&random)["error"], "damaged");
+    let mut newer = bytes.clone();
+    newer[4] = 8;
+    assert_eq!(why(&newer), "newer");
+    assert_eq!(header_json(&newer)["error"], "newer");
+    newer[4] = 4;
+    assert_eq!(why(&newer), "older");
+}
+
+#[test]
+fn copies_of_a_match_have_the_same_inputs_hash() {
+    let hash = |made: &Made| summarize(&parsed(&made.replay).1).inputs;
+    assert_eq!(hash(&make([1, 2], 300, None)), hash(&make([1, 2], 300, None)));
+    assert_ne!(hash(&make([1, 2], 300, None)), hash(&make([3, 4], 300, None)));
+}
+
+#[test]
 fn damaged_files_are_refused() {
     let made = make([1, 2], 300, None);
     let (bytes, _) = parsed(&made.replay);
-    assert!(header_json(&bytes).is_some());
+    assert!(header_json(&bytes)["recordedAt"].is_u64());
 
     let records = recording(0, &[&made]);
     let krec = unsafe {
@@ -298,7 +326,10 @@ fn damaged_files_are_refused() {
     }
     for data in &damaged[..4] {
         unsafe {
-            assert!(rmgk_replays_summary(data.as_ptr(), data.len()).is_null());
+            let summary = rmgk_replays_summary(data.as_ptr(), data.len());
+            let text = std::ffi::CStr::from_ptr(summary).to_string_lossy();
+            assert!(text.starts_with("{\"error\":"), "{text}");
+            rmgk_replays_string_free(summary);
             assert!(rmgk_replays_locate(krec, data.as_ptr(), data.len()).is_null());
         }
     }
@@ -486,4 +517,60 @@ fn an_older_replay_still_needs_its_own_recording() {
     let krec = Krec::new(&records, 8).expect("krec");
     let (_, replay) = parsed(&made.replay);
     assert!(krec.locate(&replay).is_none());
+}
+
+/// A `.krec` of two players holding `records`.
+fn krec_file(records: &[u8], timestamp: i32) -> Vec<u8> {
+    let mut file = vec![0u8; 400];
+    file[..4].copy_from_slice(b"KRC1");
+    file[132..135].copy_from_slice(b"SSB");
+    file[260..264].copy_from_slice(&timestamp.to_le_bytes());
+    file[264..268].copy_from_slice(&1i32.to_le_bytes());
+    file[268..272].copy_from_slice(&2i32.to_le_bytes());
+    file[272..277].copy_from_slice(b"Alice");
+    file[304..307].copy_from_slice(b"Bob");
+    for record in records.chunks_exact(8) {
+        file.push(0x12);
+        file.extend(8u16.to_le_bytes());
+        file.extend(record);
+    }
+    file
+}
+
+/// Writes the files the scanner's test reads:
+/// `cargo test -- --ignored write_scanner_fixtures`.
+#[test]
+#[ignore]
+fn write_scanner_fixtures() {
+    const START: u64 = 1_800_000_000;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Tests/Replay/data");
+    let write = |name: &str, data: &[u8]| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+        std::fs::write(path, data).expect("write");
+    };
+    let replay = |name: &str, made: &Made, seconds: u64, client: &str| {
+        let mut replay = made.replay.clone();
+        replay.recorded_at_epoch_millis = (START + seconds) * 1000;
+        replay.client_name = client.into();
+        write(name, &parsed(&replay).0);
+    };
+
+    let first = make([1, 2], 300, None);
+    let second = make([3, 4], 300, None);
+    let unrecorded = make([5, 6], 300, None);
+    let older = make([7, 8], 300, None);
+    write(
+        "Records/game.krec",
+        &krec_file(&recording(100, &[&first, &second]), START as i32),
+    );
+    replay("Replays/2027/session/first.rmgr", &first, 2, "RMG-K test");
+    replay("Replays/2027/session/second.rmgr", &second, 20, "RMG-K test");
+    replay("Replays/2027/session/extra.rmgr", &unrecorded, 40, "RMG-K test");
+    // the other player's file of a match the recording has
+    replay("Replays/other/first.rmgr", &first, 3, "RMG-K other");
+    // the day before the recording
+    let mut before = older.replay.clone();
+    before.recorded_at_epoch_millis = (START - 86_400) * 1000;
+    write("Replays/old/older.rmgr", &parsed(&before).0);
 }

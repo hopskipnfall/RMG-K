@@ -234,3 +234,36 @@ rmgk_add_replay_test(test_replay_matches
     INCLUDES
         ${REPLAYS_UI}
 )
+
+# needs the Rust library, so only where RMG builds it
+if (NETPLAY AND TARGET RMG_replay_matches)
+    find_package(Qt6 COMPONENTS Core REQUIRED)
+    set(KREC ${CMAKE_SOURCE_DIR}/Source/RMG/Utilities/KailleraExport)
+    rmgk_add_replay_test(test_replay_scanner
+        SOURCES
+            Replay/test_replay_scanner.cpp
+            ${REPLAYS_UI}/ReplayMatches.cpp
+            ${REPLAYS_UI}/ReplayMatchScanner.cpp
+            ${KREC}/KrecParser.cpp
+        INCLUDES
+            ${REPLAYS_UI}
+            ${CMAKE_SOURCE_DIR}/Source/RMG
+            ${CMAKE_SOURCE_DIR}/Source/n02
+            ${CMAKE_SOURCE_DIR}/Source/RMG-Replays
+        LIBS
+            Qt6::Core
+            Threads::Threads
+            ${CMAKE_CURRENT_BINARY_DIR}/../Source/RMG/RMG-Replays/release/librmgk_replays.a
+            ${CMAKE_DL_LIBS}
+        DEFS
+            NETPLAY
+            RMGK_HAVE_REPLAY_MATCHES
+            "TEST_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/Replay/data\""
+    )
+    add_dependencies(test_replay_scanner RMG_replay_matches)
+    if (WIN32)
+        target_link_libraries(test_replay_scanner PRIVATE ws2_32 userenv ntdll bcrypt advapi32 kernel32)
+    else()
+        target_link_libraries(test_replay_scanner PRIVATE m)
+    endif()
+endif()

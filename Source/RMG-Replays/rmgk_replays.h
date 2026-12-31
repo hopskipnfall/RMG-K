@@ -20,7 +20,9 @@ extern "C" {
 typedef struct RmgkReplaysKrec RmgkReplaysKrec;
 
 /* A .rmgr file's header, which its first 152 bytes hold:
- * {"fileId", "client", "goodName", "recordedAt"} */
+ * {"fileId", "client", "goodName", "recordedAt"}
+ * A file that can't be read gives {"error": "truncated" | "newer" | "older" |
+ * "damaged"}, here and from rmgk_replays_summary. */
 char* rmgk_replays_header(const uint8_t* data, size_t len);
 
 /* A whole .rmgr file's summary:
