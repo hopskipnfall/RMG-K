@@ -429,3 +429,75 @@ fn no_patches_differs_from_not_saying() {
     let summary = summarize(&replay);
     assert!(!summary.rom_patches_declared && summary.rom_patches.is_empty());
 }
+
+/// Makes a replay what an older recorder kept: processed input, with neither
+/// countdown nor pauses.
+fn as_older_recorders_did(replay: &mut SerializableReplay) {
+    replay.input_kind = None;
+    replay.has_pause_data = None;
+    replay.countdown_frames.clear();
+    replay.pauses.clear();
+    for data in replay
+        .frames
+        .iter_mut()
+        .flat_map(|f| f.ports.iter_mut().flatten())
+    {
+        let kept = derive_processed_input(ControllerInput::from(&data.input), 0);
+        data.input.buttons = kept.buttons & !0x1000;
+        data.input.stick_x = kept.stick_x;
+        data.input.stick_y = kept.stick_y;
+    }
+}
+
+#[test]
+fn an_older_replay_is_found_around_a_pause_it_did_not_keep() {
+    // early and late in the match, so the longer part is on either side
+    for pause_after in [200, 1300] {
+        let mut made = make([19, 20], 1500, Some(pause_after));
+        as_older_recorders_did(&mut made.replay);
+        let records = recording(500, &[&made]);
+        let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+        let (_, replay) = parsed(&made.replay);
+        let link = krec.locate(&replay, 0).expect("linked");
+        let first = 500 + i64::from(COUNTDOWN);
+        assert_eq!(
+            link.start,
+            first - 390.min(first),
+            "pause after {pause_after}"
+        );
+        // the pause's 50 records are part of the match, so it plays to its end
+        assert_eq!(link.start + link.length, first + 1550);
+    }
+}
+
+#[test]
+fn an_older_replay_may_have_one_port_that_agrees_a_little_less() {
+    let mut made = make([21, 22], 1500, None);
+    as_older_recorders_did(&mut made.replay);
+    let records = recording(500, &[&made]);
+    // as hitlag does: a stretch of one port's frames isn't what the pad says
+    let spoil = |replay: &mut SerializableReplay, port: usize| {
+        for frame in replay.frames.iter_mut().skip(600).take(50) {
+            frame.ports[port].as_mut().unwrap().input.stick_x ^= 1;
+        }
+    };
+    spoil(&mut made.replay, 1);
+    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let (_, replay) = parsed(&made.replay);
+    assert!(krec.locate(&replay, 0).is_some());
+    // not two of them
+    spoil(&mut made.replay, 0);
+    let (_, replay) = parsed(&made.replay);
+    assert!(krec.locate(&replay, 0).is_none());
+}
+
+#[test]
+fn an_older_replay_still_needs_its_own_recording() {
+    let mut made = make([23, 24], 1500, None);
+    as_older_recorders_did(&mut made.replay);
+    let other = make([25, 26], 3000, None);
+    let records = recording(500, &[&other]);
+    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let (_, replay) = parsed(&made.replay);
+    assert!(krec.locate(&replay, 0).is_none());
+}
