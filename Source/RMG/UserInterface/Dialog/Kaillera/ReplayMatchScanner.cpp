@@ -52,7 +52,7 @@ namespace
 {
 
 // change when matching or what's kept changes, to search again
-constexpr int kCacheVersion = 7;
+constexpr int kCacheVersion = 8;
 // far more than a match of an hour takes
 constexpr qint64 kMaxReplaySize = 64 * 1024 * 1024;
 constexpr qint64 kReplayHeaderSize = 152;

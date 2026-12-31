@@ -385,6 +385,32 @@ fn processed_inputs_of_older_replays_are_still_found() {
 }
 
 #[test]
+fn stages_are_named_by_the_build_and_names_stay_utf8() {
+    let mut made = make([1, 2], 300, None);
+    made.replay.match_start.player_names[0] = "テスト".into();
+    for (game, id, name) in [
+        ("SmashRemix2.0.1", 0x37, "Fray's Stage"),
+        ("SmashRemix1.5.2", 0x37, "Fray's Stage"),
+        ("SmashRemix2.0.1", 0x42, "Mushroom Kingdom \u{3a9}"),
+    ] {
+        made.replay.good_name = game.into();
+        if let Some(settings) = made.replay.match_settings.as_mut() {
+            settings.stage_id = id;
+        }
+        let (bytes, _) = parsed(&made.replay);
+        // as the window gets it, over the C interface
+        let text = unsafe {
+            let string = rmgk_replays_summary(bytes.as_ptr(), bytes.len());
+            let text = std::ffi::CStr::from_ptr(string).to_str().expect("UTF-8").to_owned();
+            rmgk_replays_string_free(string);
+            text
+        };
+        assert!(text.contains(&format!("\"stage\":\"{name}\"")), "{text}");
+        assert!(text.contains("\"name\":\"テスト\""), "{text}");
+    }
+}
+
+#[test]
 fn a_smash_remix_1_5_2_character_is_named_by_that_build() {
     let mut made = make([1, 2], 300, None);
     made.replay.good_name = "SmashRemix1.5.2".into();
