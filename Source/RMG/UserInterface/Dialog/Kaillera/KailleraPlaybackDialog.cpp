@@ -67,6 +67,8 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QCheckBox>
+#include <QRadioButton>
+#include <QButtonGroup>
 #include <QComboBox>
 #include <QListView>
 #include <QStringList>
@@ -690,7 +692,7 @@ void KailleraPlaybackDialog::setupUI()
     // Playback controls: the lobby's buttons, each with its icon
     auto* btnLayout = new QHBoxLayout();
     btnLayout->setSpacing(8);
-    m_btnPlay = makePlaybackButton(tr("Play"), LobbyButton::Kind::Primary, QStringLiteral("header-play"), playerCard);
+    m_btnPlay = makePlaybackButton(tr("Play Entire Session"), LobbyButton::Kind::Primary, QStringLiteral("header-play"), playerCard);
     m_btnPause = makePlaybackButton(tr("Pause"), LobbyButton::Kind::Secondary, QStringLiteral("header-pause"), playerCard);
     m_btnBack = makePlaybackButton(tr("« 10s"), LobbyButton::Kind::Secondary, QString(), playerCard);
     m_btnForward = makePlaybackButton(tr("10s »"), LobbyButton::Kind::Secondary, QString(), playerCard);
@@ -707,9 +709,6 @@ void KailleraPlaybackDialog::setupUI()
     m_btnShowFile = makePlaybackButton(tr("Show File"), LobbyButton::Kind::Secondary,
                                       QStringLiteral(":/icons/white/svg/folder-open-line.svg"), this);
     connect(m_btnShowFile, &QPushButton::clicked, this, &KailleraPlaybackDialog::showSelectedFile);
-    m_btnOpenFolder = makePlaybackButton(tr("Open Folder"), LobbyButton::Kind::Secondary,
-                                         QStringLiteral(":/icons/white/svg/folder-open-line.svg"), this);
-
     m_btnBack->setAccessibleName(tr("Jump back 10 seconds"));
     m_btnForward->setAccessibleName(tr("Jump forward 10 seconds"));
     m_btnStepForward->setToolTip(tr("Advance one frame"));
@@ -741,7 +740,6 @@ void KailleraPlaybackDialog::setupUI()
     connect(m_btnPBDelete, &QPushButton::clicked, this, &KailleraPlaybackDialog::onPlaybackDelete);
     connect(m_btnPBRefresh, &QAbstractButton::clicked, this, &KailleraPlaybackDialog::onPlaybackRefresh);
     connect(m_btnExport, &QPushButton::clicked, this, &KailleraPlaybackDialog::onPlaybackExport);
-    connect(m_btnOpenFolder, &QPushButton::clicked, this, &KailleraPlaybackDialog::onPlaybackOpenFolder);
 
     btnLayout->addWidget(m_btnPlay);
     btnLayout->addWidget(m_btnPause);
@@ -782,6 +780,7 @@ void KailleraPlaybackDialog::setupUI()
         if (auto* session = itemForRecording(path))
         {
             updateBuildAction(session);
+            updateListState();
             if (session == recordingRow(selectedPlaybackItem(m_playbackList)))
                 updateNowShowing();
         }
@@ -795,7 +794,6 @@ void KailleraPlaybackDialog::setupUI()
     bottomLayout->addWidget(m_btnExport);
     bottomLayout->addStretch();
     bottomLayout->addWidget(m_btnShowFile);
-    bottomLayout->addWidget(m_btnOpenFolder);
     auto* btnClose = makePlaybackButton(tr("Close"), LobbyButton::Kind::Secondary, QString(), this);
     connect(btnClose, &QPushButton::clicked, this, &QDialog::reject);
     bottomLayout->addWidget(btnClose);
@@ -879,8 +877,8 @@ void KailleraPlaybackDialog::updateNowShowing()
     }
 
     const QString path = timelineRecordingPath();
-    const auto* entry = selectedPlaybackItem(m_playbackList);
-    const auto* session = recordingRow(selectedPlaybackItem(m_playbackList));
+    auto* entry = selectedPlaybackItem(m_playbackList);
+    const auto* session = recordingRow(entry);
     const bool loose = path.isEmpty() && session && session->data(0, kLooseRole).toBool();
     m_timeline->setVisible(!loose);
     m_speedLabel->setVisible(!loose);
@@ -894,14 +892,19 @@ void KailleraPlaybackDialog::updateNowShowing()
         const QString reason = entry->data(0, kReasonRole).toString();
         if (entry->parent())
         {
-            m_titleLabel->setText(tr("%1 · %2").arg(entry->text(ColumnDate), entry->data(0, kRatingRole).toString()));
-            m_subtitleLabel->setText(reason.isEmpty() ? tr("This version cannot play standalone .rmgr files yet.")
-                                                      : tr("%1 · Standalone playback is unavailable.").arg(reason));
+            const QString rating = entry->data(0, kRatingRole).toString();
+            m_titleLabel->setText(tr("%1 · %2").arg(entry->text(ColumnDate), entry->text(ColumnPlayers)));
+            if (rating == tr("Unknown"))
+                m_subtitleLabel->setText(tr("RMG-K can’t play match files without the session recording yet. This kind of match is untested."));
+            else if (rating == tr("Unsupported"))
+                m_subtitleLabel->setText(reason.isEmpty() ? tr("Unsupported match.") : reason);
+            else
+                m_subtitleLabel->setText(tr("RMG-K can’t play match files without the session recording yet."));
         }
         else
         {
             m_titleLabel->setText(session->text(ColumnPlayers));
-            m_subtitleLabel->setText(reason.isEmpty() ? tr("No whole recording. Expand this session to view its game files.") : reason);
+            m_subtitleLabel->setText(reason.isEmpty() ? tr("No whole recording. Expand this session to view its match files.") : reason);
         }
         m_frameLabel->setText(entry->text(ColumnDuration));
         m_shownMatchKey = matchKey(shownMatch());
@@ -914,7 +917,7 @@ void KailleraPlaybackDialog::updateNowShowing()
         m_titleLabel->setText(tr("No replay selected"));
         m_titleLabel->setRole(LobbyTheme::Role::Muted);
         m_subtitleLabel->setText(m_playbackList != nullptr && m_playbackList->topLevelItemCount() > 0
-                                     ? tr("Select a session to play it in full, or expand it to choose a game.")
+                                     ? tr("Select a session to play it in full, or expand it to choose a match.")
                                      : QString());
         m_subtitleLabel->setRole(LobbyTheme::Role::Faint);
         return;
@@ -940,9 +943,7 @@ void KailleraPlaybackDialog::updateNowShowing()
         const auto* selection = match ? match : item;
         m_frameLabel->setText(selection ? selection->text(ColumnDuration) : QString());
     }
-    if (match && !match->data(0, kDesyncRole).toString().isEmpty())
-        m_subtitleLabel->setText(tr("%1 · %2").arg(match->text(ColumnDate), match->data(0, kReasonRole).toString()));
-    else if (!match && item && !item->data(0, kBuildReasonRole).toString().isEmpty())
+    if (!match && item && !item->data(0, kBuildReasonRole).toString().isEmpty())
         m_subtitleLabel->setText(item->data(0, kBuildReasonRole).toString());
     m_shownMatchKey = matchKey(match);
     m_subtitleLabel->setRole(LobbyTheme::Role::Muted);
@@ -965,26 +966,26 @@ void KailleraPlaybackDialog::updateListState()
         m_emptyNote->setVisible(rows == 0);
     }
 
-    // what needs a recording picked waits for one (Export also for the one
-    // already exporting)
-    const auto* entry = selectedPlaybackItem(m_playbackList);
-    const bool loose = entry && recordingRow(selectedPlaybackItem(m_playbackList))->data(0, kLooseRole).toBool();
-    const bool selected = entry && !loose;
-    m_btnShowFile->setVisible(entry && (!loose || entry->parent() || !entry->text(ColumnFile).isEmpty()));
-    m_btnOpenFolder->setVisible(!entry || (loose && !entry->parent() && entry->text(ColumnFile).isEmpty()));
-    m_btnShowFile->setToolTip(entry ? plainToolTip(entry->data(0, kPathRole).toString()) : QString());
-    if (m_btnPlay != nullptr)
-    {
-        m_btnPlay->setEnabled(selected);
-    }
-    if (m_btnPBDelete != nullptr)
-    {
-        m_btnPBDelete->setEnabled(selected);
-    }
-    if (m_btnExport != nullptr)
-    {
-        m_btnExport->setEnabled(selected && m_exportProcess == nullptr);
-    }
+    auto* entry = selectedPlaybackItem(m_playbackList);
+    const auto* session = recordingRow(entry);
+    const bool loose = session && session->data(0, kLooseRole).toBool();
+    const bool match = entry && (entry->parent() || (loose && !entry->childCount()));
+    const bool hasFile = entry && (!loose || match);
+    m_btnShowFile->setText(hasFile ? tr("Show File") : tr("Open Folder"));
+    m_btnShowFile->setToolTip(hasFile ? plainToolTip(entry->data(0, kPathRole).toString()) : QString());
+    m_btnPlay->setText(match ? tr("Play Match") : tr("Play Entire Session"));
+    m_btnPlay->setEnabled(entry && !loose);
+    m_btnPlay->setToolTip(loose ? tr("This version requires a session recording (.krec) for playback.") : QString());
+    m_btnExport->setEnabled(entry && !loose && !m_exportProcess);
+
+    const QString path = session ? session->data(0, kPathRole).toString() : QString();
+    const auto state = m_replayExports->status(path).state;
+    const bool busy = (!path.isEmpty() && path == m_activeRecordingPath) || m_exportProcess ||
+        state == ReplayBuildQueue::Waiting || state == ReplayBuildQueue::Building;
+    m_btnPBDelete->setText(match ? tr("Delete Match…") : tr("Delete Session…"));
+    m_btnPBDelete->setEnabled(entry && !busy && !session->data(0, kScanningRole).toBool());
+    m_btnPBDelete->setToolTip(busy ? tr("Wait for playback, building or export to finish.")
+        : session && session->data(0, kScanningRole).toBool() ? tr("Wait while RMG-K finds this session’s matches.") : QString());
 }
 
 void KailleraPlaybackDialog::applyPlaybackTheme()
@@ -1143,6 +1144,7 @@ void KailleraPlaybackDialog::onPlaybackTimer()
 
 void KailleraPlaybackDialog::updatePlaybackControls()
 {
+    updateListState();
     // a jump back keeps the controls while the playback restarts
     const bool playbackSessionOpen = m_playbackWasActive || n02::isPlaybackActive() || m_restartSeekTarget >= 0;
 
@@ -1612,7 +1614,7 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         item->setData(ColumnDate, kEntryRole, number);
         item->setData(ColumnDate, kStartRole, static_cast<qint64>(match.start));
         item->setData(ColumnDate, kLengthRole, static_cast<qint64>(match.length));
-        item->setText(ColumnDate, tr("Game %1").arg(number));
+        item->setText(ColumnDate, tr("Match %1").arg(number));
 
         // Keep a compact matchup for the transport and the full lineup for the list.
         QStringList characters, lineup;
@@ -1668,8 +1670,6 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
             const QString rating = match.rating == Match::Rating::Replayable ? tr("Replayable")
                                  : match.rating == Match::Rating::Unsupported ? tr("Unsupported") : tr("Unknown");
             item->setData(0, kRatingRole, rating);
-            if (match.rating == Match::Rating::Unknown)
-                reasons << tr("Playback may differ from the original game.");
             for (const auto& reason : match.ratingReasons)
                 reasons << QString::fromStdString(reason);
             if (match.rating == Match::Rating::Unsupported && reasons.isEmpty())
@@ -1763,6 +1763,37 @@ bool KailleraPlaybackDialog::promptForExportSettings(const QString& defaultOutpu
     body->setContentsMargins(18, 14, 18, 16);
     body->setSpacing(13);
 
+    body->addWidget(makePlaybackFieldLabel(tr("Video content"), &dialog));
+    auto* scope = new QButtonGroup(&dialog);
+    if (settings.singleMatch)
+    {
+        const auto& range = settings.matches.first();
+        body->addWidget(new QLabel(tr("Match %1 only  ·  %2").arg(range.number)
+                                   .arg(PlaybackTimeText(range.length)), &dialog));
+    }
+    else if (settings.matches.isEmpty())
+        body->addWidget(new QLabel(tr("Entire session"), &dialog));
+    else
+    {
+        auto* options = new QVBoxLayout();
+        options->setSpacing(9);
+        auto choice = [&](int id, const QString& text) {
+            auto* button = new QRadioButton(text, &dialog);
+            scope->addButton(button, id);
+            options->addWidget(button);
+        };
+        choice(0, tr("Entire session including breaks"));
+        choice(1, tr("One MP4 per match (%1 files)").arg(settings.matches.size()));
+        if (settings.matches.size() > 1)
+            choice(2, tr("All matches in one MP4 without breaks"));
+        scope->button(0)->setChecked(true);
+        body->addLayout(options);
+    }
+    auto* hint = new QLabel(&dialog);
+    hint->setWordWrap(true);
+    hint->setTextFormat(Qt::PlainText);
+    body->addWidget(hint);
+
     auto* pathBox = new QVBoxLayout();
     pathBox->setSpacing(6);
     pathBox->addWidget(makePlaybackFieldLabel(tr("Export path"), &dialog));
@@ -1774,6 +1805,25 @@ bool KailleraPlaybackDialog::promptForExportSettings(const QString& defaultOutpu
     pathLineEdit->setMinimumWidth(360);
     pathLineEdit->setFixedHeight(kPlaybackFaceHeight);
     pathLayout->addWidget(pathLineEdit, 1, Qt::AlignTop);
+    auto updateScope = [scope, pathLineEdit, hint, &settings, defaultOutputPath]() {
+        settings.split = scope->checkedId() == 1;
+        settings.merged = scope->checkedId() == 2;
+        if (!pathLineEdit->isModified())
+        {
+            const QFileInfo file(defaultOutputPath);
+            const QString name = settings.merged ? file.completeBaseName() + tr(" - Matches.mp4") : file.fileName();
+            pathLineEdit->setText(QDir::toNativeSeparators(file.absoluteDir().filePath(name)));
+        }
+        hint->setVisible(settings.split || settings.merged || settings.singleMatch);
+        if (settings.split)
+            hint->setText(tr("Each file gets a match number. Later matches take longer to reach."));
+        else if (settings.merged)
+            hint->setText(tr("Matches play in session order. Menus and waiting time between matches are skipped."));
+        else
+            hint->setText(tr("Playback starts at the beginning of the session. Only this match will be saved."));
+    };
+    connect(scope, &QButtonGroup::idClicked, &dialog, updateScope);
+    updateScope();
 
     QPushButton* browseButton = makePlaybackButton(tr("Browse..."), LobbyButton::Kind::Secondary,
                                                    QStringLiteral(":/icons/white/svg/folder-open-line.svg"), &dialog);
@@ -1833,6 +1883,7 @@ bool KailleraPlaybackDialog::promptForExportSettings(const QString& defaultOutpu
         if (!chosenPath.isEmpty())
         {
             pathLineEdit->setText(ensureMp4Extension(chosenPath));
+            pathLineEdit->setModified(true);
         }
     });
 
@@ -1856,7 +1907,7 @@ bool KailleraPlaybackDialog::promptForExportSettings(const QString& defaultOutpu
             return;
         }
 
-        if (outputFileInfo.exists() &&
+        if (!settings.split && outputFileInfo.exists() &&
             QMessageBox::question(&dialog,
                                   "Export MP4",
                                   "Replace the existing file?",
@@ -2226,6 +2277,7 @@ void KailleraPlaybackDialog::startExportProcess(const QString& recordingPath,
     m_exportElapsedTimer.start();
 
     m_exportProcess = new QProcess(this);
+    updateListState();
     m_exportProcess->setProcessChannelMode(QProcess::MergedChannels);
 
     m_exportProcess->setProgram(replayExportProgram());
@@ -2796,7 +2848,7 @@ void KailleraPlaybackDialog::refreshBookmarks()
             // game starts are labelled here (translated); other bookmarks keep their label
             const int game = mark.value("game").toInt();
             bookmark.label = game > 0 && bookmark.kind == "game_start"
-                ? tr("Game %1").arg(game) : mark.value("label").toString();
+                ? tr("Match %1").arg(game) : mark.value("label").toString();
             if (bookmark.label.isEmpty())
             {
                 bookmark.label = tr("Bookmark");
@@ -2967,23 +3019,166 @@ void KailleraPlaybackDialog::onPlaybackStepForward()
 
 void KailleraPlaybackDialog::onPlaybackDelete()
 {
-    const QTreeWidgetItem* item = recordingRow(selectedPlaybackItem(m_playbackList));
-    if (!item || item->data(0, kLooseRole).toBool()) return;
-
-    QString filename = item->text(ColumnFile);
-    // Yes deletes the file: drawn as the lobby draws a destructive button,
-    // and still the one Enter presses, as before
-    QMessageBox confirm(QMessageBox::Question, "Delete Recording", "Delete \"" + filename + "\"?",
-                        QMessageBox::Yes | QMessageBox::No, this);
-    confirm.setDefaultButton(QMessageBox::Yes);
-    setMessageBoxButtonKind(confirm.button(QMessageBox::Yes), "danger");
-    if (confirm.exec() != QMessageBox::Yes)
-    {
+    auto* selected = selectedPlaybackItem(m_playbackList);
+    auto* session = recordingRow(selected);
+    if (!session || !m_btnPBDelete->isEnabled())
         return;
-    }
 
-    QString fullPath = QDir(getKailleraRecordsDirectory()).filePath(filename);
-    QFile::remove(fullPath);
+    // Snapshot only the listed files. A scan may replace rows during exec().
+    const bool single = selected != session;
+    const bool recorded = !session->data(0, kLooseRole).toBool();
+    const QString recording = recorded ? session->data(0, kPathRole).toString() : QString();
+    const bool damaged = !recorded && !session->childCount();
+    QStringList matches;
+    if (single || damaged)
+        matches << selected->data(0, kPathRole).toString();
+    else
+        for (int i = 0; i < session->childCount(); ++i)
+            matches << session->child(i)->data(0, kPathRole).toString();
+    matches.removeDuplicates();
+
+    QDialog dialog(this);
+    const QString title = single || damaged ? tr("Delete Match") : tr("Delete Session");
+    dialog.setWindowTitle(title);
+    dialog.setMinimumWidth(520);
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    layout->addWidget(makePlaybackDialogHeader(new PlaybackBadge(QStringLiteral(":/icons/white/svg/delete-bin-line.svg"), nullptr),
+        title, tr("%1  ·  %2").arg(session->text(ColumnPlayers), session->text(ColumnDate)), &dialog));
+    layout->addWidget(makePlaybackRule(&dialog));
+    auto* body = new QVBoxLayout();
+    body->setContentsMargins(18, 16, 18, 16);
+    body->setSpacing(12);
+    layout->addLayout(body);
+    body->addWidget(makePlaybackFieldLabel(tr("Move to Trash"), &dialog));
+
+    auto* recordingBox = new QCheckBox(&dialog);
+    auto* matchesBox = new QCheckBox(&dialog);
+    const bool choice = recorded && !single && !matches.isEmpty();
+    QHash<QString, QFileInfo> snapshots;
+    auto option = [&](QCheckBox* box, const QString& label, const QStringList& paths) {
+        if (paths.isEmpty())
+        {
+            box->hide();
+            return;
+        }
+        qint64 size = 0;
+        for (const auto& path : paths)
+        {
+            QFileInfo file(path);
+            if (!file.isFile() || file.isSymLink())
+            {
+                QMessageBox::warning(this, title, tr("A listed file is missing or is a link. Refresh the list before deleting."));
+                return;
+            }
+            size += file.size();
+            file.lastModified();
+            snapshots.insert(path, file);
+        }
+        box->setText(tr("%1  ·  %2").arg(label, QLocale().formattedDataSize(size)));
+        box->setToolTip(plainToolTip(paths.join(QLatin1Char('\n'))));
+        if (choice)
+            body->addWidget(box);
+        else
+        {
+            box->setChecked(true);
+            box->hide();
+            auto* detail = new QLabel(box->text(), &dialog);
+            detail->setToolTip(box->toolTip());
+            body->addWidget(detail);
+        }
+    };
+    const QStringList recordings = recorded && !single ? QStringList{recording} : QStringList{};
+    option(recordingBox, tr("Session recording (.krec)"), recordings);
+    option(matchesBox, matches.size() == 1 ? tr("1 match replay (.rmgr)") : tr("%1 match replays (.rmgr)").arg(matches.size()), matches);
+    if (snapshots.isEmpty() || snapshots.size() != recordings.size() + matches.size())
+        return;
+    if (single || damaged)
+    {
+        auto* file = new QLabel(&dialog);
+        file->setTextFormat(Qt::PlainText);
+        file->setWordWrap(true);
+        file->setText(QFileInfo(matches.first()).fileName());
+        body->addWidget(file);
+    }
+    auto* note = new QLabel(&dialog);
+    note->setTextFormat(Qt::PlainText);
+    note->setWordWrap(true);
+    note->setMinimumHeight(42);
+    body->addWidget(note);
+    layout->addWidget(makePlaybackRule(&dialog));
+    auto* footer = new QHBoxLayout();
+    footer->setContentsMargins(18, 12, 18, 14);
+    footer->setSpacing(10);
+    auto* cancel = makePlaybackButton(tr("Cancel"), LobbyButton::Kind::Secondary, {}, &dialog);
+    auto* trash = makePlaybackButton(tr("Move to Trash"), LobbyButton::Kind::Danger, {}, &dialog);
+    trash->setAutoDefault(false);
+    cancel->setDefault(true);
+    cancel->setFocus();
+    footer->addStretch();
+    footer->addWidget(cancel);
+    footer->addWidget(trash);
+    layout->addLayout(footer);
+    const bool rebuild = recorded && QFileInfo(session->data(0, kRomRole).toString()).isFile();
+    auto explain = [=]() {
+        const bool rec = recordingBox->isChecked();
+        const bool files = matchesBox->isChecked();
+        trash->setEnabled(rec || files);
+        if (!rec && !files)
+            note->setText(tr("Choose which files to move to the Trash."));
+        else if (rec && files)
+            note->setText(tr("The session recording and all listed match replays will move to the Trash."));
+        else if (rec)
+            note->setText(matches.isEmpty() ? tr("This is the only recording listed for this session.")
+                : tr("The match files will stay listed. This version needs the session recording to play them."));
+        else if (recorded)
+            note->setText(rebuild ? tr("The session recording stays playable. You can build the match replays again.")
+                                  : tr("The session recording stays playable."));
+        else
+            note->setText(tr("Only the selected match files will move to the Trash. The folder stays in place."));
+    };
+    connect(recordingBox, &QCheckBox::toggled, &dialog, explain);
+    connect(matchesBox, &QCheckBox::toggled, &dialog, explain);
+    connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+    connect(trash, &QPushButton::clicked, &dialog, &QDialog::accept);
+    explain();
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    QStringList paths, failed, changed;
+    if (recordingBox->isChecked())
+        paths << recordings;
+    if (matchesBox->isChecked())
+        paths << matches;
+    auto unchanged = [&](const QString& path) {
+        const QFileInfo now(path);
+        const auto before = snapshots.value(path);
+        return now.isFile() && !now.isSymLink() && now.size() == before.size() && now.lastModified() == before.lastModified();
+    };
+    for (const auto& path : paths)
+    {
+        if (!unchanged(path))
+            changed << path;
+        else if (!QFile::moveToTrash(path))
+            failed << path;
+    }
+    if (!failed.isEmpty())
+    {
+        QMessageBox warning(QMessageBox::Warning, title,
+            tr("%1 file(s) could not be moved to the Trash. Permanently deleting them cannot be undone.").arg(failed.size()),
+            QMessageBox::Cancel, this);
+        warning.setDetailedText(failed.join(QLatin1Char('\n')));
+        auto* erase = warning.addButton(tr("Delete Permanently"), QMessageBox::DestructiveRole);
+        warning.setDefaultButton(QMessageBox::Cancel);
+        warning.exec();
+        if (warning.clickedButton() == erase)
+            for (const auto& path : failed)
+                if (!unchanged(path) || !QFile::remove(path))
+                    changed << path;
+    }
+    if (!changed.isEmpty())
+        QMessageBox::warning(this, title, tr("%1 file(s) changed, went missing or could not be removed.").arg(changed.size()));
     populatePlaybackList();
 }
 
@@ -2995,8 +3190,11 @@ void KailleraPlaybackDialog::onPlaybackRefresh()
 void KailleraPlaybackDialog::showSelectedFile()
 {
     const auto* entry = selectedPlaybackItem(m_playbackList);
-    if (!entry)
+    if (!entry || (!entry->parent() && entry->data(0, kLooseRole).toBool() && entry->text(ColumnFile).isEmpty()))
+    {
+        onPlaybackOpenFolder();
         return;
+    }
     const QFileInfo file(entry->data(0, kPathRole).toString());
     if (!file.isFile())
     {
@@ -3102,11 +3300,33 @@ void KailleraPlaybackDialog::onPlaybackExport()
         recordingTitle = QStringLiteral("%1  ·  %2").arg(item->text(ColumnPlayers), item->text(ColumnGame));
     }
     ExportSettings exportSettings;
+    if (const auto* entry = selectedPlaybackItem(m_playbackList))
+    {
+        const auto append = [&](const QTreeWidgetItem* match) {
+            exportSettings.matches.append({match->data(0, kEntryRole).toInt(), match->data(0, kStartRole).toInt(),
+                                           match->data(0, kLengthRole).toInt()});
+        };
+        exportSettings.singleMatch = entry->parent() != nullptr;
+        if (exportSettings.singleMatch)
+        {
+            append(entry);
+            defaultOutputPath.chop(4);
+            defaultOutputPath += tr(" - Match %1.mp4").arg(exportSettings.matches.first().number);
+        }
+        else
+            for (int i = 0; i < entry->childCount(); ++i)
+                append(entry->child(i));
+    }
     if (!promptForExportSettings(defaultOutputPath, recordingTitle, gameName, exportSettings))
     {
         return;
     }
 
+    if (exportSettings.split || exportSettings.merged || exportSettings.singleMatch)
+    {
+        QMessageBox::information(this, tr("Export MP4"), tr("This build cannot export a match yet."));
+        return;
+    }
     const QString ffmpegPath = resolveExportFfmpegPath();
     if (ffmpegPath.isEmpty())
     {
@@ -3169,8 +3389,8 @@ void KailleraPlaybackDialog::updateBuildAction(QTreeWidgetItem* session)
             else if (job.state == ReplayBuildQueue::NoGames && !session->childCount())
             {
                 action.clear();
-                label = tr("No games found");
-                reason = tr("No games were found. The recording may lack its original save data.");
+                label = tr("No matches found");
+                reason = tr("No matches were found in this recording.");
             }
             else if (job.state == ReplayBuildQueue::Canceled)
                 label = tr("Canceled");

@@ -56,7 +56,7 @@ QColor playerInk(int player)
 
 QString disclosure(int games)
 {
-    return games == 1 ? PlaybackList::tr("1 game") : PlaybackList::tr("%1 games").arg(games);
+    return games == 1 ? PlaybackList::tr("1 match") : PlaybackList::tr("%1 matches").arg(games);
 }
 
 QRect disclosureRect(const QRect& row, int games)
@@ -163,11 +163,11 @@ public:
             label(QRect(row.left() + 16, row.top(), 36, row.height()), QString::number(number), bold, t.muted, Qt::AlignCenter);
             title = index.data(kLineupRole).toString();
             if (!index.data(kDesyncRole).toString().isEmpty())
-                info.prepend(index.data(kDesyncRole).toString());
+                info.prepend(QStringLiteral("⚠  ") + index.data(kDesyncRole).toString());
             QString outcome = field(ColumnResult);
             const QString rating = index.data(kRatingRole).toString();
-            if (!rating.isEmpty() && index.parent().data(kLooseRole).toBool())
-                info.prepend(rating);
+            if (rating == PlaybackList::tr("Unsupported") && index.parent().data(kLooseRole).toBool())
+                info.prepend(QStringLiteral("⚠  ") + rating);
             const QString stocks = index.data(kStocksRole).toString();
             const QFontMetrics metrics(bold);
             const int needed = metrics.horizontalAdvance(outcome) + 28;
@@ -205,7 +205,7 @@ public:
                 info << field(ColumnResult);
             info << field(ColumnDate);
             if (index.data(kLooseRole).toBool())
-                info << PlaybackList::tr("Game files only");
+                info << PlaybackList::tr("Match files only");
             if (games)
             {
                 const QRect box = disclosureRect(row, games);
@@ -223,7 +223,7 @@ public:
             const QString action = index.data(kBuildActionRole).toString();
             QString status = index.data(kBuildLabelRole).toString();
             if (!games && status.isEmpty() && action.isEmpty())
-                status = index.data(kScanningRole).toBool() ? PlaybackList::tr("Finding games…")
+                status = index.data(kScanningRole).toBool() ? PlaybackList::tr("Finding matches…")
                                                             : PlaybackList::tr("Whole recording only");
             if (!action.isEmpty() && (!games || !status.isEmpty()))
             {
@@ -300,7 +300,7 @@ PlaybackList::PlaybackList(QWidget* parent) : QTreeWidget(parent)
     setObjectName("KailleraSurface");
     setProperty("playbackList", true);
     setAccessibleName(tr("Play sessions"));
-    setAccessibleDescription(tr("Right expands a session. Left collapses it. Enter plays the selected session or game."));
+    setAccessibleDescription(tr("Right expands a session. Left collapses it. Enter plays the selected session or match."));
     setColumnCount(ColumnCount);
     setHeaderHidden(true);
     for (int i = 1; i < ColumnCount; ++i)

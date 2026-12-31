@@ -82,9 +82,20 @@ private slots:
     void onExportProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
 
 private:
+    struct MatchRange
+    {
+        int number;
+        int start;
+        int length;
+    };
+
     struct ExportSettings
     {
         QString outputPath;
+        QList<MatchRange> matches;
+        bool singleMatch = false;
+        bool split = false;
+        bool merged = false;
         int renderWidth = 960;
         int renderHeight = 720;
         bool includeChat = false;
@@ -212,7 +223,6 @@ private:
     QHash<QString, QString> m_buildRoms;
     ReplayBuildQueue* m_replayExports = nullptr;
     QPushButton* m_btnShowFile = nullptr;
-    QPushButton* m_btnOpenFolder = nullptr;
     QLabel* m_frameLabel = nullptr;
     QLabel* m_countLabel = nullptr;        // the list heading's count
     QWidget* m_emptyNote = nullptr;        // over the list while it has no rows
