@@ -136,7 +136,7 @@ SessionTally TallyMatches(const std::vector<Match>& matches, const std::string& 
     SessionTally session;
     const auto labels = labelPlayers(matches, cpuName);
 
-    // each match's sides, and the sides the session has seen, by their names
+    // each match's sides, and those that have played a match through, by their names
     std::vector<std::vector<std::string>> keys;
     for (size_t m = 0; m < matches.size(); m++)
     {
@@ -163,6 +163,10 @@ SessionTally TallyMatches(const std::vector<Match>& matches, const std::string& 
 
         for (const std::vector<int>& side : tally.sides)
         {
+            if (tally.outcome == Outcome::NoResult)
+            {
+                break;
+            }
             std::vector<std::string> names;
             for (int port : side)
             {

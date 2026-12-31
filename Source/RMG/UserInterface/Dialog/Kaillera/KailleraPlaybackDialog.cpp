@@ -768,7 +768,7 @@ void KailleraPlaybackDialog::setupUI()
     setWindowTitle(tr("Replays"));
     setMinimumSize(560, 460);
     // wider where there's a column of results
-    resize(ReplayMatchScanner::isAvailable() ? 1000 : 860, 600);
+    resize(ReplayMatchScanner::isAvailable() ? 1060 : 860, 600);
     setObjectName("KailleraPlaybackDialog");
     applyPlaybackTheme();
 
@@ -835,10 +835,10 @@ void KailleraPlaybackDialog::setupUI()
     m_playbackList->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_playbackList->setSortingEnabled(true);
     // wide enough for the capitals of the column names, and for a match's entry
-    m_playbackList->setColumnWidth(ColumnDate, 156);
+    m_playbackList->setColumnWidth(ColumnDate, 172);
     m_playbackList->setColumnWidth(ColumnPlayers, 160);
     m_playbackList->setColumnWidth(ColumnGame, 140);
-    m_playbackList->setColumnWidth(ColumnResult, 160);
+    m_playbackList->setColumnWidth(ColumnResult, 188);
     m_playbackList->setColumnWidth(ColumnDuration, 92);
     m_playbackList->setColumnWidth(ColumnSize, 72);
     m_playbackList->setColumnHidden(ColumnResult, !ReplayMatchScanner::isAvailable());
@@ -1728,10 +1728,7 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
     }
 
     const ReplayMatches::SessionTally tally = ReplayMatches::TallyMatches(matches, tr("CPU").toStdString());
-    const bool decided = std::any_of(tally.matches.begin(), tally.matches.end(), [](const auto& match) {
-        return match.outcome != ReplayMatches::Outcome::NoResult;
-    });
-    if (decided)
+    if (!tally.sides.empty())
     {
         recording->setText(ColumnResult, QString::fromStdString(ReplayMatches::FormatScore(tally.sides)));
     }
@@ -1739,9 +1736,16 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
     if (recording->text(ColumnPlayers) == QLatin1String("?"))
     {
         QStringList names;
-        for (const ReplayMatches::Side& side : tally.sides)
+        for (const ReplayMatches::MatchTally& match : tally.matches)
         {
-            names << QString::fromStdString(ReplayMatches::SideName(side.names));
+            for (const std::string& label : match.labels)
+            {
+                const QString name = QString::fromStdString(label);
+                if (!name.isEmpty() && !names.contains(name))
+                {
+                    names << name;
+                }
+            }
         }
         recording->setText(ColumnPlayers, names.join(QStringLiteral(", ")));
     }

@@ -82,6 +82,12 @@ void TestNoWinner()
     CHECK(tally.matches[3].outcome == Outcome::Tie);
     CHECK(tally.matches[4].outcome == Outcome::Tie);
     CHECK(FormatScore(tally.sides) == "Alice 0 \xE2\x80\x93 0 Bob");
+
+    // who only played matches without a result isn't in the score
+    Match watched = MakeMatch({{"", 4, -1, true}, {"", 4, -1, true}});
+    watched.gameType = 1;
+    CHECK(Score({MakeMatch({{"Alice", 1}, {"Bob", 0}}), watched}) == "Alice 1 \xE2\x80\x93 0 Bob");
+    CHECK(TallyMatches({aborted, timed}, "CPU").sides.empty());
 }
 
 void TestTimeRanOut()
