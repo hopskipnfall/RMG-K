@@ -191,6 +191,16 @@ int PlaybackTimeline::markNear(double x) const
     return best;
 }
 
+void PlaybackTimeline::setSpan(int start, int end)
+{
+    if (start != m_spanStart || end != m_spanEnd)
+    {
+        m_spanStart = start;
+        m_spanEnd = end;
+        update();
+    }
+}
+
 void PlaybackTimeline::paintEvent(QPaintEvent*)
 {
     QPainter painter(this);
@@ -220,6 +230,17 @@ void PlaybackTimeline::paintEvent(QPaintEvent*)
         painter.setPen(Qt::NoPen);
         painter.setBrush(fill);
         painter.drawRoundedRect(played, kTrackHeight / 2.0, kTrackHeight / 2.0);
+    }
+
+    // the stretch pointed out: a bar under the track, clear of the knob and
+    // the bookmarks
+    if (m_total > 0 && m_spanEnd > m_spanStart)
+    {
+        const double from = xForRecord(m_spanStart);
+        const double to = std::max(xForRecord(m_spanEnd), from + 3);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(accent);
+        painter.drawRoundedRect(QRectF(from, track.bottom() + 5, to - from, 3), 1.5, 1.5);
     }
 
     // bookmarks: small downward ticks above the track, in the yellow the

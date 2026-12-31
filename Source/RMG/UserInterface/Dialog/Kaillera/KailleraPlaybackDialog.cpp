@@ -1074,6 +1074,52 @@ QTreeWidgetItem* KailleraPlaybackDialog::itemForRecording(const QString& krecPat
     return nullptr;
 }
 
+// The match being played, or with nothing playing the one selected.
+const QTreeWidgetItem* KailleraPlaybackDialog::shownMatch() const
+{
+    if (m_playbackList == nullptr)
+    {
+        return nullptr;
+    }
+    const bool playing = m_playbackWasActive || n02::isPlaybackActive() || m_restartSeekTarget >= 0;
+    if (!playing)
+    {
+        const QTreeWidgetItem* item = selectedPlaybackItem(m_playbackList);
+        return item != nullptr && item->data(ColumnDate, kEntryRole).toInt() > 0 ? item : nullptr;
+    }
+
+    const QTreeWidgetItem* recording = itemForRecording(m_activeRecordingPath);
+    if (recording == nullptr)
+    {
+        return nullptr;
+    }
+    // where playback is, or is jumping to; a match picked to play stays
+    // named through the moments after its end
+    int record = m_restartSeekTarget >= 0 ? m_restartSeekTarget
+        : m_seekTarget >= 0 ? m_seekTarget
+        : n02::isPlaybackActive() ? n02::playbackGetCurrentFrame() : 0;
+    if (m_matchStop >= 0)
+    {
+        record = m_matchStart;
+    }
+    for (int i = 0; i < recording->childCount(); i++)
+    {
+        const QTreeWidgetItem* item = recording->child(i);
+        const int start = item->data(ColumnDate, kStartRole).toInt();
+        if (item->data(ColumnDate, kEntryRole).toInt() > 0 && record >= start &&
+            record < start + item->data(ColumnDate, kLengthRole).toInt())
+        {
+            return item;
+        }
+    }
+    return nullptr;
+}
+
+QString KailleraPlaybackDialog::matchKey(const QTreeWidgetItem* match)
+{
+    return match != nullptr ? match->text(ColumnDate) + match->text(ColumnFile) : QString();
+}
+
 void KailleraPlaybackDialog::updateNowShowing()
 {
     if (m_titleLabel == nullptr)
@@ -1105,7 +1151,12 @@ void KailleraPlaybackDialog::updateNowShowing()
     m_titleLabel->setLead(QString());
     m_titleLabel->setText(players.isEmpty() || players == QLatin1String("?") ? QFileInfo(path).completeBaseName() : players);
     m_titleLabel->setRole(LobbyTheme::Role::Ink);
-    m_subtitleLabel->setText(game);
+    // the match picked or playing, ahead of the game
+    const QTreeWidgetItem* match = shownMatch();
+    m_subtitleLabel->setText(match != nullptr ? tr("%1 \u00b7 %2 \u00b7 %3")
+                                                    .arg(match->text(ColumnDate), match->text(ColumnPlayers), game)
+                                              : game);
+    m_shownMatchKey = matchKey(match);
     m_subtitleLabel->setRole(LobbyTheme::Role::Muted);
 }
 
@@ -1728,10 +1779,11 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
     }
 
     const ReplayMatches::SessionTally tally = ReplayMatches::TallyMatches(matches, tr("CPU").toStdString());
-    if (!tally.sides.empty())
-    {
-        recording->setText(ColumnResult, QString::fromStdString(ReplayMatches::FormatScore(tally.sides)));
-    }
+    const bool unfinished = std::all_of(matches.begin(), matches.end(), [](const auto& match) { return match.aborted; });
+    recording->setText(ColumnResult,
+                       !tally.sides.empty() ? QString::fromStdString(ReplayMatches::FormatScore(tally.sides))
+                       : unfinished         ? tr("Unfinished")
+                                            : tr("No result"));
     // an old recording's file name may not say who played
     if (recording->text(ColumnPlayers) == QLatin1String("?"))
     {
@@ -1790,7 +1842,7 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         item->setToolTip(ColumnPlayers, plainToolTip(players.join(QLatin1Char('\n'))));
         item->setText(ColumnGame, QString::fromStdString(match.stage));
 
-        QString outcome = tr("No result");
+        QString outcome = match.aborted ? tr("Unfinished") : tr("No result");
         if (result.outcome == ReplayMatches::Outcome::Tie)
         {
             outcome = tr("Tie");
@@ -3033,6 +3085,14 @@ void KailleraPlaybackDialog::updateTimeline()
             m_timeline->setPosition(0);
         }
         m_timeline->setSeekTarget(-1);
+    }
+
+    const QTreeWidgetItem* match = shownMatch();
+    const int start = match != nullptr ? match->data(ColumnDate, kStartRole).toInt() : 0;
+    m_timeline->setSpan(start, match != nullptr ? start + match->data(ColumnDate, kLengthRole).toInt() : 0);
+    if (matchKey(match) != m_shownMatchKey)
+    {
+        updateNowShowing();
     }
 }
 

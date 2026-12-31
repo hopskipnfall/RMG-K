@@ -126,6 +126,8 @@ private:
     // the player card's heading: the recording the timeline is for, or what
     // to do when there's none
     void updateNowShowing();
+    const QTreeWidgetItem* shownMatch() const;
+    static QString matchKey(const QTreeWidgetItem* match);
     // the list's count and its empty note, and the buttons that need a
     // recording selected
     void updateListState();
@@ -176,6 +178,7 @@ private:
     // the match being played: playback stops at m_matchStop unless the user
     // jumps outside it, -1 when a whole recording plays
     int m_matchStart = -1;
+    QString m_shownMatchKey; // of the match the panel names
     int m_matchStop = -1;
     QPushButton* m_btnPlay = nullptr;
     QPushButton* m_btnPause = nullptr;

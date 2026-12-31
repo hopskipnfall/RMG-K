@@ -32,6 +32,9 @@ public:
     // -1 = not jumping
     void setSeekTarget(int record);
     void setMarks(const QVector<Mark>& marks);
+    // a stretch of the recording to point out, such as one match; none when
+    // end isn't past start
+    void setSpan(int start, int end);
 
     bool isDragging() const { return m_dragging; }
     int total() const { return m_total; }
@@ -69,6 +72,8 @@ private:
     int m_seekTarget = -1;
     int m_dragRecord = 0;
     int m_hoverX = -1;
+    int m_spanStart = 0;
+    int m_spanEnd = 0;
     bool m_dragging = false;
     QVector<Mark> m_marks;
 };
