@@ -40,7 +40,16 @@ enum PlaybackRole
     kWinnersRole,
     kRosterRole,
     kScoreNamesRole,
-    kPathRole
+    kPathRole,
+    kBuildLabelRole,
+    kBuildReasonRole,
+    kBuildActionRole,
+    kRomRole,
+    kLooseRole,
+    kRatingRole,
+    kReasonRole,
+    kDesyncRole,
+    kRomNameRole
 };
 
 class PlaybackItem final : public QTreeWidgetItem
@@ -60,12 +69,15 @@ public:
 
 signals:
     void playRequested();
+    void buildRequested(QTreeWidgetItem* session);
 
 protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void contextMenuEvent(QContextMenuEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
 
 private:
+    bool onBuild(const QPoint& pos) const;
     bool onDisclosure(const QPoint& pos) const;
 };

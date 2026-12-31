@@ -14,6 +14,8 @@
 #include <QHeaderView>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QMenu>
+#include <QContextMenuEvent>
 #include <QPainter>
 #include <QStyledItemDelegate>
 #include <QTextLayout>
@@ -61,6 +63,13 @@ QRect disclosureRect(const QRect& row, int games)
 {
     const int width = QFontMetrics(Theme::uiFont(12, QFont::DemiBold)).horizontalAdvance(disclosure(games)) + 44;
     return QRect(row.right() - width - 14, row.center().y() - 15, width, 31);
+}
+
+QRect buildRect(const QRect& row, int games, const QString& caption)
+{
+    const int width = qMin(row.width() / 2, QFontMetrics(Theme::uiFont(12, QFont::DemiBold)).horizontalAdvance(caption) + 24);
+    const int end = games ? disclosureRect(row, games).left() - 9 : row.right() - 14;
+    return QRect(end - width, row.center().y() - 15, width, 31);
 }
 
 class SessionDelegate final : public QStyledItemDelegate
@@ -153,7 +162,12 @@ public:
         {
             label(QRect(row.left() + 16, row.top(), 36, row.height()), QString::number(number), bold, t.muted, Qt::AlignCenter);
             title = index.data(kLineupRole).toString();
+            if (!index.data(kDesyncRole).toString().isEmpty())
+                info.prepend(index.data(kDesyncRole).toString());
             QString outcome = field(ColumnResult);
+            const QString rating = index.data(kRatingRole).toString();
+            if (!rating.isEmpty() && index.parent().data(kLooseRole).toBool())
+                info.prepend(rating);
             const QString stocks = index.data(kStocksRole).toString();
             const QFontMetrics metrics(bold);
             const int needed = metrics.horizontalAdvance(outcome) + 28;
@@ -190,6 +204,8 @@ public:
             else if (!field(ColumnResult).isEmpty())
                 info << field(ColumnResult);
             info << field(ColumnDate);
+            if (index.data(kLooseRole).toBool())
+                info << PlaybackList::tr("Game files only");
             if (games)
             {
                 const QRect box = disclosureRect(row, games);
@@ -204,15 +220,30 @@ public:
                 p->setPen(QPen(t.ink2, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
                 p->drawPolyline(QPolygon({c + QPoint(-4, -dy), c + QPoint(0, dy), c + QPoint(4, -dy)}));
             }
-            else
+            const QString action = index.data(kBuildActionRole).toString();
+            QString status = index.data(kBuildLabelRole).toString();
+            if (!games && status.isEmpty() && action.isEmpty())
+                status = index.data(kScanningRole).toBool() ? PlaybackList::tr("Finding games…")
+                                                            : PlaybackList::tr("Whole recording only");
+            if (!action.isEmpty() && (!games || !status.isEmpty()))
             {
-                const QString status = index.data(kScanningRole).toBool() ? PlaybackList::tr("Finding games…")
-                                                                          : PlaybackList::tr("Whole recording only");
-                end -= qMin(row.width() / 3, QFontMetrics(small).horizontalAdvance(status) + 4);
-                label(QRect(end, row.top(), right - end, row.height()), status, small, t.ink2, Qt::AlignRight);
+                const QRect box = buildRect(row, games, action);
+                end = box.left() - 6;
+                p->setPen(t.line2);
+                p->setBrush(t.panel2);
+                p->drawRoundedRect(box, 7, 7);
+                p->setBrush(Qt::NoBrush);
+                label(box, action, bold, t.accentInk, Qt::AlignCenter);
+            }
+            if (!status.isEmpty())
+            {
+                const int w = qMin(row.width() / 3, QFontMetrics(small).horizontalAdvance(status) + 10);
+                end -= w;
+                label(QRect(end, row.top(), w - 4, row.height()), status, small, t.ink2, Qt::AlignRight);
             }
         }
-        info << field(ColumnDuration);
+        if (!field(ColumnDuration).isEmpty())
+            info << field(ColumnDuration);
         const int width = end - left - 14;
         const bool score = !number && index.data(kScoreRole).toBool();
         int metadataTop = metadataEnd < right ? row.top() + 38 : top + 21;
@@ -255,7 +286,11 @@ void PlaybackItem::updateDescription()
     for (int column : {ColumnPlayers, ColumnDuration})
         if (!toolTip(column).isEmpty())
             lines << toolTip(column);
-    lines << text(ColumnFile) + QStringLiteral("  ·  ") + text(ColumnSize);
+    for (int role : {kBuildLabelRole, kBuildActionRole, kBuildReasonRole, kRatingRole, kReasonRole, kDesyncRole})
+        if (!data(0, role).toString().isEmpty())
+            lines << data(0, role).toString();
+    if (!text(ColumnFile).isEmpty())
+        lines << text(ColumnFile) + QStringLiteral("  ·  ") + text(ColumnSize);
     setData(0, Qt::AccessibleTextRole, lines.join(QStringLiteral(", ")));
     setToolTip(0, QStringLiteral("<div>") + lines.join('\n').toHtmlEscaped().replace('\n', QStringLiteral("<br>")) + QStringLiteral("</div>"));
 }
@@ -303,8 +338,43 @@ bool PlaybackList::onDisclosure(const QPoint& pos) const
     return item && item->childCount() && disclosureRect(visualItemRect(item), item->childCount()).contains(pos);
 }
 
+bool PlaybackList::onBuild(const QPoint& pos) const
+{
+    auto* item = itemAt(pos);
+    if (!item || (item->childCount() && item->data(0, kBuildLabelRole).toString().isEmpty()))
+        return false;
+    const QString action = item->data(0, kBuildActionRole).toString();
+    return !action.isEmpty() && buildRect(visualItemRect(item), item->childCount(), action).contains(pos);
+}
+
+void PlaybackList::contextMenuEvent(QContextMenuEvent* event)
+{
+    auto* item = event->reason() == QContextMenuEvent::Keyboard ? currentItem() : itemAt(event->pos());
+    if (!item)
+        return;
+    auto* session = item->parent() ? item->parent() : item;
+    const QString action = session->data(0, kBuildActionRole).toString();
+    if (action.isEmpty())
+        return;
+    setCurrentItem(item);
+    QMenu menu(this);
+    auto* build = menu.addAction(action);
+    const QPoint at = event->reason() == QContextMenuEvent::Keyboard
+        ? viewport()->mapToGlobal(visualItemRect(item).center()) : event->globalPos();
+    const QPersistentModelIndex target(indexFromItem(session));
+    if (menu.exec(at) == build && target.isValid() && target.data(kBuildActionRole).toString() == action)
+        emit buildRequested(itemFromIndex(target));
+}
+
 void PlaybackList::mousePressEvent(QMouseEvent* event)
 {
+    if (event->button() == Qt::LeftButton && onBuild(event->pos()))
+    {
+        auto* item = itemAt(event->pos());
+        setCurrentItem(item);
+        emit buildRequested(item);
+        return;
+    }
     if (event->button() == Qt::LeftButton && onDisclosure(event->pos()))
     {
         auto* item = itemAt(event->pos());
@@ -317,7 +387,7 @@ void PlaybackList::mousePressEvent(QMouseEvent* event)
 
 void PlaybackList::mouseDoubleClickEvent(QMouseEvent* event)
 {
-    if (!onDisclosure(event->pos()))
+    if (!onDisclosure(event->pos()) && !onBuild(event->pos()))
         QTreeWidget::mouseDoubleClickEvent(event);
 }
 
@@ -327,6 +397,12 @@ void PlaybackList::keyPressEvent(QKeyEvent* event)
     if (item && (event->key() == Qt::Key_Enter || event->key() == Qt::Key_Return))
     {
         emit playRequested();
+        return;
+    }
+    if (item && event->key() == Qt::Key_Space && !item->childCount() && !item->data(0, kBuildActionRole).toString().isEmpty())
+    {
+        if (!event->isAutoRepeat())
+            emit buildRequested(item);
         return;
     }
     if (item && event->key() == Qt::Key_Space && item->childCount())

@@ -34,7 +34,7 @@
 
 class PlaybackList;
 class PlaybackTimeline;
-class ReplayExportPanel;
+class ReplayBuildQueue;
 class QAbstractButton;
 
 namespace UserInterface
@@ -76,7 +76,7 @@ private slots:
     void onPlaybackOpenFolder();
     void showSelectedFile();
     void onPlaybackExport();
-    void onPlaybackExportReplays();
+    void buildReplays(QTreeWidgetItem* session);
     void onPlaybackTimer();
     void onExportProcessOutput();
     void onExportProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
@@ -208,8 +208,9 @@ private:
     QPushButton* m_btnPBDelete = nullptr;
     QAbstractButton* m_btnPBRefresh = nullptr;
     QPushButton* m_btnExport = nullptr;
-    QPushButton* m_btnExportReplays = nullptr; // null while match recording is off
-    ReplayExportPanel* m_replayExports = nullptr;
+    void updateBuildAction(QTreeWidgetItem* session);
+    QHash<QString, QString> m_buildRoms;
+    ReplayBuildQueue* m_replayExports = nullptr;
     QPushButton* m_btnShowFile = nullptr;
     QPushButton* m_btnOpenFolder = nullptr;
     QLabel* m_frameLabel = nullptr;
