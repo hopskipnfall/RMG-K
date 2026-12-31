@@ -13,6 +13,9 @@
 #ifdef NETPLAY
 
 #include "ReplayMatchScanner.hpp"
+#include "Utilities/KailleraExport/MatchVideo.hpp"
+#include <QTemporaryDir>
+#include <memory>
 
 #include <QDialog>
 #include <QHash>
@@ -82,17 +85,10 @@ private slots:
     void onExportProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
 
 private:
-    struct MatchRange
-    {
-        int number;
-        int start;
-        int length;
-    };
-
     struct ExportSettings
     {
         QString outputPath;
-        QList<MatchRange> matches;
+        QList<KailleraExport::VideoRange> matches;
         bool singleMatch = false;
         bool split = false;
         bool merged = false;
@@ -167,12 +163,8 @@ private:
     void resetExportUi();
     void startExportProcess(const QString& recordingPath,
                             const QString& romPath,
-                            const QString& outputPath,
+                            const ExportSettings& settings,
                             const QString& ffmpegPath,
-                            int renderWidth,
-                            int renderHeight,
-                            bool includeChat,
-                            bool labelPorts,
                             int totalFrames);
     void processExportOutputText(const QString& text, bool finalizePartialLine = false);
     void processExportOutputLine(const QString& line);
@@ -233,6 +225,9 @@ private:
     bool m_isPaused = false;
     bool m_exportCanceled = false;
     QString m_exportOutputPath;
+    std::unique_ptr<QTemporaryDir> m_matchScratch;
+    QString m_matchExportPhase;
+    int m_exportVideoCount = 1;
     QString m_exportLog;
     QString m_exportPendingOutput;
     QString m_exportStatusLine;

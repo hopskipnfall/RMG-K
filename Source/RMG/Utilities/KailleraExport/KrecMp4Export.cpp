@@ -4,6 +4,7 @@
 #include "EmulatorProxy.hpp"
 #include "FfmpegEncoder.hpp"
 #include "FrameCapture.hpp"
+#include "MatchVideo.hpp"
 #include "KrecParser.hpp"
 #include "KrecReplaySetup.hpp"
 #include "PifReplay.hpp"
@@ -19,6 +20,8 @@
 #include <RMG-Core/Settings.hpp>
 
 #include <algorithm>
+#include <climits>
+#include <memory>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -42,6 +45,8 @@ struct ReplayExportOptions
 {
     std::filesystem::path krecPath;
     std::filesystem::path romPath;
+    QList<VideoRange> ranges;
+    bool separate = false;
     std::filesystem::path outputPath;
     std::filesystem::path ffmpegPath;
     int renderWidth = 640;
@@ -157,6 +162,33 @@ static bool parseOptions(const QCommandLineParser& parser,
     outOptions.krecPath = std::filesystem::path(krecValue.toStdString());
     outOptions.romPath = std::filesystem::path(romValue.toStdString());
     outOptions.outputPath = std::filesystem::path(outputValue.toStdString());
+    outOptions.separate = parser.isSet("export-split");
+    const auto ranges = parser.values("export-match");
+    if (outOptions.separate && ranges.isEmpty())
+    {
+        if (errorMessage)
+            *errorMessage = "No matches specified";
+        return false;
+    }
+    for (const auto& value : ranges)
+    {
+        const auto parts = value.split(':');
+        bool numberOk, startOk, lengthOk;
+        VideoRange range{parts.value(0).toInt(&numberOk), parts.value(1).toInt(&startOk),
+                         parts.value(2).toInt(&lengthOk)};
+        if (parts.size() != 3 || !numberOk || !startOk || !lengthOk ||
+            range.number <= 0 || range.start < 0 || range.length <= 0 ||
+            range.start > INT_MAX - range.length ||
+            (!outOptions.ranges.isEmpty() &&
+             (range.number <= outOptions.ranges.last().number ||
+              range.start < outOptions.ranges.last().start + outOptions.ranges.last().length)))
+        {
+            if (errorMessage)
+                *errorMessage = "Invalid or overlapping match ranges";
+            return false;
+        }
+        outOptions.ranges.append(range);
+    }
     outOptions.ffmpegPath = resolveFfmpegPath(parser);
     outOptions.includeChat = parser.isSet(kExportChatOption);
     outOptions.labelPorts = parser.isSet(kExportLabelPortsOption);
@@ -227,6 +259,14 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
     KrecData krecData;
     if (!ParseKrecFile(options.krecPath, krecData, errorMessage))
     {
+        return false;
+    }
+
+    if (!options.ranges.isEmpty() &&
+        options.ranges.last().start + options.ranges.last().length > krecData.totalInputFrames)
+    {
+        if (errorMessage)
+            *errorMessage = "Match extends beyond the recording";
         return false;
     }
 
@@ -335,10 +375,27 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
         return false;
     }
 
-    const std::filesystem::path tempVideoPath = options.outputPath.string() + ".tmp_v.mp4";
-    const std::filesystem::path tempAudioPath = options.outputPath.string() + ".tmp_a.raw";
+    std::unique_ptr<MatchVideo> matches;
+    const QString scratch = temporaryConfigDirectory.path();
+    if (!options.ranges.isEmpty())
+    {
+        using SetSink = void (*)(decltype(&MatchVideo::audio), void*);
+        auto setSink = audioHandle ? reinterpret_cast<SetSink>(GET_PROC(audioHandle, "audio_capture_set_sink")) : nullptr;
+        if (!setSink)
+        {
+            shutdownGuard();
+            if (errorMessage)
+                *errorMessage = "Match export requires an updated audio capture plugin";
+            return false;
+        }
+        matches = std::make_unique<MatchVideo>(options.ranges, QString::fromStdString(options.outputPath.string()),
+                                               options.separate, scratch, QString::fromStdString(options.ffmpegPath.string()));
+        setSink(MatchVideo::audio, matches.get());
+    }
+    const std::filesystem::path tempVideoPath = matches ? matches->videoPath() : options.outputPath.string() + ".tmp_v.mp4";
+    const std::filesystem::path tempAudioPath = matches ? scratch.toStdString() + "/audio.raw" : options.outputPath.string() + ".tmp_a.raw";
 
-    if (setOutputFn != nullptr)
+    if (!matches && setOutputFn != nullptr)
     {
         setOutputFn(tempAudioPath.string().c_str());
     }
@@ -366,7 +423,7 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
         fprintf(stderr, "Showing %zu chat lines\n", krecData.chat.size());
     }
 
-    InitializeFrameCapture(&emulator, &encoder, encoderConfig, krecData.totalInputFrames, portLabelConfig, chatOverlay);
+    InitializeFrameCapture(&emulator, &encoder, encoderConfig, krecData.totalInputFrames, portLabelConfig, chatOverlay, matches.get());
     emulator.setFrameCallback(FrameCaptureCallback);
 
     const m64p_error executeResult = emulator.execute();
@@ -411,6 +468,13 @@ static bool runReplayExport(const ReplayExportOptions& options, std::string* err
         removeFileIfPresent(tempVideoPath);
         removeFileIfPresent(tempAudioPath);
         return false;
+    }
+
+    if (matches)
+    {
+        if (!matches->complete() && errorMessage)
+            *errorMessage = "Playback ended before all requested matches could be exported";
+        return matches->complete();
     }
 
     const int capturedFrames = GetCapturedFrameCount();
@@ -516,7 +580,10 @@ int RunReplayExportFromCommandLine(const QCommandLineParser& parser)
         return 1;
     }
 
-    fprintf(stderr, "Replay export finished: %s\n", options.outputPath.string().c_str());
+    if (options.separate)
+        fprintf(stderr, "Exported %d match videos\n", int(options.ranges.size()));
+    else
+        fprintf(stderr, "Replay export finished: %s\n", options.outputPath.string().c_str());
     return 0;
 }
 

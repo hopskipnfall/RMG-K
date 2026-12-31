@@ -1,5 +1,6 @@
 #include "FfmpegEncoder.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -761,18 +762,22 @@ bool FfmpegEncoder::writeFrame(const uint8_t* rgbData, int width, int height, st
     return true;
 }
 
-void FfmpegEncoder::closeEncoder()
+bool FfmpegEncoder::closeEncoder()
 {
+    bool ok = true;
     if (m_Pipe != nullptr)
     {
-        fclose(m_Pipe);
+        ok = fclose(m_Pipe) == 0;
         m_Pipe = nullptr;
     }
 
 #ifdef _WIN32
     if (m_ProcessHandle != nullptr)
     {
-        WaitForSingleObject(reinterpret_cast<HANDLE>(m_ProcessHandle), INFINITE);
+        DWORD status;
+        HANDLE handle = reinterpret_cast<HANDLE>(m_ProcessHandle);
+        ok = WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0 &&
+             GetExitCodeProcess(handle, &status) && status == 0 && ok;
         CloseHandle(reinterpret_cast<HANDLE>(m_ProcessHandle));
         m_ProcessHandle = nullptr;
     }
@@ -780,10 +785,16 @@ void FfmpegEncoder::closeEncoder()
     if (m_ProcessPid > 0)
     {
         int childExitCode;
-        waitpid(m_ProcessPid, &childExitCode, 0);
+        pid_t result;
+        do
+        {
+            result = waitpid(m_ProcessPid, &childExitCode, 0);
+        } while (result < 0 && errno == EINTR);
+        ok = result > 0 && WIFEXITED(childExitCode) && WEXITSTATUS(childExitCode) == 0 && ok;
         m_ProcessPid = -1;
     }
 #endif
+    return ok;
 }
 
 bool FfmpegEncoder::isHardwareAccelerated() const

@@ -1783,7 +1783,7 @@ bool KailleraPlaybackDialog::promptForExportSettings(const QString& defaultOutpu
             options->addWidget(button);
         };
         choice(0, tr("Entire session including breaks"));
-        choice(1, tr("One MP4 per match (%1 files)").arg(settings.matches.size()));
+        choice(1, settings.matches.size() == 1 ? tr("Match only") : tr("One MP4 per match (%1 files)").arg(settings.matches.size()));
         if (settings.matches.size() > 1)
             choice(2, tr("All matches in one MP4 without breaks"));
         scope->button(0)->setChecked(true);
@@ -1796,7 +1796,8 @@ bool KailleraPlaybackDialog::promptForExportSettings(const QString& defaultOutpu
 
     auto* pathBox = new QVBoxLayout();
     pathBox->setSpacing(6);
-    pathBox->addWidget(makePlaybackFieldLabel(tr("Export path"), &dialog));
+    auto* pathLabel = makePlaybackFieldLabel(tr("Export path"), &dialog);
+    pathBox->addWidget(pathLabel);
     auto* pathLayout = new QHBoxLayout();
     pathLayout->setContentsMargins(0, 0, 0, 0);
     pathLayout->setSpacing(8);
@@ -1805,7 +1806,7 @@ bool KailleraPlaybackDialog::promptForExportSettings(const QString& defaultOutpu
     pathLineEdit->setMinimumWidth(360);
     pathLineEdit->setFixedHeight(kPlaybackFaceHeight);
     pathLayout->addWidget(pathLineEdit, 1, Qt::AlignTop);
-    auto updateScope = [scope, pathLineEdit, hint, &settings, defaultOutputPath]() {
+    auto updateScope = [scope, pathLineEdit, pathLabel, hint, &settings, defaultOutputPath]() {
         settings.split = scope->checkedId() == 1;
         settings.merged = scope->checkedId() == 2;
         if (!pathLineEdit->isModified())
@@ -1814,13 +1815,14 @@ bool KailleraPlaybackDialog::promptForExportSettings(const QString& defaultOutpu
             const QString name = settings.merged ? file.completeBaseName() + tr(" - Matches.mp4") : file.fileName();
             pathLineEdit->setText(QDir::toNativeSeparators(file.absoluteDir().filePath(name)));
         }
+        pathLabel->setText((settings.split ? tr("Base file name") : tr("Export path")).toUpper());
         hint->setVisible(settings.split || settings.merged || settings.singleMatch);
         if (settings.split)
-            hint->setText(tr("Each file gets a match number. Later matches take longer to reach."));
+            hint->setText(tr("Files are numbered in session order, for example Game - 01.mp4 and Game - 02.mp4."));
         else if (settings.merged)
-            hint->setText(tr("Matches play in session order. Menus and waiting time between matches are skipped."));
+            hint->setText(tr("Matches play in session order, skipping the wait between them."));
         else
-            hint->setText(tr("Playback starts at the beginning of the session. Only this match will be saved."));
+            hint->setText(tr("RMG-K plays from the start of the session to reach this match."));
     };
     connect(scope, &QButtonGroup::idClicked, &dialog, updateScope);
     updateScope();
@@ -1879,7 +1881,7 @@ bool KailleraPlaybackDialog::promptForExportSettings(const QString& defaultOutpu
             this,
             "Export MP4",
             pickerPath,
-            "MP4 Video (*.mp4)");
+            "MP4 Video (*.mp4)", nullptr, QFileDialog::DontConfirmOverwrite);
         if (!chosenPath.isEmpty())
         {
             pathLineEdit->setText(ensureMp4Extension(chosenPath));
@@ -1907,14 +1909,32 @@ bool KailleraPlaybackDialog::promptForExportSettings(const QString& defaultOutpu
             return;
         }
 
-        if (!settings.split && outputFileInfo.exists() &&
-            QMessageBox::question(&dialog,
-                                  "Export MP4",
-                                  "Replace the existing file?",
-                                  QMessageBox::Yes | QMessageBox::No,
-                                  QMessageBox::No) != QMessageBox::Yes)
+        QStringList existing;
+        if (settings.split)
         {
-            return;
+            for (const auto& range : settings.matches)
+            {
+                const QString path = KailleraExport::matchVideoPath(outputPath, range.number);
+                if (QFileInfo::exists(path))
+                    existing << QDir::toNativeSeparators(path);
+            }
+        }
+        else if (outputFileInfo.exists())
+            existing << QDir::toNativeSeparators(outputPath);
+
+        if (!existing.isEmpty())
+        {
+            QMessageBox confirm(QMessageBox::Question, tr("Export MP4"),
+                                existing.size() == 1 ? tr("Replace the existing video?")
+                                                     : tr("Replace %1 existing videos?").arg(existing.size()),
+                                QMessageBox::Yes | QMessageBox::No, &dialog);
+            confirm.setDefaultButton(QMessageBox::No);
+            confirm.setTextFormat(Qt::PlainText);
+            confirm.setInformativeText(existing.first());
+            if (existing.size() > 1)
+                confirm.setDetailedText(existing.join('\n'));
+            if (confirm.exec() != QMessageBox::Yes)
+                return;
         }
 
         settings.outputPath = outputPath;
@@ -2154,6 +2174,8 @@ QString KailleraPlaybackDialog::downloadManagedFfmpeg()
 
 void KailleraPlaybackDialog::showExportFinishedDialog(const QString& outputPath, const QString& incomplete)
 {
+    const bool multiple = m_exportVideoCount > 1;
+    const QString location = multiple ? QFileInfo(outputPath).absolutePath() : outputPath;
     // the lobby's dialog: a band saying it's done, where the file went, and
     // what to do with it
     QDialog dialog(this);
@@ -2167,7 +2189,9 @@ void KailleraPlaybackDialog::showExportFinishedDialog(const QString& outputPath,
 
     mainLayout->addWidget(makePlaybackDialogHeader(new PlaybackBadge(incomplete.isEmpty() ? QStringLiteral("check-line")
                                                                                           : QStringLiteral("error-warning-line"), nullptr),
-                                                   incomplete.isEmpty() ? tr("Export finished") : tr("Export ended early"), QFileInfo(outputPath).fileName(), &dialog));
+                                                   incomplete.isEmpty() ? tr("Export finished") : tr("Export ended early"),
+                                                   multiple ? tr("%1 match videos").arg(m_exportVideoCount)
+                                                            : QFileInfo(outputPath).fileName(), &dialog));
     mainLayout->addWidget(makePlaybackRule(&dialog));
 
     auto* body = new QVBoxLayout();
@@ -2182,11 +2206,11 @@ void KailleraPlaybackDialog::showExportFinishedDialog(const QString& outputPath,
     }
     body->addWidget(makePlaybackFieldLabel(tr("Saved to"), &dialog));
     // a path breaks badly over lines: one read-only field, to copy it from
-    auto* pathField = new QLineEdit(QDir::toNativeSeparators(outputPath), &dialog);
+    auto* pathField = new QLineEdit(QDir::toNativeSeparators(location), &dialog);
     pathField->setReadOnly(true);
     pathField->setFixedHeight(kPlaybackFaceHeight);
     pathField->setCursorPosition(0);
-    pathField->setToolTip(QDir::toNativeSeparators(outputPath));
+    pathField->setToolTip(QDir::toNativeSeparators(location));
     body->addWidget(pathField);
     mainLayout->addLayout(body);
     // a taller window keeps the band and the path together, the buttons at the bottom
@@ -2206,6 +2230,7 @@ void KailleraPlaybackDialog::showExportFinishedDialog(const QString& outputPath,
 
     buttonLayout->addWidget(openFolderButton);
     buttonLayout->addWidget(openFileButton);
+    openFileButton->setVisible(!multiple);
     buttonLayout->addStretch(1);
     buttonLayout->addWidget(okButton);
     mainLayout->addLayout(buttonLayout);
@@ -2245,18 +2270,16 @@ void KailleraPlaybackDialog::resetExportUi()
         m_exportProcess = nullptr;
     }
 
+    m_matchScratch.reset();
+
     // Export MP4 again, with a recording selected
     updateListState();
 }
 
 void KailleraPlaybackDialog::startExportProcess(const QString& recordingPath,
                                                 const QString& romPath,
-                                                const QString& outputPath,
+                                                const ExportSettings& settings,
                                                 const QString& ffmpegPath,
-                                                int renderWidth,
-                                                int renderHeight,
-                                                bool includeChat,
-                                                bool labelPorts,
                                                 int totalFrames)
 {
     if (m_exportProcess != nullptr)
@@ -2273,7 +2296,10 @@ void KailleraPlaybackDialog::startExportProcess(const QString& recordingPath,
     m_exportCapturedFrames = 0;
     m_exportTotalFrames = std::max(0, totalFrames);
     m_exportCaptureCompleteElapsedMs = -1;
-    m_exportOutputPath = outputPath;
+    m_matchExportPhase.clear();
+    m_exportVideoCount = settings.split ? int(settings.matches.size()) : 1;
+    m_exportOutputPath = settings.split ? KailleraExport::matchVideoPath(settings.outputPath, settings.matches.last().number)
+                                       : settings.outputPath;
     m_exportElapsedTimer.start();
 
     m_exportProcess = new QProcess(this);
@@ -2285,18 +2311,38 @@ void KailleraPlaybackDialog::startExportProcess(const QString& recordingPath,
     QStringList exportArguments = {
         "--export-krec", recordingPath,
         "--export-rom", romPath,
-        "--export-output", outputPath,
+        "--export-output", settings.outputPath,
         "--export-ffmpeg", ffmpegPath,
-        "--export-width", QString::number(renderWidth),
-        "--export-height", QString::number(renderHeight)
+        "--export-width", QString::number(settings.renderWidth),
+        "--export-height", QString::number(settings.renderHeight)
     };
-    if (includeChat)
+    if (settings.includeChat)
     {
         exportArguments << "--export-chat";
     }
-    if (labelPorts)
+    if (settings.labelPorts)
     {
         exportArguments << "--export-label-ports";
+    }
+    if (settings.split)
+        exportArguments << "--export-split";
+    if (settings.singleMatch || settings.split || settings.merged)
+    {
+        // Own the scratch directory in the GUI so cancelling the worker
+        // also cleans up its uncommitted video and PCM files.
+        m_matchScratch = std::make_unique<QTemporaryDir>();
+        if (!m_matchScratch->isValid())
+        {
+            resetExportUi();
+            QMessageBox::warning(this, tr("Export MP4"), tr("Cannot create a temporary folder for the export."));
+            return;
+        }
+        auto environment = QProcessEnvironment::systemEnvironment();
+        for (const char* key : {"TMPDIR", "TMP", "TEMP"})
+            environment.insert(key, QDir::toNativeSeparators(m_matchScratch->path()));
+        m_exportProcess->setProcessEnvironment(environment);
+        for (const auto& range : settings.matches)
+            exportArguments << "--export-match" << QStringLiteral("%1:%2:%3").arg(range.number).arg(range.start).arg(range.length);
     }
     m_exportProcess->setArguments(exportArguments);
 
@@ -3303,8 +3349,13 @@ void KailleraPlaybackDialog::onPlaybackExport()
     if (const auto* entry = selectedPlaybackItem(m_playbackList))
     {
         const auto append = [&](const QTreeWidgetItem* match) {
-            exportSettings.matches.append({match->data(0, kEntryRole).toInt(), match->data(0, kStartRole).toInt(),
-                                           match->data(0, kLengthRole).toInt()});
+            const auto* session = match->parent();
+            const int index = match->data(0, kEntryRole).toInt() - 1;
+            const int start = match->data(0, kStartRole).toInt();
+            qint64 end = std::min<qint64>(totalFrames, qint64(start) + match->data(0, kLengthRole).toInt() + kMatchTailRecords);
+            if (index + 1 < session->childCount())
+                end = std::min(end, session->child(index + 1)->data(0, kStartRole).toLongLong());
+            exportSettings.matches.append({match->data(0, kEntryRole).toInt(), start, int(end - start)});
         };
         exportSettings.singleMatch = entry->parent() != nullptr;
         if (exportSettings.singleMatch)
@@ -3322,26 +3373,13 @@ void KailleraPlaybackDialog::onPlaybackExport()
         return;
     }
 
-    if (exportSettings.split || exportSettings.merged || exportSettings.singleMatch)
-    {
-        QMessageBox::information(this, tr("Export MP4"), tr("This build cannot export a match yet."));
-        return;
-    }
     const QString ffmpegPath = resolveExportFfmpegPath();
     if (ffmpegPath.isEmpty())
     {
         return;
     }
 
-    startExportProcess(recordingPath,
-                       romPath,
-                       exportSettings.outputPath,
-                       ffmpegPath,
-                       exportSettings.renderWidth,
-                       exportSettings.renderHeight,
-                       exportSettings.includeChat,
-                       exportSettings.labelPorts,
-                       totalFrames);
+    startExportProcess(recordingPath, romPath, exportSettings, ffmpegPath, totalFrames);
 }
 
 void KailleraPlaybackDialog::updateBuildAction(QTreeWidgetItem* session)
@@ -3451,7 +3489,8 @@ void KailleraPlaybackDialog::onExportProcessFinished(int exitCode, QProcess::Exi
 
     if (canceled)
     {
-        QMessageBox::information(this, "Export MP4", "Export canceled.");
+        QMessageBox::information(this, tr("Export MP4"), m_exportVideoCount > 1
+            ? tr("Export canceled. Any finished videos were kept.") : tr("Export canceled."));
         return;
     }
 
@@ -3461,7 +3500,7 @@ void KailleraPlaybackDialog::onExportProcessFinished(int exitCode, QProcess::Exi
         return;
     }
 
-    QString message = "Export failed.";
+    QString message = m_exportVideoCount > 1 ? tr("Export failed. Any finished videos were kept.") : tr("Export failed.");
     if (!logSummary.isEmpty())
     {
         message += "\n\n" + logSummary;
@@ -3505,6 +3544,22 @@ void KailleraPlaybackDialog::processExportOutputLine(const QString& rawLine)
     const QString line = rawLine.trimmed();
     if (line.isEmpty() || isExportNoiseLine(line))
     {
+        return;
+    }
+
+    static const QRegularExpression matchProgress(R"(^Match progress: (\d+) (\d+) (\d+) ([01]) (\d+) (\d+)$)");
+    const auto progress = matchProgress.match(line);
+    if (progress.hasMatch())
+    {
+        m_exportCapturedFrames = progress.captured(5).toInt();
+        m_exportTotalFrames = progress.captured(6).toInt();
+        if (progress.captured(4) == "0")
+            m_matchExportPhase = tr("Getting to match %1…").arg(progress.captured(1));
+        else if (progress.captured(3) == "1")
+            m_matchExportPhase = tr("Writing match %1…").arg(progress.captured(1));
+        else
+            m_matchExportPhase = tr("Writing match %1 of %2…").arg(progress.captured(2), progress.captured(3));
+        m_exportStatusLine.clear();
         return;
     }
 
@@ -3616,7 +3671,7 @@ double KailleraPlaybackDialog::exportProgressFraction() const
 QString KailleraPlaybackDialog::buildExportProgressSummary() const
 {
     QStringList lines;
-    lines << "Exporting recording to MP4..." << "";
+    lines << (m_matchExportPhase.isEmpty() ? tr("Exporting recording to MP4...") : m_matchExportPhase) << "";
 
     const double elapsedSeconds = m_exportElapsedTimer.isValid()
         ? static_cast<double>(m_exportElapsedTimer.elapsed()) / 1000.0
@@ -3626,7 +3681,8 @@ QString KailleraPlaybackDialog::buildExportProgressSummary() const
     {
         const int boundedFrames = std::clamp(m_exportCapturedFrames, 0, m_exportTotalFrames);
         const double percent = exportProgressFraction() * 100.0;
-        lines << QString("Progress: %1 / %2 frames (%3%)")
+        lines << (m_matchExportPhase.isEmpty() ? tr("Progress: %1 / %2 frames (%3%)")
+                                               : tr("Progress: %1 / %2 inputs (%3%)"))
                      .arg(boundedFrames)
                      .arg(m_exportTotalFrames)
                      .arg(QString::number(percent, 'f', 1));

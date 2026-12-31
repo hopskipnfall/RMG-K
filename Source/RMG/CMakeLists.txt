@@ -197,6 +197,7 @@ if (NETPLAY)
         Utilities/KailleraExport/KrecParser.cpp
         Utilities/KailleraExport/KrecReplaySetup.cpp
         Utilities/KailleraExport/KrecMp4Export.cpp
+        Utilities/KailleraExport/MatchVideo.cpp
         Utilities/KailleraExport/KrecRmgrExport.cpp
         Utilities/KailleraExport/EmulatorProxy.cpp
         Utilities/KailleraExport/PifReplay.cpp

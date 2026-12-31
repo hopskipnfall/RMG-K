@@ -65,6 +65,9 @@ typedef struct
 
 static bool s_Initialized = false;
 static AUDIO_INFO s_AudioInfo = {};
+using AudioSink = void (*)(void*, const void*, int);
+static AudioSink s_Sink = nullptr;
+static void* s_Context = nullptr;
 static FILE* s_OutputFile = nullptr;
 static char s_OutputPath[1024] = {};
 static unsigned int s_Frequency = 33600;
@@ -72,6 +75,12 @@ static unsigned long long s_BytesWritten = 0;
 
 extern "C"
 {
+
+EXPORT void CALL audio_capture_set_sink(AudioSink sink, void* context)
+{
+    s_Sink = sink;
+    s_Context = context;
+}
 
 EXPORT void CALL audio_capture_set_output(const char* path)
 {
@@ -109,6 +118,7 @@ EXPORT m64p_error CALL PluginStartup(m64p_dynlib_handle, void*,
 
 EXPORT m64p_error CALL PluginShutdown(void)
 {
+    audio_capture_set_sink(nullptr, nullptr);
     if (!s_Initialized)
     {
         return M64ERR_NOT_INIT;
@@ -202,7 +212,7 @@ EXPORT void CALL AiDacrateChanged(int systemType)
 
 EXPORT void CALL AiLenChanged(void)
 {
-    if (s_OutputFile == nullptr || s_AudioInfo.RDRAM == nullptr)
+    if ((!s_OutputFile && !s_Sink) || s_AudioInfo.RDRAM == nullptr)
     {
         return;
     }
@@ -217,14 +227,26 @@ EXPORT void CALL AiLenChanged(void)
     const uint8_t* source = s_AudioInfo.RDRAM + address;
     const unsigned int sampleCount = length / 4;
 
+    uint8_t buffer[4096];
+    unsigned int used = 0;
     for (unsigned int i = 0; i < sampleCount; ++i)
     {
-        uint8_t output[4];
+        uint8_t* output = buffer + used;
         output[0] = source[i * 4 + 2];
         output[1] = source[i * 4 + 3];
         output[2] = source[i * 4 + 0];
         output[3] = source[i * 4 + 1];
-        fwrite(output, 1, sizeof(output), s_OutputFile);
+        if (!s_Sink)
+        {
+            fwrite(output, 1, 4, s_OutputFile);
+            continue;
+        }
+        used += 4;
+        if (used == sizeof(buffer) || i + 1 == sampleCount)
+        {
+            s_Sink(s_Context, buffer, used);
+            used = 0;
+        }
     }
 
     s_BytesWritten += static_cast<unsigned long long>(sampleCount) * 4ULL;

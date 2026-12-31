@@ -11,6 +11,8 @@
 namespace KailleraExport
 {
 
+class MatchVideo;
+
 struct PortLabelConfig
 {
     bool enabled = false;
@@ -25,7 +27,8 @@ void InitializeFrameCapture(EmulatorProxy* emulator,
                             const FfmpegEncoderConfig& encoderConfig,
                             int inputCount,
                             const PortLabelConfig& portLabelConfig = {},
-                            bool chatOverlay = false);
+                            bool chatOverlay = false,
+                            MatchVideo* matches = nullptr);
 void FrameCaptureCallback(unsigned int frameIndex);
 void FlushFrameCapture();
 bool GetFrameCaptureError(std::string* errorMessage);

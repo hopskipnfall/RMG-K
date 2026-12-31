@@ -358,6 +358,8 @@ int main(int argc, char **argv)
     QCommandLineOption exportHeightOption("export-height", "Internal replay export mode: render height", "pixels");
     QCommandLineOption exportChatOption("export-chat", "Internal replay export mode: show the recording's chat");
     QCommandLineOption exportLabelPortsOption("export-label-ports", "Internal replay export mode: label controller ports");
+    QCommandLineOption exportMatchOption("export-match", "Match number:start:length", "range");
+    QCommandLineOption exportSplitOption("export-split", "Write numbered match videos");
     QCommandLineOption exportVerboseOption("export-verbose", "Internal replay export mode: verbose export logging");
     exportKrecOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportRomOption.setFlags(QCommandLineOption::HiddenFromHelp);
@@ -369,6 +371,8 @@ int main(int argc, char **argv)
     exportHeightOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportChatOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportLabelPortsOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    exportMatchOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    exportSplitOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportVerboseOption.setFlags(QCommandLineOption::HiddenFromHelp);
 #if defined(NETPLAY)
     // A live replay viewer window, started by the main window's lobby.
@@ -403,6 +407,8 @@ int main(int argc, char **argv)
     parser.addOption(exportHeightOption);
     parser.addOption(exportChatOption);
     parser.addOption(exportLabelPortsOption);
+    parser.addOption(exportMatchOption);
+    parser.addOption(exportSplitOption);
     parser.addOption(exportVerboseOption);
 #if defined(NETPLAY)
     parser.addOption(streamViewerOption);

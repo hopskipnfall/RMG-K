@@ -1,4 +1,5 @@
 #include "FrameCapture.hpp"
+#include "MatchVideo.hpp"
 
 #include "ChatOverlay.hpp"
 #include "PifReplay.hpp"
@@ -47,6 +48,8 @@ static FfmpegEncoder* s_Encoder = nullptr;
 static FfmpegEncoderConfig s_EncoderConfig;
 static bool s_EncoderOpened = false;
 static std::atomic<int> s_CapturedFrames = 0;
+static MatchVideo* s_Matches = nullptr;
+static int s_SourceFrames = 0;
 static int s_SubmittedFrames = 0;
 static std::atomic<int> s_ExpectedFrameCount = 0; // so far, and one for each input left
 static int s_InputCount = 0;
@@ -396,7 +399,7 @@ static void EncodeWorkerMain()
         }
 
         const int capturedFrames = s_CapturedFrames.fetch_add(1) + 1;
-        if ((capturedFrames % 60) == 0)
+        if (!s_Matches && (capturedFrames % 60) == 0)
         {
             if (s_ExpectedFrameCount > 0)
             {
@@ -464,13 +467,16 @@ void InitializeFrameCapture(EmulatorProxy* emulator,
                             const FfmpegEncoderConfig& encoderConfig,
                             int inputCount,
                             const PortLabelConfig& portLabelConfig,
-                            bool chatOverlay)
+                            bool chatOverlay,
+                            MatchVideo* matches)
 {
     s_Emulator = emulator;
     s_Encoder = encoder;
     s_EncoderConfig = encoderConfig;
     s_EncoderOpened = false;
     s_CapturedFrames.store(0);
+    s_Matches = matches;
+    s_SourceFrames = 0;
     s_SubmittedFrames = 0;
     s_ExpectedFrameCount = inputCount;
     s_InputCount = inputCount;
@@ -513,7 +519,7 @@ void FlushFrameCapture()
 {
     waitForEncodeThread();
     stopEncodeThread();
-    if (s_ExpectedFrameCount > 0 && !s_EncodeFailed.load())
+    if (!s_Matches && s_ExpectedFrameCount > 0 && !s_EncodeFailed.load())
     {
         // the last count tells the progress window that all frames are there
         fprintf(stderr,
@@ -527,6 +533,7 @@ void FlushFrameCapture()
         s_SlotStates[i] = EncodeSlotState::Free;
     }
     s_FlippedBuffer.clear();
+    s_Matches = nullptr;
 }
 
 bool GetFrameCaptureError(std::string* errorMessage)
@@ -558,7 +565,7 @@ void FrameCaptureCallback(unsigned int)
     }
 
     ResetPifReplayFrameSync();
-    if (IsPifReplayFinished())
+    if (IsPifReplayFinished() || (s_Matches && s_Matches->complete()))
     {
         s_Emulator->stop();
         return;
@@ -593,24 +600,7 @@ void FrameCaptureCallback(unsigned int)
         }
     }
 
-    if (!s_EncoderOpened)
-    {
-        s_EncoderConfig.width = width;
-        s_EncoderConfig.height = height;
-        s_FrameWidth = width;
-        s_FrameHeight = height;
-
-        std::string errorMessage;
-        if (!s_Encoder->openEncoder(s_EncoderConfig, &errorMessage))
-        {
-            fprintf(stderr, "%s\n", errorMessage.c_str());
-            s_Emulator->stop();
-            return;
-        }
-        startEncodeThread();
-        s_EncoderOpened = true;
-    }
-
+    const int sourceFrame = s_Matches ? s_SourceFrames++ : s_SubmittedFrames;
     if (!s_SpeedLimiterDisabled)
     {
         // Run as fast as possible: waiting for a free encode slot below holds
@@ -622,7 +612,7 @@ void FrameCaptureCallback(unsigned int)
 
     if (s_ChatOverlay)
     {
-        AdvanceChatOverlay(GetPifReplayFrameIndex(), s_SubmittedFrames);
+        AdvanceChatOverlay(inputsRead, sourceFrame);
     }
 
     // the ports change hands as the game reads the input after each change
@@ -631,6 +621,27 @@ void FrameCaptureCallback(unsigned int)
     {
         const KrecPortChange& change = s_PortLabelConfig.changes[s_NextPortChange++];
         s_PortNames[static_cast<size_t>(change.slot - 1)] = change.name;
+    }
+
+    if (s_Matches && !s_Matches->capture(inputsRead))
+        return;
+
+    if (!s_EncoderOpened)
+    {
+        s_EncoderConfig.width = width;
+        s_EncoderConfig.height = height;
+        s_FrameWidth = width;
+        s_FrameHeight = height;
+
+        std::string errorMessage;
+        if (!s_Encoder->openEncoder(s_EncoderConfig, &errorMessage))
+        {
+            notifyEncodeFailure(errorMessage);
+            s_Emulator->stop();
+            return;
+        }
+        startEncodeThread();
+        s_EncoderOpened = true;
     }
 
     const int slotIndex = reserveFreeSlot();
@@ -652,6 +663,8 @@ void FrameCaptureCallback(unsigned int)
     if (width <= 0 || height <= 0)
     {
         releaseSlot(slotIndex);
+        if (s_Matches)
+            notifyEncodeFailure("Cannot read match frame");
         return;
     }
 
@@ -663,7 +676,7 @@ void FrameCaptureCallback(unsigned int)
         return;
     }
 
-    s_SlotFrames[slotIndex] = s_SubmittedFrames;
+    s_SlotFrames[slotIndex] = sourceFrame;
     s_SlotPortNames[slotIndex] = s_PortNames;
     if (!queueFilledSlot(slotIndex))
     {
@@ -672,6 +685,27 @@ void FrameCaptureCallback(unsigned int)
     }
 
     s_SubmittedFrames++;
+    if (s_Matches && s_Matches->lastFrame(inputsRead))
+    {
+        waitForEncodeThread();
+        if (s_EncodeFailed.load())
+            return;
+        if (s_Matches->closesFile())
+        {
+            stopEncodeThread();
+            s_EncoderOpened = false;
+            if (!s_Encoder->closeEncoder())
+            {
+                notifyEncodeFailure("Failed to finish encoding match video");
+                return;
+            }
+        }
+        std::string error;
+        if (!s_Matches->finishRange(error))
+            notifyEncodeFailure(error);
+        else if (s_Matches->complete())
+            s_Emulator->stop();
+    }
 }
 
 } // namespace KailleraExport
