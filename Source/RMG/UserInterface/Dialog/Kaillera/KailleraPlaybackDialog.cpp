@@ -8,7 +8,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 #include "KailleraPlaybackDialog.hpp"
-#include "KailleraTableStyle.hpp"
+#include "PlaybackList.hpp"
 #include "PlaybackTimeline.hpp"
 #include "ReplayExportPanel.hpp"
 #include "UserInterface/MainWindow.hpp"
@@ -34,12 +34,13 @@
 #include "UserInterface/Dialog/Lobby/GameSettingsDialog.hpp"
 #include "UserInterface/Dialog/Lobby/LobbyTheme.hpp"
 #include "UserInterface/Dialog/Lobby/LobbyWidgets.hpp"
-#include "UserInterface/Widget/RomBrowser/RomBrowserItems.hpp"
 
 #include <QApplication>
+#include <QDateTime>
+#include <QPainter>
+#include <QTextDocument>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
-#include <QHeaderView>
 #include <QMessageBox>
 #include <QDesktopServices>
 #include <QUrl>
@@ -54,7 +55,6 @@
 #include <QNetworkReply>
 #include <QEventLoop>
 #include <QCryptographicHash>
-#include <QCursor>
 #include <QFile>
 #include <QStandardPaths>
 #include <QLineEdit>
@@ -71,14 +71,13 @@
 #include <QMenu>
 #include <QScrollBar>
 #include <QHelpEvent>
-#include <QStyledItemDelegate>
 #include <QToolTip>
 
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstring>
-#include <ctime>
+
 #include <filesystem>
 #include <fstream>
 
@@ -89,30 +88,6 @@ static constexpr int kPlaybackJumpRecords = 600;
 static constexpr int kBookmarkLabelMaxLength = 60;
 // how long after a match its playback goes on, so the ending is seen (3 s)
 static constexpr int kMatchTailRecords = 180;
-
-// the list's columns
-enum PlaybackColumn
-{
-    ColumnDate,
-    ColumnPlayers,
-    ColumnGame,
-    ColumnResult,
-    ColumnDuration,
-    ColumnSize,
-    ColumnFile,
-    ColumnCount
-};
-
-// on a row's first column: -1 a recording, 0 its whole recording entry, else
-// the match's number
-static constexpr int kEntryRole = Qt::UserRole + 1;
-static constexpr int kStartRole = Qt::UserRole + 2;     // a match's first input record
-static constexpr int kLengthRole = Qt::UserRole + 3;    // and how many it has
-static constexpr int kTimestampRole = Qt::UserRole + 4; // a recording's
-// on a recording's first column: what its children were made from
-static constexpr int kMatchesKeyRole = Qt::UserRole + 5;
-// room for the expander, and for a child's indent under it
-static constexpr int kPlaybackIndent = 12;
 
 namespace LobbyTheme = UserInterface::Dialog::LobbyTheme;
 using UserInterface::Dialog::CartridgeTile;
@@ -144,8 +119,6 @@ static const LobbyTheme::Tokens& playbackTokens()
     return LobbyTheme::appTokens();
 }
 
-static constexpr int kPlaybackRowHeight = 36;
-static constexpr int kPlaybackHeaderHeight = 30;
 // a medium lobby button's face: its 34 px less the 3 px lip under it
 static constexpr int kPlaybackFaceHeight = 31;
 // the lobby's panel headings (Open rooms, Players)
@@ -160,8 +133,6 @@ static constexpr int kPlaybackPanelHeaderHeight = 42;
 static QString buildPlaybackStyleSheet()
 {
     const LobbyTheme::Tokens& t = playbackTokens();
-    const QString icons = t.dark ? QStringLiteral(":/icons/white/svg/") : QStringLiteral(":/icons/black/svg/");
-
     QString qss = QStringLiteral(R"(
         QLabel#KailleraPaneMeta { color: @muted; }
         QLabel#PlaybackCaption { color: @heading; }
@@ -174,24 +145,6 @@ static QString buildPlaybackStyleSheet()
             background: transparent; border: none; border-radius: 0; outline: 0; gridline-color: transparent;
             color: @ink; selection-background-color: transparent; selection-color: @ink;
         }
-        QTreeWidget#KailleraSurface QHeaderView { background: transparent; border: none; }
-        /* Under the card's heading: quiet column names on the card itself.
-           2px of the height on top: the display font's capitals sit high in their line.
-           A name runs to 4px short of its column's edge, where it's elided, as a
-           cell's text ends; Qt keeps the sort arrow's room off the sorted one. */
-        QTreeWidget#KailleraSurface QHeaderView::section {
-            background-color: transparent; color: @muted; border: none; border-bottom: 1px solid @line;
-            padding: 2px 4px 0 8px;
-        }
-        QTreeWidget#KailleraSurface QHeaderView::section:hover { color: @ink2; }
-        QTreeWidget#KailleraSurface QHeaderView::down-arrow {
-            image: url(@iconsarrow-down-s-line.svg); width: 12px; height: 12px;
-            subcontrol-origin: padding; subcontrol-position: center right; right: 2px;
-        }
-        QTreeWidget#KailleraSurface QHeaderView::up-arrow {
-            image: url(@iconsarrow-up-s-line.svg); width: 12px; height: 12px;
-            subcontrol-origin: padding; subcontrol-position: center right; right: 2px;
-        }
     )");
 
     const std::pair<const char*, QColor> colors[] = {
@@ -201,7 +154,6 @@ static QString buildPlaybackStyleSheet()
         {"@panel", t.panel}, {"@line", t.line},
         {"@ink2", t.ink2}, {"@ink", t.ink}, {"@muted", t.muted},
     };
-    qss.replace(QStringLiteral("@icons"), icons);
     for (const auto& [name, color] : colors)
     {
         qss.replace(QLatin1String(name), LobbyTheme::css(color));
@@ -215,164 +167,6 @@ static QString plainToolTip(const QString& text)
 {
     return Qt::mightBeRichText(text) ? text.toHtmlEscaped().prepend(QStringLiteral("<span>")).append(QStringLiteral("</span>")) : text;
 }
-
-// The background of a row of the list: its tint and the rule under it.
-static void paintPlaybackRow(QPainter* painter, const QRect& rect, bool selected, bool hovered)
-{
-    const LobbyTheme::Tokens& t = playbackTokens();
-    if (selected)
-    {
-        painter->fillRect(rect, t.accentTint);
-    }
-    else if (hovered)
-    {
-        painter->fillRect(rect, t.tint);
-    }
-    painter->fillRect(QRect(rect.left(), rect.bottom(), rect.width(), 1), t.line);
-}
-
-// The recordings list, drawn as the main window's ROM list is: rules between
-// rows, the accent's tint on the selection, the players and the game in ink
-// and the rest quieter.
-class PlaybackListDelegate final : public QStyledItemDelegate
-{
-  public:
-    using QStyledItemDelegate::QStyledItemDelegate;
-
-    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
-    {
-        const LobbyTheme::Tokens& t = playbackTokens();
-        const QRect rect = option.rect;
-        painter->save();
-        paintPlaybackRow(painter, rect, option.state & QStyle::State_Selected,
-                         option.state & QStyle::State_MouseOver);
-
-        // a recording's entries (its whole, and its matches) under it
-        const bool child = index.parent().isValid();
-        const QFont font = cellFont(option, index);
-        QColor color = t.ink2;
-        switch (index.column())
-        {
-            case ColumnPlayers:
-            case ColumnGame:
-                color = child ? t.ink2 : t.ink;
-                break;
-            case ColumnResult:
-                color = t.ink;
-                break;
-            case ColumnFile:
-                color = t.muted;
-                break;
-            default:
-                break;
-        }
-        QRect area = rect.adjusted(8, 0, -8, -1);
-        if (child && index.column() == ColumnDate)
-        {
-            // what can be played: a small play mark
-            const QPointF at(area.left() + 1, area.center().y() + 0.5);
-            painter->setRenderHint(QPainter::Antialiasing);
-            painter->setPen(Qt::NoPen);
-            painter->setBrush(t.muted);
-            painter->drawPolygon(QPolygonF({at + QPointF(0, -4), at + QPointF(7, 0), at + QPointF(0, 4)}));
-            area.setLeft(area.left() + 14);
-        }
-        painter->setFont(font);
-        painter->setPen(color);
-        painter->drawText(area, Qt::AlignLeft | Qt::AlignVCenter,
-                          QFontMetrics(font).elidedText(index.data(Qt::DisplayRole).toString(), Qt::ElideRight, area.width()));
-        painter->restore();
-    }
-
-    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override
-    {
-        QSize size = QStyledItemDelegate::sizeHint(option, index);
-        size.setHeight(kPlaybackRowHeight);
-        return size;
-    }
-
-    // A cell's own tooltip, else its text as one where it's cut short.
-    bool helpEvent(QHelpEvent* event, QAbstractItemView* view, const QStyleOptionViewItem& option,
-                   const QModelIndex& index) override
-    {
-        if (event == nullptr || event->type() != QEvent::ToolTip || !index.isValid())
-        {
-            return QStyledItemDelegate::helpEvent(event, view, option, index);
-        }
-        const QString own = index.data(Qt::ToolTipRole).toString();
-        const QString text = own.isEmpty() ? index.data(Qt::DisplayRole).toString() : own;
-        const QRect area = option.rect.adjusted(8, 0, -8, -1);
-        if (!text.isEmpty() && (!own.isEmpty() ||
-            QFontMetrics(cellFont(option, index)).horizontalAdvance(text) > area.width()))
-        {
-            QToolTip::showText(event->globalPos(), plainToolTip(text), view->viewport(), option.rect);
-        }
-        else
-        {
-            QToolTip::hideText();
-        }
-        return true;
-    }
-
-  private:
-    static QFont cellFont(const QStyleOptionViewItem& option, const QModelIndex& index)
-    {
-        QFont font = option.font;
-        font.setPixelSize(index.column() == ColumnFile ? 12 : 13); // the file name smaller
-        if (index.column() == ColumnPlayers && !index.parent().isValid())
-        {
-            font.setWeight(QFont::DemiBold);
-        }
-        return font;
-    }
-};
-
-// The recordings list: a tree, so a recording's matches stay under it. The
-// expander's side of a row is drawn here, the cells by the delegate.
-class PlaybackList final : public QTreeWidget
-{
-  public:
-    using QTreeWidget::QTreeWidget;
-
-  protected:
-    void drawBranches(QPainter* painter, const QRect& rect, const QModelIndex& index) const override
-    {
-        const QModelIndex hovered = viewport()->underMouse()
-            ? indexAt(viewport()->mapFromGlobal(QCursor::pos())) : QModelIndex();
-        painter->save();
-        paintPlaybackRow(painter, rect, selectionModel()->isSelected(index),
-                         hovered.isValid() && hovered.row() == index.row() && hovered.parent() == index.parent());
-        if (!index.parent().isValid() && model()->hasChildren(index))
-        {
-            const QPointF c(rect.right() - kPlaybackIndent / 2.0 + 2, rect.center().y() + 0.5);
-            painter->setRenderHint(QPainter::Antialiasing);
-            painter->setPen(QPen(playbackTokens().muted, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            painter->drawPolyline(isExpanded(index)
-                ? QPolygonF({c + QPointF(-3.5, -2), c + QPointF(0, 1.5), c + QPointF(3.5, -2)})
-                : QPolygonF({c + QPointF(-2, -3.5), c + QPointF(1.5, 0), c + QPointF(-2, 3.5)}));
-        }
-        painter->restore();
-    }
-};
-
-// Recordings sort by the column clicked; what's under one stays in the order
-// played, whichever way that is.
-class PlaybackItem final : public QTreeWidgetItem
-{
-  public:
-    PlaybackItem() { setData(ColumnDate, kEntryRole, -1); }
-
-    bool operator<(const QTreeWidgetItem& other) const override
-    {
-        if (parent() == nullptr || treeWidget() == nullptr)
-        {
-            return QTreeWidgetItem::operator<(other);
-        }
-        const int mine = data(ColumnDate, kEntryRole).toInt();
-        const int theirs = other.data(ColumnDate, kEntryRole).toInt();
-        return treeWidget()->header()->sortIndicatorOrder() == Qt::AscendingOrder ? mine < theirs : theirs < mine;
-    }
-};
 
 // An ElidedLabel's text as its tooltip, only when it's cut short.
 class ElidedToolTipFilter final : public QObject
@@ -796,7 +590,10 @@ void KailleraPlaybackDialog::setupUI()
     m_countLabel->setProperty("role", "muted");
     listHead->addWidget(m_countLabel);
     listHead->addStretch(1);
+    m_playbackList = new PlaybackList(tablePane);
+    listHead->addWidget(m_playbackList->makeSortBox(listHeader));
     auto* refreshButton = new IconButton(QStringLiteral(":/icons/white/svg/refresh-line.svg"), 26, listHeader);
+    refreshButton->setFocusPolicy(Qt::StrongFocus);
     refreshButton->setToolTip(tr("Refresh"));
     refreshButton->setAccessibleName(tr("Refresh"));
     m_btnPBRefresh = refreshButton;
@@ -804,59 +601,7 @@ void KailleraPlaybackDialog::setupUI()
     tablePaneLayout->addWidget(listHeader);
     tablePaneLayout->addWidget(makePlaybackRule(tablePane));
 
-    // Recordings list
-    m_playbackList = new PlaybackList(tablePane);
-    m_playbackList->setObjectName("KailleraSurface");
-    m_playbackList->setProperty("playbackList", true);
-    m_playbackList->setColumnCount(ColumnCount);
-    // the column names end in an ellipsis where a column is too narrow, as the ROM list's do
-    m_playbackList->setHeader(new UserInterface::Widget::LobbyListHeader(m_playbackList));
-    // the column names in the display font's capitals, as the ROM list has them
-    QStringList headerLabels;
-    for (const QString& label : {tr("Date"), tr("Players"), tr("Game"), tr("Result"), tr("Duration"), tr("Size"),
-                                 tr("Filename")})
-    {
-        headerLabels << label.toUpper();
-    }
-    m_playbackList->setHeaderLabels(headerLabels);
-    QHeaderView* header = m_playbackList->header();
-    header->setStretchLastSection(true);
-    header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-    header->setFixedHeight(kPlaybackHeaderHeight);
-    header->setFont(LobbyTheme::pixelFont(11, 1.0));
-    header->setHighlightSections(false);
-    header->setMinimumSectionSize(16);
-    m_playbackList->setIndentation(kPlaybackIndent);
-    m_playbackList->setUniformRowHeights(true);
-    m_playbackList->setExpandsOnDoubleClick(false); // a double click plays
-    m_playbackList->setWordWrap(false);
-    m_playbackList->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_playbackList->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_playbackList->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_playbackList->setSortingEnabled(true);
-    // wide enough for the capitals of the column names, and for a match's entry
-    m_playbackList->setColumnWidth(ColumnDate, 172);
-    m_playbackList->setColumnWidth(ColumnPlayers, 160);
-    m_playbackList->setColumnWidth(ColumnGame, 140);
-    m_playbackList->setColumnWidth(ColumnResult, 188);
-    m_playbackList->setColumnWidth(ColumnDuration, 92);
-    m_playbackList->setColumnWidth(ColumnSize, 72);
-    m_playbackList->setColumnHidden(ColumnResult, !ReplayMatchScanner::isAvailable());
-    // as applyNoAccentStyle() and installHeaderDoubleClickSortToggle() do for tables
-    m_playbackList->setStyle(new NoAccentTableStyle(m_playbackList->style()));
-    m_playbackList->viewport()->setStyle(m_playbackList->style());
-    header->setStyle(new CompactHeaderStyle(QApplication::style()));
-    m_playbackList->setFocusPolicy(Qt::NoFocus);
-    // the rows drawn by hand
-    m_playbackList->setItemDelegate(new PlaybackListDelegate(m_playbackList));
-    m_playbackList->setMouseTracking(true);
-    connect(header, &QHeaderView::sectionDoubleClicked, m_playbackList, [this](int column) {
-        QHeaderView* clicked = m_playbackList->header();
-        const bool ascending = clicked->sortIndicatorSection() == column &&
-            clicked->sortIndicatorOrder() == Qt::AscendingOrder;
-        m_playbackList->sortByColumn(column, ascending ? Qt::DescendingOrder : Qt::AscendingOrder);
-    });
-    connect(m_playbackList, &QTreeWidget::itemDoubleClicked, this, &KailleraPlaybackDialog::onPlaybackDoubleClicked);
+    connect(m_playbackList, &PlaybackList::playRequested, this, &KailleraPlaybackDialog::onPlaybackPlay);
     connect(m_playbackList, &QTreeWidget::itemSelectionChanged, this, &KailleraPlaybackDialog::onPlaybackSelectionChanged);
     // a selected entry that's folded away hands the selection to its recording
     connect(m_playbackList, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem* recording) {
@@ -1135,7 +880,7 @@ void KailleraPlaybackDialog::updateNowShowing()
         m_titleLabel->setText(tr("No replay selected"));
         m_titleLabel->setRole(LobbyTheme::Role::Muted);
         m_subtitleLabel->setText(m_playbackList != nullptr && m_playbackList->topLevelItemCount() > 0
-                                     ? tr("Double-click one to watch it.")
+                                     ? tr("Select a session to play it in full, or expand it to choose a game.")
                                      : QString());
         m_subtitleLabel->setRole(LobbyTheme::Role::Faint);
         return;
@@ -1155,7 +900,7 @@ void KailleraPlaybackDialog::updateNowShowing()
     const QTreeWidgetItem* match = shownMatch();
     m_subtitleLabel->setText(match != nullptr ? tr("%1 \u00b7 %2 \u00b7 %3")
                                                     .arg(match->text(ColumnDate), match->text(ColumnPlayers), game)
-                                              : game);
+                                              : tr("Whole recording · %1").arg(game));
     m_shownMatchKey = matchKey(match);
     m_subtitleLabel->setRole(LobbyTheme::Role::Muted);
 }
@@ -1457,48 +1202,16 @@ void KailleraPlaybackDialog::populatePlaybackList()
         int32_t recNumPlayers = 0;
         memcpy(&recNumPlayers, filebuf + 268, 4);
 
-        // Column 0: Date
-        QString dateStr;
+        // Older recordings put the local date in the file name.
+        QDateTime recorded;
+        if (!isKRC1)
         {
-            bool parsed = false;
-            QByteArray fn = fi.fileName().toUtf8();
-            if (!isKRC1 && fn.size() > 13)
-            {
-                bool allDigits = true;
-                for (int d = 0; d < 12; d++)
-                {
-                    if (!isdigit((unsigned char)fn[d])) { allDigits = false; break; }
-                }
-                if (allDigits)
-                {
-                    // YYMMDDHHMMSS format
-                    dateStr = QString("%1/%2/%3 %4:%5")
-                        .arg(QString::fromUtf8(fn.mid(0, 2)))
-                        .arg(QString::fromUtf8(fn.mid(2, 2)))
-                        .arg(QString::fromUtf8(fn.mid(4, 2)))
-                        .arg(QString::fromUtf8(fn.mid(6, 2)))
-                        .arg(QString::fromUtf8(fn.mid(8, 2)));
-                    parsed = true;
-                }
-            }
-            if (!parsed)
-            {
-                time_t t = (time_t)timestamp;
-                tm* lt = localtime(&t);
-                if (lt)
-                {
-                    char buf[32];
-                    snprintf(buf, sizeof(buf), "%02d/%02d/%02d %02d:%02d",
-                             lt->tm_year % 100, lt->tm_mon + 1, lt->tm_mday,
-                             lt->tm_hour, lt->tm_min);
-                    dateStr = QString::fromUtf8(buf);
-                }
-                else
-                {
-                    dateStr = "?";
-                }
-            }
+            recorded = QDateTime::fromString(QStringLiteral("20") + fi.fileName().left(12),
+                                             QStringLiteral("yyyyMMddHHmmss"));
         }
+        if (!recorded.isValid())
+            recorded = QDateTime::fromSecsSinceEpoch(timestamp);
+        const QString dateStr = QLocale().toString(recorded, tr("MMM d, yyyy  HH:mm"));
 
         // Column 1: Players
         QString playersStr;
@@ -1647,28 +1360,26 @@ void KailleraPlaybackDialog::populatePlaybackList()
         // Add row
         auto* item = new PlaybackItem();
         item->setText(ColumnDate, dateStr);
+        item->setData(ColumnDate, Qt::UserRole, recorded.toSecsSinceEpoch());
         item->setText(ColumnPlayers, playersStr);
         // A match played with game options or cheats names them: "Smash Remix 2.0.1 (Vanilla CSS)".
         QString gameStr = QString::fromUtf8(gameName);
         if (!gameLabels.isEmpty())
             gameStr = QStringLiteral("%1 (%2)").arg(gameStr, gameLabels.join(QStringLiteral(", ")));
-        // (the column is narrow: cut short, the whole name shows as the
-        // cell's tooltip, see PlaybackListDelegate)
         item->setText(ColumnGame, gameStr);
         item->setText(ColumnDuration, playbackDurationText(frames));
         item->setData(ColumnDuration, Qt::UserRole, frames);
         item->setText(ColumnSize, playbackSizeText(static_cast<qint64>(len)));
         item->setText(ColumnFile, fi.fileName());
         item->setData(ColumnDate, kTimestampRole, timestamp);
+        item->setData(0, kScanningRole, ReplayMatchScanner::isAvailable());
+        item->updateDescription();
         m_playbackList->addTopLevelItem(item);
 
         free(filebuf);
     }
 
     m_playbackList->setSortingEnabled(true);
-
-    // Default sort: date descending (newest first)
-    m_playbackList->sortByColumn(ColumnDate, Qt::DescendingOrder);
 
     updateListState();
     updateNowShowing();
@@ -1717,7 +1428,6 @@ void KailleraPlaybackDialog::takeMatchResults()
     QTreeWidgetItem* selected = selectedPlaybackItem(m_playbackList);
     QTreeWidgetItem* recording = recordingRow(selected);
     const bool child = selected != nullptr && selected != recording;
-    const int entry = child ? selected->data(ColumnDate, kEntryRole).toInt() : -1;
     const qint64 start = child ? selected->data(ColumnDate, kStartRole).toLongLong() : 0;
 
     m_playbackList->setSortingEnabled(false);
@@ -1734,7 +1444,9 @@ void KailleraPlaybackDialog::takeMatchResults()
             starts.append(match.start);
         }
         m_matchStarts.insert(result.path, starts);
+        (*row)->setData(0, kScanningRole, false);
         setMatches(*row, result.matches);
+        static_cast<PlaybackItem*>(*row)->updateDescription();
     }
     m_playbackList->setSortingEnabled(true);
 
@@ -1745,9 +1457,7 @@ void KailleraPlaybackDialog::takeMatchResults()
         for (int i = 0; i < recording->childCount(); i++)
         {
             const QTreeWidgetItem* other = recording->child(i);
-            if (entry == 0 ? other->data(ColumnDate, kEntryRole).toInt() == 0
-                           : other->data(ColumnDate, kEntryRole).toInt() > 0 &&
-                                 other->data(ColumnDate, kStartRole).toLongLong() == start)
+            if (other->data(ColumnDate, kStartRole).toLongLong() == start)
             {
                 again = recording->child(i);
             }
@@ -1773,6 +1483,7 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
     recording->setData(ColumnDate, kMatchesKeyRole, key);
     qDeleteAll(recording->takeChildren());
     recording->setText(ColumnResult, QString());
+    recording->setData(0, kScoreRole, false);
     if (matches.empty())
     {
         return;
@@ -1780,6 +1491,7 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
 
     const ReplayMatches::SessionTally tally = ReplayMatches::TallyMatches(matches, tr("CPU").toStdString());
     const bool unfinished = std::all_of(matches.begin(), matches.end(), [](const auto& match) { return match.aborted; });
+    recording->setData(0, kScoreRole, !tally.sides.empty());
     recording->setText(ColumnResult,
                        !tally.sides.empty() ? QString::fromStdString(ReplayMatches::FormatScore(tally.sides))
                        : unfinished         ? tr("Unfinished")
@@ -1802,12 +1514,6 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         recording->setText(ColumnPlayers, names.join(QStringLiteral(", ")));
     }
 
-    auto* whole = new PlaybackItem();
-    whole->setData(ColumnDate, kEntryRole, 0);
-    whole->setText(ColumnDate, tr("Whole recording"));
-    whole->setText(ColumnDuration, recording->text(ColumnDuration));
-    recording->addChild(whole);
-
     for (size_t i = 0; i < matches.size(); i++)
     {
         const ReplayMatches::Match& match = matches[i];
@@ -1817,7 +1523,7 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         item->setData(ColumnDate, kEntryRole, number);
         item->setData(ColumnDate, kStartRole, static_cast<qint64>(match.start));
         item->setData(ColumnDate, kLengthRole, static_cast<qint64>(match.length));
-        item->setText(ColumnDate, tr("Match %1").arg(number));
+        item->setText(ColumnDate, tr("Game %1").arg(number));
 
         // "Fox vs Kirby", and who was who in the tooltip
         QStringList characters;
@@ -1839,7 +1545,7 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
             characters << sideCharacters.join(QStringLiteral(" & "));
         }
         item->setText(ColumnPlayers, characters.join(QStringLiteral(" %1 ").arg(tr("vs"))));
-        item->setToolTip(ColumnPlayers, plainToolTip(players.join(QLatin1Char('\n'))));
+        item->setToolTip(ColumnPlayers, players.join(QLatin1Char('\n')));
         item->setText(ColumnGame, QString::fromStdString(match.stage));
 
         QString outcome = match.aborted ? tr("Unfinished") : tr("No result");
@@ -1854,8 +1560,9 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
             {
                 winners.push_back(result.labels[port]);
             }
-            outcome = tr("%1 won, %2 left").arg(QString::fromStdString(ReplayMatches::SideName(winners)))
-                          .arg(result.stocksLeft);
+            outcome = tr("%1 won").arg(QString::fromStdString(ReplayMatches::SideName(winners)));
+            item->setData(0, kStocksRole, result.stocksLeft == 1 ? tr("1 stock left")
+                                                                : tr("%1 stocks left").arg(result.stocksLeft));
         }
         item->setText(ColumnResult, outcome);
 
@@ -1869,6 +1576,7 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         item->setText(ColumnDuration, duration);
         item->setText(ColumnSize, playbackSizeText(static_cast<qint64>(match.size)));
         item->setText(ColumnFile, QFileInfo(QString::fromStdString(match.path)).fileName());
+        item->updateDescription();
         recording->addChild(item);
     }
 }
@@ -3603,15 +3311,6 @@ void KailleraPlaybackDialog::updateExportProgressDialog()
     if (m_exportProgressDialog->labelText() != summary)
     {
         m_exportProgressDialog->setLabelText(summary);
-    }
-}
-
-void KailleraPlaybackDialog::onPlaybackDoubleClicked(QTreeWidgetItem* item, int column)
-{
-    (void)column;
-    if (item != nullptr)
-    {
-        onPlaybackPlay();
     }
 }
 

@@ -32,6 +32,7 @@
 
 #include <functional>
 
+class PlaybackList;
 class PlaybackTimeline;
 class ReplayExportPanel;
 class QAbstractButton;
@@ -75,7 +76,6 @@ private slots:
     void onPlaybackOpenFolder();
     void onPlaybackExport();
     void onPlaybackExportReplays();
-    void onPlaybackDoubleClicked(QTreeWidgetItem* item, int column);
     void onPlaybackTimer();
     void onExportProcessOutput();
     void onExportProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
@@ -172,7 +172,7 @@ private:
     double exportProgressFraction() const;
 
     int m_styledDark = -1;
-    QTreeWidget* m_playbackList = nullptr;
+    PlaybackList* m_playbackList = nullptr;
     ReplayMatchScanner m_matchScanner;
     QHash<QString, QList<qint64>> m_matchStarts; // by recording
     // the match being played: playback stops at m_matchStop unless the user
