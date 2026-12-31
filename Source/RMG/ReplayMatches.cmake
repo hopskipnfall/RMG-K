@@ -43,11 +43,15 @@ add_dependencies(RMG RMG_replay_matches)
 
 target_compile_definitions(RMG PRIVATE RMGK_HAVE_REPLAY_MATCHES)
 target_include_directories(RMG PRIVATE "${REPLAY_MATCHES_DIR}")
-target_link_libraries(RMG "${REPLAY_MATCHES_LIBRARY}")
-# what Rust's standard library needs
+
+# The library and what Rust's standard library needs, also for the tests
+add_library(RMG_replay_matches_link INTERFACE)
+target_link_libraries(RMG_replay_matches_link INTERFACE "${REPLAY_MATCHES_LIBRARY}")
 if (WIN32)
-    target_link_libraries(RMG ws2_32 userenv ntdll bcrypt advapi32 kernel32)
+    target_link_libraries(RMG_replay_matches_link INTERFACE
+        ws2_32 userenv ntdll bcrypt advapi32 synchronization kernel32)
 else()
     find_package(Threads REQUIRED)
-    target_link_libraries(RMG Threads::Threads ${CMAKE_DL_LIBS} m)
+    target_link_libraries(RMG_replay_matches_link INTERFACE Threads::Threads ${CMAKE_DL_LIBS} m)
 endif()
+target_link_libraries(RMG RMG_replay_matches_link)

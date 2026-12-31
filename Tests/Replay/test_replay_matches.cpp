@@ -300,9 +300,9 @@ void TestCopiesKept()
     // out of the list, not listed with it
     const Match first = File("r/a", 0, "1").match;
     Match longer = File("r/b", 0, "1", 4000).match;
-    Match near = File("r/c", 0, "3").match;
-    near.start = kSamePlaceRecords + 1;
-    std::vector<Match> matches{first, longer, near};
+    Match nearby = File("r/c", 0, "3").match;
+    nearby.start = kSamePlaceRecords + 1;
+    std::vector<Match> matches{first, longer, nearby};
     SortAndDeduplicate(matches);
     CHECK(matches.size() == 1u && matches[0].path == "r/b" && CopiesOf(matches[0]) == "a:7 ");
 

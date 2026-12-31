@@ -252,18 +252,11 @@ if (NETPLAY AND TARGET RMG_replay_matches)
             ${CMAKE_SOURCE_DIR}/Source/RMG-Replays
         LIBS
             Qt6::Core
-            Threads::Threads
-            ${CMAKE_CURRENT_BINARY_DIR}/../Source/RMG/RMG-Replays/release/librmgk_replays.a
-            ${CMAKE_DL_LIBS}
+            RMG_replay_matches_link
         DEFS
             NETPLAY
             RMGK_HAVE_REPLAY_MATCHES
             "TEST_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/Replay/data\""
     )
     add_dependencies(test_replay_scanner RMG_replay_matches)
-    if (WIN32)
-        target_link_libraries(test_replay_scanner PRIVATE ws2_32 userenv ntdll bcrypt advapi32 kernel32)
-    else()
-        target_link_libraries(test_replay_scanner PRIVATE m)
-    endif()
 endif()

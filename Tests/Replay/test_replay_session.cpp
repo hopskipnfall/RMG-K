@@ -968,10 +968,10 @@ void TestConvertedSession()
         OnConvertedFrame(kStart + 90016u, names, 501);
         OnEmulationStop();
         FlushWriter();
-        const bool near = recordedStart != 2000;
-        CHECK(ConvertedFiles()->skipped == (near ? 1u : 0u));
-        CHECK(ConvertedFiles()->queued == (near ? 0u : 1u));
-        CHECK(CountRmgrFiles(skip.path) == (near ? 0u : 1u));
+        const bool sameMatch = recordedStart != 2000;
+        CHECK(ConvertedFiles()->skipped == (sameMatch ? 1u : 0u));
+        CHECK(ConvertedFiles()->queued == (sameMatch ? 0u : 1u));
+        CHECK(CountRmgrFiles(skip.path) == (sameMatch ? 0u : 1u));
     }
 
     // A live session after it takes nothing from it.
