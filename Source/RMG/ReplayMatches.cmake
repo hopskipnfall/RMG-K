@@ -8,10 +8,10 @@ if (NOT CARGO_EXECUTABLE)
         "Install Rust (https://rustup.rs), or set -DREPLAY_MATCHES=OFF")
     return()
 endif()
-# older ones can't read Cargo.lock
+# what the library's dependencies need
 execute_process(COMMAND "${CARGO_EXECUTABLE}" --version OUTPUT_VARIABLE CARGO_VERSION_LINE ERROR_QUIET)
-if (NOT CARGO_VERSION_LINE MATCHES "cargo ([0-9]+\\.[0-9]+)" OR CMAKE_MATCH_1 VERSION_LESS 1.78)
-    message(WARNING "cargo 1.78 or newer is needed: the Replays window won't show match replays. "
+if (NOT CARGO_VERSION_LINE MATCHES "cargo ([0-9]+\\.[0-9]+)" OR CMAKE_MATCH_1 VERSION_LESS 1.82)
+    message(WARNING "cargo 1.82 or newer is needed: the Replays window won't show match replays. "
         "Update Rust (https://rustup.rs), or set -DREPLAY_MATCHES=OFF")
     return()
 endif()

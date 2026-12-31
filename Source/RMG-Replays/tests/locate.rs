@@ -8,7 +8,8 @@ use rmgk_replays::{
 use rmgr::{
     derive_processed_input, get_character_name, serialize_replay, ControllerInput, Frame,
     FramePortData, GameEndReason, InputFrame, Language, MatchEnd, MatchResult, MatchSettings,
-    MatchStart, PauseFrame, PauseSpan, PausedFrame, Replay, RomPatch, SerializableReplay, SlotType,
+    MatchStart, PauseFrame, PauseSpan, PausedFrame, Replay, RomPatch, SerializableReplay, SessionSettings,
+    SlotType,
 };
 
 /// A made-up pad: changes every few frames, differently for each seed.
@@ -408,6 +409,48 @@ fn stages_are_named_by_the_build_and_names_stay_utf8() {
         assert!(text.contains(&format!("\"stage\":\"{name}\"")), "{text}");
         assert!(text.contains("\"name\":\"テスト\""), "{text}");
     }
+}
+
+/// The summary's desync fields for a match of the original game.
+fn desync_of(change: impl FnOnce(&mut SerializableReplay), frames: i32) -> (String, Option<usize>) {
+    let mut replay = make([1, 2], frames, None).replay;
+    replay.good_name = rmgr::GoodName::SUPER_SMASH_BROS_U.into();
+    change(&mut replay);
+    let summary = summarize(&parsed(&replay).1);
+    (summary.desync.into(), summary.desync_frame)
+}
+
+fn converted_by_rmgk(replay: &mut SerializableReplay) {
+    replay.session_settings = Some(SessionSettings {
+        gfx_plugin: Some("RMG-Video-Null".into()),
+        ..Default::default()
+    });
+}
+
+#[test]
+fn only_converted_files_are_checked_for_desyncs() {
+    let checked = ("noSigns".to_string(), None);
+    let not = ("notChecked".to_string(), None);
+    assert_eq!(desync_of(converted_by_rmgk, 2000), checked);
+    assert_eq!(
+        desync_of(|r| r.client_name = "PJ64KVE converter 2".into(), 2000),
+        checked
+    );
+    // a live recording
+    assert_eq!(desync_of(|_| {}, 2000), not);
+    // shorter than the check was tried on
+    assert_eq!(desync_of(converted_by_rmgk, 900), not);
+    // another game
+    assert_eq!(
+        desync_of(
+            |r| {
+                converted_by_rmgk(r);
+                r.good_name = "SmashRemix2.0.1".into();
+            },
+            2000
+        ),
+        not
+    );
 }
 
 #[test]

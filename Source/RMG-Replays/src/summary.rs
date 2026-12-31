@@ -6,6 +6,8 @@ use rmgr::{
     get_stage_name, parse_header, ControllerInput, GameEndReason, Language, Replay,
     ReplayError, ReplayabilityStatus, RomPatch, SlotType, PORT_COUNT,
 };
+use rmgr_analysis::detectors::{assess_desync, DesyncAssessment};
+use rmgr_analysis::DesyncVerdict;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -60,6 +62,11 @@ pub struct Summary {
     /// A hash of every recorded input, the same in each player's file of a
     /// match.
     pub inputs: String,
+    /// "notChecked", "noSigns" or "possible".
+    pub desync: &'static str,
+    /// Where a possible desync seems to start: a 0-based index into the frames
+    /// from the match's first (the countdown and pauses left out), 60 a second.
+    pub desync_frame: Option<usize>,
     pub replayability: &'static str,
     pub reasons: Vec<String>,
     /// Whether the file says which ROM patches were applied; older ones don't.
@@ -101,6 +108,37 @@ pub fn header_json(data: &[u8]) -> Value {
         "goodName": header.good_name,
         "recordedAt": header.recorded_at_epoch_millis,
     })
+}
+
+/// Whether the file was made by re-running a recording, which can drift from
+/// what was played. RMG-K's conversion runs with its null video plugin, which
+/// nobody plays with; the Project64k converter names itself.
+fn converted(replay: &Replay) -> bool {
+    replay.header.client_name.starts_with("PJ64KVE converter")
+        || replay
+            .session_settings
+            .as_ref()
+            .and_then(|s| s.gfx_plugin.as_deref())
+            .is_some_and(|plugin| plugin.starts_with("RMG-Video-Null"))
+}
+
+/// Only the library's firm verdict is shown: its "possible" is usually just
+/// odd play.
+fn desync(replay: &Replay) -> (&'static str, Option<usize>) {
+    if !converted(replay) {
+        return ("notChecked", None);
+    }
+    match assess_desync(replay) {
+        DesyncAssessment::Applicable {
+            verdict,
+            region_start,
+            ..
+        } => match verdict {
+            DesyncVerdict::Desync => ("possible", Some(region_start)),
+            DesyncVerdict::Good | DesyncVerdict::Possible => ("noSigns", None),
+        },
+        _ => ("notChecked", None),
+    }
 }
 
 pub fn summarize(replay: &Replay) -> Summary {
@@ -150,6 +188,7 @@ pub fn summarize(replay: &Replay) -> Summary {
         .collect();
 
     let report = assess_emulator_replayability(replay);
+    let (desync, desync_frame) = desync(replay);
     let pause_frames: usize = replay.pauses.iter().map(|p| p.frames.len()).sum();
     Summary {
         file_id: file_id(&replay.header),
@@ -164,6 +203,8 @@ pub fn summarize(replay: &Replay) -> Summary {
         aborted: replay.match_end.end_reason != GameEndReason::Normal,
         frames: (replay.countdown_frames.len() + replay.frames.len() + pause_frames) as u64,
         inputs: fingerprint(&input_sequences(replay)),
+        desync,
+        desync_frame,
         replayability: match report.status {
             ReplayabilityStatus::Replayable => "replayable",
             ReplayabilityStatus::Unsupported => "unsupported",

@@ -12,6 +12,8 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 rmgr = { git = "https://github.com/hopskipnfall/rmgr-rs", rev = "c27fdb08a9adb2d6fddc7ed38c6d9ff4808f8ba8" }
+# the desync check
+rmgr-analysis = { git = "https://github.com/hopskipnfall/rmgr-analysis-rs", rev = "1fb28496002126e24086c3f3a1dfcdcdf748b080" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -21,3 +23,7 @@ panic = "unwind"
 
 # not part of any workspace above it
 [workspace]
+
+# rmgr-analysis asks the registry for rmgr; give it the same one as above
+[patch.crates-io]
+rmgr = { git = "https://github.com/hopskipnfall/rmgr-rs", rev = "c27fdb08a9adb2d6fddc7ed38c6d9ff4808f8ba8" }

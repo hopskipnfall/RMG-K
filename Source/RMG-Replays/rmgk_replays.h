@@ -28,6 +28,7 @@ char* rmgk_replays_header(const uint8_t* data, size_t len);
 /* A whole .rmgr file's summary:
  * {"fileId", "client", "goodName", "recordedAt", "stage", "gameType",
  *  "teams", "aborted", "frames", "inputs", "replayability", "reasons": [..],
+ *  "desync": "notChecked"|"noSigns"|"possible", "desyncFrame": null|frame,
  *  "ports": [4 x {"slot": "human"|"cpu"|"empty", "name", "character",
  *                 "team", "stocks", "damage"}]}
  * "frames" counts the countdown and pause frames too. "stocks" is the number

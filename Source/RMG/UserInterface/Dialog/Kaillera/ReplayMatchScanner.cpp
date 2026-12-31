@@ -52,7 +52,7 @@ namespace
 {
 
 // change when matching or what's kept changes, to search again
-constexpr int kCacheVersion = 8;
+constexpr int kCacheVersion = 9;
 // far more than a match of an hour takes
 constexpr qint64 kMaxReplaySize = 64 * 1024 * 1024;
 constexpr qint64 kReplayHeaderSize = 152;
@@ -105,6 +105,11 @@ static ReplayMatches::Match toMatch(const ReplayFile& file, const QJsonObject& s
     match.rating = rating == QLatin1String("replayable") ? ReplayMatches::Match::Rating::Replayable
         : rating == QLatin1String("unsupported") ? ReplayMatches::Match::Rating::Unsupported
         : ReplayMatches::Match::Rating::Unknown;
+    const QString desync = summary.value("desync").toString();
+    match.desync = desync == QLatin1String("possible") ? ReplayMatches::Match::Desync::Possible
+        : desync == QLatin1String("noSigns") ? ReplayMatches::Match::Desync::NoSigns
+        : ReplayMatches::Match::Desync::NotChecked;
+    match.desyncFrame = summary.value("desyncFrame").toInt(-1);
     for (const QJsonValue& reason : summary.value("reasons").toArray())
     {
         match.ratingReasons.push_back(reason.toString().toStdString());

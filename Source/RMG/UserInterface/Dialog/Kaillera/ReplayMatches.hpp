@@ -67,7 +67,9 @@ struct Match
     Rating rating = Rating::Unknown;
     std::vector<std::string> ratingReasons; // the library's, in English
     Desync desync = Desync::NotChecked;
-    int desyncFrame = -1; // where it seems to start, when Possible
+    // where it seems to start, when Possible: 60 a second from the match's
+    // first frame, the countdown and pauses left out
+    int desyncFrame = -1;
 };
 
 // Whether a recording is one of Project64k's, which this emulator doesn't

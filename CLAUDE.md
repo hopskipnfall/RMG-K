@@ -63,7 +63,7 @@ Configure via `-D` flags in CMake command:
 
 - `PORTABLE_INSTALL` (ON): Portable installation (all files in Bin/Release)
 - `NETPLAY` (ON): Enables netplay support
-- `REPLAY_MATCHES` (ON): Match replays in the Replays window, built from `Source/RMG-Replays` (Rust) with cargo 1.78+; skipped with a warning without it
+- `REPLAY_MATCHES` (ON): Match replays in the Replays window, built from `Source/RMG-Replays` (Rust) with cargo 1.82+; skipped with a warning without it
 - `UPDATER` (WIN32): Enables application updater
 - `APPIMAGE_UPDATER` (OFF): Enables AppImage updater on Linux
 - `USE_ANGRYLION` (OFF): Build angrylion-rdp-plus (non-GPL license)

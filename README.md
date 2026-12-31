@@ -81,7 +81,7 @@ RMG-Input uses independent per-axis scaling similar to the Ownasaurus [USBtoN64v
 
 ## Building
 
-The match replays in the Replays window are built with [Rust](https://rustup.rs) (cargo 1.78 or newer, which the
+The match replays in the Replays window are built with [Rust](https://rustup.rs) (cargo 1.82 or newer, which the
 commands below install where the distribution's is new enough; on Ubuntu 24.04 and older use rustup). Without it
 RMG-K still builds, without them. The first build downloads its dependencies.
 
