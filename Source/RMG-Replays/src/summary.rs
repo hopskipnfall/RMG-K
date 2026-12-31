@@ -1,0 +1,164 @@
+//! What the Replays window shows of a match replay.
+
+use rmgr::{
+    assess_emulator_replayability, get_character_name, get_stage_name, parse_header, GameEndReason,
+    Language, Replay, ReplayabilityStatus, SlotType, PORT_COUNT,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+#[derive(Debug, Serialize)]
+pub struct Port {
+    pub slot: &'static str,
+    pub name: String,
+    pub character: String,
+    pub team: Option<u8>,
+    /// Stocks left (0 when out), when the file says.
+    pub stocks: Option<u32>,
+    pub damage: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Summary {
+    pub file_id: String,
+    pub client: String,
+    pub good_name: String,
+    pub recorded_at: u64,
+    pub stage: String,
+    pub game_type: u8,
+    pub teams: bool,
+    pub aborted: bool,
+    /// Emulated frames recorded, countdown and pause frames included.
+    pub frames: u64,
+    pub replayability: &'static str,
+    pub reasons: Vec<String>,
+    pub ports: Vec<Port>,
+}
+
+fn file_id(header: &rmgr::ReplayHeader) -> String {
+    header
+        .file_id
+        .as_ref()
+        .map(rmgr::format_file_id)
+        .unwrap_or_default()
+}
+
+pub fn header_json(data: &[u8]) -> Option<Value> {
+    let header = parse_header(data).ok()?;
+    Some(json!({
+        "fileId": file_id(&header),
+        "client": header.client_name,
+        "goodName": header.good_name,
+        "recordedAt": header.recorded_at_epoch_millis,
+    }))
+}
+
+pub fn summarize(replay: &Replay) -> Summary {
+    let good_name = replay.header.good_name.as_str();
+    let settings = replay.match_settings.as_ref();
+    let teams = settings.is_some_and(|s| s.teams_enabled);
+
+    let ports = (0..PORT_COUNT)
+        .map(|port| {
+            let slot = replay.match_start.slot_type[port];
+            let seated = slot != SlotType::Empty;
+            // the last frame the fighter was there for
+            let state = replay
+                .frames
+                .iter()
+                .rev()
+                .chain(replay.countdown_frames.iter().rev())
+                .find_map(|frame| frame.ports[port].as_ref()?.state.as_ref());
+            // both are 0-based, and negative once out
+            let stocks = replay
+                .match_result
+                .as_ref()
+                .map(|result| result.placements[port])
+                .or_else(|| state.map(|s| s.stocks_remaining))
+                .map(|stocks| u32::try_from(i32::from(stocks) + 1).unwrap_or(0));
+            Port {
+                slot: match slot {
+                    SlotType::Human => "human",
+                    SlotType::Cpu => "cpu",
+                    SlotType::Empty => "empty",
+                },
+                name: replay.match_start.player_names[port].clone(),
+                character: settings
+                    .filter(|_| seated)
+                    .map(|s| get_character_name(s.character_id[port], Language::En).into_owned())
+                    .unwrap_or_default(),
+                team: settings
+                    .filter(|_| seated && teams)
+                    .map(|s| s.port_team[port]),
+                stocks: stocks.filter(|_| seated),
+                damage: state.filter(|_| seated).map(|s| s.damage_percent),
+            }
+        })
+        .collect();
+
+    let report = assess_emulator_replayability(replay);
+    let pause_frames: usize = replay.pauses.iter().map(|p| p.frames.len()).sum();
+    Summary {
+        file_id: file_id(&replay.header),
+        client: replay.header.client_name.clone(),
+        good_name: good_name.to_owned(),
+        recorded_at: replay.header.recorded_at_epoch_millis,
+        stage: settings
+            .map(|s| get_stage_name(s.stage_id, Language::En, Some(good_name)).into_owned())
+            .unwrap_or_default(),
+        game_type: settings.map_or(0, |s| s.game_type),
+        teams,
+        aborted: replay.match_end.end_reason != GameEndReason::Normal,
+        frames: (replay.countdown_frames.len() + replay.frames.len() + pause_frames) as u64,
+        replayability: match report.status {
+            ReplayabilityStatus::Replayable => "replayable",
+            ReplayabilityStatus::Unsupported => "unsupported",
+            _ => "unknown",
+        },
+        reasons: report.reasons.into_iter().map(|r| r.message).collect(),
+        ports,
+    }
+}
+
+/// Each port's inputs on every recorded frame in the order they were played
+/// (countdown, then the match with its pauses), as a `.krec` record holds one
+/// player's: stick Y, stick X, then the two button bytes. A port without an
+/// input on a frame keeps its last one.
+pub fn input_sequences(replay: &Replay) -> [Vec<u32>; PORT_COUNT] {
+    fn pack(buttons: u16, stick_x: i8, stick_y: i8) -> u32 {
+        let [low, high] = buttons.to_le_bytes();
+        u32::from_le_bytes([stick_y as u8, stick_x as u8, low, high])
+    }
+
+    let mut sequences: [Vec<u32>; PORT_COUNT] = Default::default();
+    let mut last = [0u32; PORT_COUNT];
+    let mut push = |inputs: [Option<u32>; PORT_COUNT]| {
+        for port in 0..PORT_COUNT {
+            last[port] = inputs[port].unwrap_or(last[port]);
+            sequences[port].push(last[port]);
+        }
+    };
+
+    let mut pauses: Vec<_> = replay.pauses.iter().collect();
+    pauses.sort_by_key(|span| span.after_frame);
+    let mut pauses = pauses.into_iter().peekable();
+
+    for frame in replay.countdown_frames.iter().chain(&replay.frames) {
+        push(std::array::from_fn(|port| {
+            frame.ports[port]
+                .as_ref()
+                .map(|data| pack(data.input.buttons, data.input.stick_x, data.input.stick_y))
+        }));
+        while let Some(span) = pauses.next_if(|span| span.after_frame <= frame.frame) {
+            for paused in &span.frames {
+                push(std::array::from_fn(|port| {
+                    paused.ports[port]
+                        .as_ref()
+                        .map(|input| pack(input.buttons, input.stick_x, input.stick_y))
+                }));
+            }
+        }
+    }
+    sequences
+}

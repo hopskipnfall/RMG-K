@@ -1,0 +1,54 @@
+/*
+ * C interface of Source/RMG-Replays (Rust), for the .rmgr match replays the
+ * Replays window shows under their recordings.
+ *
+ * Returned strings are JSON, UTF-8, owned by the caller and freed with
+ * rmgk_replays_string_free(). NULL means the input couldn't be read (a damaged
+ * or unsupported file); no function lets a panic through.
+ */
+#ifndef RMGK_REPLAYS_H
+#define RMGK_REPLAYS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* a .krec's inputs, prepared for finding matches in them */
+typedef struct RmgkReplaysKrec RmgkReplaysKrec;
+
+/* A .rmgr file's header, which its first 152 bytes hold:
+ * {"fileId", "client", "goodName", "recordedAt"} */
+char* rmgk_replays_header(const uint8_t* data, size_t len);
+
+/* A whole .rmgr file's summary:
+ * {"fileId", "client", "goodName", "recordedAt", "stage", "gameType",
+ *  "teams", "aborted", "frames", "replayability", "reasons": [..],
+ *  "ports": [4 x {"slot": "human"|"cpu"|"empty", "name", "character",
+ *                 "team", "stocks", "damage"}]}
+ * "frames" counts the countdown and pause frames too. "stocks" is the number
+ * left (0 when out), null when the file doesn't say. */
+char* rmgk_replays_summary(const uint8_t* data, size_t len);
+
+/* The input records of a .krec: `records` holds `count` records of `width`
+ * bytes (4 per player), one after the other. `names` are its players' names,
+ * each ending in a newline. NULL when the arguments make no sense. */
+RmgkReplaysKrec* rmgk_replays_krec_new(const uint8_t* records, size_t count, size_t width,
+                                       const uint8_t* names, size_t names_len);
+void rmgk_replays_krec_free(RmgkReplaysKrec* krec);
+
+/* Finds a .rmgr file's match in a recording by the inputs. `estimate` is the
+ * record its time puts it at, used only when nobody pressed enough to tell.
+ * {"summary": {..as above..},
+ *  "link": null | {"start", "length", "approximate"}} */
+char* rmgk_replays_locate(const RmgkReplaysKrec* krec, const uint8_t* data, size_t len, int64_t estimate);
+
+void rmgk_replays_string_free(char* string);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RMGK_REPLAYS_H */

@@ -1,0 +1,338 @@
+//! Matching and summaries on made-up matches.
+
+use rmgk_replays::{
+    header_json, input_sequences, rmgk_replays_header, rmgk_replays_krec_free,
+    rmgk_replays_krec_new, rmgk_replays_locate, rmgk_replays_string_free, rmgk_replays_summary,
+    summarize, Krec,
+};
+use rmgr::{
+    serialize_replay, Frame, FramePortData, GameEndReason, InputFrame, MatchEnd, MatchResult,
+    MatchSettings, MatchStart, PauseFrame, PauseSpan, PausedFrame, Replay, SerializableReplay,
+    SlotType,
+};
+
+/// A made-up pad: changes every few frames, differently for each seed.
+fn pad(seed: u64, frame: i64) -> (u16, i8, i8) {
+    let mut x = seed
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add((frame.div_euclid(3) as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    x ^= x >> 29;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 32;
+    (x as u16, (x >> 16) as i8, (x >> 24) as i8)
+}
+
+struct Made {
+    replay: SerializableReplay,
+    /// per recorded frame, both players' krec bytes
+    records: Vec<[u8; 8]>,
+}
+
+const COUNTDOWN: i32 = 100;
+
+/// A match of `frames` frames with a pause in it, and the records a recording
+/// of it holds. `seeds` of 0 press nothing.
+fn make(seeds: [u64; 2], frames: i32, pause_after: Option<i32>) -> Made {
+    let mut records = Vec::new();
+    let mut countdown_frames = Vec::new();
+    let mut ongoing = Vec::new();
+    let mut pauses = Vec::new();
+    let mut record = |time: i64| {
+        let mut bytes = [0u8; 8];
+        let inputs: [(u16, i8, i8); 2] = std::array::from_fn(|p| {
+            let input = if seeds[p] == 0 {
+                (0, 0, 0)
+            } else {
+                pad(seeds[p], time)
+            };
+            let [low, high] = input.0.to_le_bytes();
+            bytes[4 * p..4 * p + 4].copy_from_slice(&[input.2 as u8, input.1 as u8, low, high]);
+            input
+        });
+        records.push(bytes);
+        inputs
+    };
+    let mut times = 0i64..;
+    for frame in -COUNTDOWN..frames {
+        let inputs = record(times.next().unwrap());
+        let mut ports: [Option<FramePortData>; 4] = Default::default();
+        for p in 0..2 {
+            ports[p] = Some(FramePortData {
+                input: InputFrame {
+                    frame,
+                    port: p as u8,
+                    buttons: inputs[p].0,
+                    stick_x: inputs[p].1,
+                    stick_y: inputs[p].2,
+                },
+                state: None,
+            });
+        }
+        let made = Frame {
+            frame,
+            ports,
+            ..Default::default()
+        };
+        if frame < 0 {
+            countdown_frames.push(made);
+        } else {
+            ongoing.push(made);
+        }
+        if Some(frame) == pause_after {
+            let paused = (0..50u32)
+                .map(|pause_index| {
+                    let inputs = record(times.next().unwrap());
+                    let mut ports: [Option<PauseFrame>; 4] = Default::default();
+                    for p in 0..2 {
+                        ports[p] = Some(PauseFrame {
+                            frame,
+                            pause_index,
+                            port: p as u8,
+                            buttons: inputs[p].0,
+                            stick_x: inputs[p].1,
+                            stick_y: inputs[p].2,
+                            pausing_port: 0,
+                        });
+                    }
+                    PausedFrame {
+                        frame,
+                        pause_index,
+                        pausing_port: 0,
+                        ports,
+                    }
+                })
+                .collect();
+            pauses.push(PauseSpan {
+                after_frame: frame,
+                pausing_port: 0,
+                frames: paused,
+            });
+        }
+    }
+
+    let replay = SerializableReplay {
+        game_family: "smash64".into(),
+        good_name: "SmashRemix2.0.1".into(),
+        client_name: "RMG-K test".into(),
+        recorded_at_epoch_millis: 1_800_000_000_000,
+        match_start: MatchStart {
+            player_names: ["Alice".into(), "Bob".into(), "".into(), "".into()],
+            slot_type: [
+                SlotType::Human,
+                SlotType::Human,
+                SlotType::Empty,
+                SlotType::Empty,
+            ],
+        },
+        match_settings: Some(MatchSettings {
+            stage_id: 6,
+            game_type: 2,
+            character_id: [1, 8, 0, 0],
+            ..Default::default()
+        }),
+        input_kind: Some(rmgr::InputKind::Raw),
+        has_pause_data: Some(true),
+        countdown_frames,
+        frames: ongoing,
+        pauses,
+        match_end: MatchEnd {
+            final_frame: frames - 1,
+            end_reason: GameEndReason::Normal,
+        },
+        match_result: Some(MatchResult {
+            placements: [1, -1, -1, -1],
+        }),
+        ..Default::default()
+    };
+    Made { replay, records }
+}
+
+fn parsed(replay: &SerializableReplay) -> (Vec<u8>, Replay) {
+    let bytes = serialize_replay(replay).expect("serialize");
+    let replay = rmgr::parse_replay(&bytes).expect("parse");
+    (bytes, replay)
+}
+
+/// `lead` records of menus, the match, then more menus.
+fn recording(lead: usize, matches: &[&Made]) -> Vec<u8> {
+    let mut records = Vec::new();
+    let mut time = 0;
+    let mut menus = |records: &mut Vec<u8>, count: usize| {
+        for _ in 0..count {
+            time += 1;
+            let a = pad(1000, time);
+            let b = pad(2000, time);
+            for input in [a, b] {
+                let [low, high] = input.0.to_le_bytes();
+                records.extend([input.2 as u8, input.1 as u8, low, high]);
+            }
+        }
+    };
+    menus(&mut records, lead);
+    for made in matches {
+        records.extend(made.records.concat());
+        menus(&mut records, 500);
+    }
+    records
+}
+
+#[test]
+fn finds_matches_with_pauses_by_their_inputs() {
+    let first = make([1, 2], 900, Some(300));
+    let second = make([3, 4], 700, None);
+    let records = recording(1234, &[&first, &second]);
+    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+
+    let (_, replay) = parsed(&first.replay);
+    let link = krec.locate(&replay, 0).expect("first");
+    assert_eq!((link.start, link.length), (1234, 1050));
+    assert!(!link.approximate);
+
+    let (_, replay) = parsed(&second.replay);
+    let link = krec.locate(&replay, 0).expect("second");
+    assert_eq!((link.start, link.length), (1234 + 1050 + 500, 800));
+}
+
+#[test]
+fn follows_swapped_ports() {
+    let made = make([5, 6], 900, None);
+    let mut swapped = recording(300, &[&made]);
+    for record in swapped.chunks_exact_mut(8) {
+        record.rotate_left(4);
+    }
+    let krec = Krec::new(&swapped, 8, "Alice\nBob\n").expect("krec");
+    let (_, replay) = parsed(&made.replay);
+    assert_eq!(krec.locate(&replay, 0).expect("linked").start, 300);
+}
+
+#[test]
+fn another_recording_does_not_link() {
+    let made = make([7, 8], 900, None);
+    let other = make([9, 10], 900, None);
+    let records = recording(300, &[&other]);
+    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let (_, replay) = parsed(&made.replay);
+    assert_eq!(krec.locate(&replay, 300), None);
+}
+
+#[test]
+fn altered_inputs_do_not_link() {
+    let made = make([11, 12], 900, None);
+    let mut records = recording(300, &[&made]);
+    // as an input delay would: one player's inputs come two records late
+    let before = records.clone();
+    for i in 2..records.len() / 8 {
+        records[8 * i..8 * i + 4].copy_from_slice(&before[8 * (i - 2)..8 * (i - 2) + 4]);
+    }
+    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let (_, replay) = parsed(&made.replay);
+    assert_eq!(krec.locate(&replay, 300), None);
+}
+
+#[test]
+fn idle_players_are_placed_by_time_when_the_names_agree() {
+    let made = make([0, 0], 600, None);
+    let records = recording(400, &[&made]);
+    let (_, replay) = parsed(&made.replay);
+
+    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let link = krec.locate(&replay, 420).expect("linked");
+    assert!(link.approximate);
+    assert_eq!(link.start, 420);
+    assert_eq!(krec.locate(&replay, 1_000_000), None);
+
+    let strangers = Krec::new(&records, 8, "Carl\nDan\n").expect("krec");
+    assert_eq!(strangers.locate(&replay, 420), None);
+}
+
+#[test]
+fn a_match_longer_than_the_recording_does_not_link() {
+    let made = make([13, 14], 900, None);
+    let records = recording(0, &[&made]);
+    let krec = Krec::new(&records[..8 * 200], 8, "Alice\nBob\n").expect("krec");
+    let (_, replay) = parsed(&made.replay);
+    assert_eq!(krec.locate(&replay, 0), None);
+}
+
+#[test]
+fn summary_counts_frames_and_stocks() {
+    let made = make([1, 2], 900, Some(300));
+    let (_, replay) = parsed(&made.replay);
+    let summary = summarize(&replay);
+    assert_eq!(summary.frames, 1050);
+    assert_eq!(input_sequences(&replay)[0].len(), 1050);
+    assert!(!summary.aborted);
+    assert_eq!(summary.ports[0].stocks, Some(2));
+    assert_eq!(summary.ports[1].stocks, Some(0));
+    assert_eq!(summary.ports[2].stocks, None);
+    assert_eq!(summary.ports[0].name, "Alice");
+    assert_eq!(summary.ports[2].slot, "empty");
+    assert!(!summary.stage.is_empty());
+}
+
+#[test]
+fn damaged_files_are_refused() {
+    let made = make([1, 2], 300, None);
+    let (bytes, _) = parsed(&made.replay);
+    assert!(header_json(&bytes).is_some());
+
+    let records = recording(0, &[&made]);
+    let krec = unsafe {
+        rmgk_replays_krec_new(
+            records.as_ptr(),
+            records.len() / 8,
+            8,
+            b"Alice\n".as_ptr(),
+            6,
+        )
+    };
+    assert!(!krec.is_null());
+    let mut damaged: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        b"not a replay".to_vec(),
+        bytes[..100].to_vec(),
+        bytes[..bytes.len() / 2].to_vec(),
+    ];
+    for at in [4, 100, 120, 160, bytes.len() - 3] {
+        let mut flipped = bytes.clone();
+        flipped[at] ^= 0xff;
+        damaged.push(flipped);
+    }
+    // Whatever they give, they give it back over the C interface in one piece.
+    for data in &damaged {
+        unsafe {
+            for string in [
+                rmgk_replays_header(data.as_ptr(), data.len()),
+                rmgk_replays_summary(data.as_ptr(), data.len()),
+                rmgk_replays_locate(krec, data.as_ptr(), data.len(), 0),
+            ] {
+                rmgk_replays_string_free(string);
+            }
+        }
+    }
+    for data in &damaged[..4] {
+        unsafe {
+            assert!(rmgk_replays_summary(data.as_ptr(), data.len()).is_null());
+            assert!(rmgk_replays_locate(krec, data.as_ptr(), data.len(), 0).is_null());
+        }
+    }
+    unsafe { rmgk_replays_krec_free(krec) };
+}
+
+#[test]
+fn nonsense_records_make_no_handle() {
+    assert!(Krec::new(&[0; 10], 8, "").is_none());
+    assert!(Krec::new(&[0; 12], 6, "").is_none());
+    assert!(Krec::new(&[0; 40], 20, "").is_none());
+}
+
+#[test]
+fn a_match_between_cpus_is_found_by_the_watchers_inputs() {
+    let mut made = make([15, 16], 900, None);
+    made.replay.match_start.slot_type[0] = SlotType::Cpu;
+    made.replay.match_start.slot_type[1] = SlotType::Cpu;
+    let records = recording(200, &[&made]);
+    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let (_, replay) = parsed(&made.replay);
+    assert_eq!(krec.locate(&replay, 0).expect("linked").start, 200);
+}
