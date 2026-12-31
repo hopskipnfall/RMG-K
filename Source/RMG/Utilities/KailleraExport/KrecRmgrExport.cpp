@@ -238,13 +238,8 @@ static bool runExport(const QCommandLineParser& parser, std::string& error)
                 "The ROM or RMG-K version is probably different from the players'";
         return false;
     }
-    if (executeResult != M64ERR_SUCCESS)
-    {
-        error = "Replay export emulation failed";
-        return false;
-    }
-
-    // the Replays window tells the user (KailleraPlaybackDialog)
+    // what was done is reported even when the emulation then failed; the
+    // Replays window tells the user (ReplayExportPanel)
     if (GetPifReplayFrameIndex() < krecData.totalInputFrames)
     {
         fprintf(stderr, "Replay export incomplete: %d of %d inputs\n",
@@ -256,6 +251,11 @@ static bool runExport(const QCommandLineParser& parser, std::string& error)
     }
     fprintf(stderr, "Replay export matches: %zu new, %zu already there\n",
             result.written.size(), result.alreadyThere.size() + result.skipped);
+    if (executeResult != M64ERR_SUCCESS)
+    {
+        error = "Replay export emulation failed";
+        return false;
+    }
     if (result.failed > 0)
     {
         error = "Couldn't write " + std::to_string(result.failed) + (result.failed == 1 ? " match" : " matches");
