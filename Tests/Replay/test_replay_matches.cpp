@@ -240,6 +240,25 @@ void TestRating()
     CHECK(match.desync == Match::Desync::NotChecked && match.desyncFrame == -1);
 }
 
+void TestProject64kRecording()
+{
+    const auto is = [](const char* magic, std::size_t where, const char* name, const char* client = "") {
+        std::vector<std::uint8_t> head(kRecordingHeadBytes, 0);
+        std::memcpy(head.data(), magic, 4);
+        std::memcpy(head.data() + 4, client, std::strlen(client));
+        std::memcpy(head.data() + where, name, std::strlen(name));
+        return IsProject64kRecording(head.data(), head.size());
+    };
+    CHECK(is("KRC0", 4, "Project 64k"));
+    CHECK(is("KRC1", 4, "Project 64k"));
+    CHECK(is("KRC1", 0x8c, "Project 64k"));
+    CHECK(!is("KRC1", 4, "RMG-K v1.0"));
+    CHECK(!is("KRC1", 0x8c, "Project 64k", "RMG-K v1.0"));
+    CHECK(!is("KRC1", 4, "Project 65"));
+    CHECK(!is("RMGR", 4, "Project 64k"));
+    CHECK(!IsProject64kRecording(nullptr, 0));
+}
+
 } // namespace
 
 int main()
@@ -255,6 +274,7 @@ int main()
     TestLooseSessions();
     TestCopies();
     TestRating();
+    TestProject64kRecording();
     if (g_Failures != 0)
     {
         std::fprintf(stderr, "test_replay_matches: %d check(s) failed\n", g_Failures);

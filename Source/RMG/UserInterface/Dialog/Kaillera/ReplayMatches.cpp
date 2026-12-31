@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <set>
 
@@ -28,6 +29,21 @@ bool IsInTimeSpan(std::uint64_t recordedAtMillis, std::int64_t timestamp, std::i
     const auto at = static_cast<std::int64_t>(recordedAtMillis / 1000);
     const std::int64_t seconds = records / 60;
     return at >= timestamp - kEarlySeconds && at <= timestamp + seconds + seconds / 4 + kLateSeconds;
+}
+
+bool IsProject64kRecording(const std::uint8_t* head, std::size_t size)
+{
+    const auto at = [&](std::size_t offset, const char* text) {
+        const std::size_t length = std::strlen(text);
+        return offset + length <= size && std::memcmp(head + offset, text, length) == 0;
+    };
+    if (!at(0, "KRC0") && !at(0, "KRC1"))
+    {
+        return false;
+    }
+    // in a .krec the second place is part of the game's name, so this
+    // emulator's own are told apart first
+    return !at(4, "RMG-K") && (at(4, "Project 64k") || at(0x8c, "Project 64k"));
 }
 
 void SortAndDeduplicate(std::vector<Match>& matches)

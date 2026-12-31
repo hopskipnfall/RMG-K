@@ -70,6 +70,13 @@ struct Match
     int desyncFrame = -1; // where it seems to start, when Possible
 };
 
+// Whether a recording is one of Project64k's, which this emulator doesn't
+// play, going by the client its header names: where a .krec has it, or where
+// that program's own format does. `head` is the start of the file;
+// kRecordingHeadBytes of it are enough.
+constexpr std::size_t kRecordingHeadBytes = 0x8c + 11;
+bool IsProject64kRecording(const std::uint8_t* head, std::size_t size);
+
 // Matches starting this close to each other in one recording are one match.
 constexpr std::int64_t kSameMatchRecords = 120;
 
