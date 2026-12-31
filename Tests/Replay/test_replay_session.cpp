@@ -954,6 +954,26 @@ void TestConvertedSession()
     CHECK(again && again->queued == 1u && again->written.empty() && again->alreadyThere.size() == 1u);
     CHECK(CountRmgrFiles(dir.path) == 1u);
 
+    // A match the Replays window already has a file of, recorded live say, isn't written.
+    for (const int recordedStart : {500 - kRecordedStartSlack, 500 + kRecordedStartSlack, 2000})
+    {
+        TempDirGuard skip("converted_skip");
+        ConvertedSession session;
+        session.startedAtEpochMillis = kStart;
+        session.recordedStarts = {recordedStart};
+        OnEmulationStart(true, skip.path, true, {}, std::move(session));
+        SetupMinimalVanillaNaMatch(0x16u, 1u);
+        OnConvertedFrame(kStart + 90000u, names, 500);
+        SetupMinimalVanillaNaMatch(0x16u, 5u);
+        OnConvertedFrame(kStart + 90016u, names, 501);
+        OnEmulationStop();
+        FlushWriter();
+        const bool near = recordedStart != 2000;
+        CHECK(ConvertedFiles()->skipped == (near ? 1u : 0u));
+        CHECK(ConvertedFiles()->queued == (near ? 0u : 1u));
+        CHECK(CountRmgrFiles(skip.path) == (near ? 0u : 1u));
+    }
+
     // A live session after it takes nothing from it.
     TempDirGuard live("after_converted");
     CHECK(RecordOfflineMatch(live.path, false).MatchStartPayload("Live") != 0u);

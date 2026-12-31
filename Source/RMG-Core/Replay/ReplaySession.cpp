@@ -11,6 +11,8 @@
 #include "Version.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <utility>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -135,6 +137,9 @@ struct SessionState
     std::array<std::array<char, 32>, 4> playerNamesScratch{};
     bool netplaySession = false;
     std::optional<ConvertedSession> converted;
+    // Of a converted session with recordedStarts: each frame's time and input record, which
+    // tell the record a finished match started at.
+    std::vector<std::pair<std::uint64_t, int>> convertedRecords;
     std::shared_ptr<PublishedFiles> convertedFiles;
     std::array<std::array<char, 32>, 4> convertedNames{};
     std::vector<CoreAppliedCheatCode> rawCheatsScratch;
@@ -164,6 +169,21 @@ struct SessionState
     {
         RdramView view = CoreGetRdramView();
         return view.IsValid() ? view : CoreGetRdramViewAfterStop(this->lastRdramBytes);
+    }
+
+    // Whether the converted match that started at this time already has a file.
+    bool HasRecordedStart(std::uint64_t startedAtEpochMillis) const noexcept
+    {
+        if (!this->converted) { return false; }
+        const auto frame = std::lower_bound(
+            this->convertedRecords.begin(), this->convertedRecords.end(), startedAtEpochMillis,
+            [](const std::pair<std::uint64_t, int>& f, std::uint64_t at) { return f.first < at; });
+        if (frame == this->convertedRecords.end()) { return false; }
+        for (const int start : this->converted->recordedStarts)
+        {
+            if (std::abs(start - frame->second) <= kRecordedStartSlack) { return true; }
+        }
+        return false;
     }
 
     void ResetFrameTimestamps() noexcept { this->frameTimestamps.fill(FrameTimestamp{}); }
@@ -327,6 +347,7 @@ void OnEmulationStart(
         s.netplaySession = netplaySession;
         s.outputDir = std::move(outputDir);
         s.converted = std::move(converted);
+        s.convertedRecords.clear();
         s.startedAtEpochMillis = s.converted ? s.converted->startedAtEpochMillis : NowEpochMillis();
         s.convertedFiles = s.converted ? std::make_shared<PublishedFiles>() : nullptr;
         if (!s.recorder) { s.recorder = std::make_unique<smash64::RollbackRecorder>(); }
@@ -360,6 +381,12 @@ void OnEmulationStart(
                     job.outputDir = s.outputDir;
                     job.sessionStartedAtEpochMillis = s.startedAtEpochMillis;
                     job.published = s.convertedFiles;
+                    if (job.published && s.HasRecordedStart(match.header.recordedAtEpochMillis))
+                    {
+                        std::lock_guard<std::mutex> filesLock(job.published->mutex);
+                        ++job.published->skipped;
+                        return;
+                    }
                     if (job.published)
                     {
                         std::lock_guard<std::mutex> filesLock(job.published->mutex);
@@ -406,13 +433,19 @@ void OnFrameSlow() noexcept
 }
 
 void OnConvertedFrame(
-    std::uint64_t epochMillis, const std::array<std::array<char, 32>, 4>& playerNames) noexcept
+    std::uint64_t epochMillis, const std::array<std::array<char, 32>, 4>& playerNames,
+    int inputRecord) noexcept
 {
     if (!IsReplayArmed()) { return; }
     SessionState& s = Session();
     std::lock_guard<std::mutex> lock(s.mutex);
     if (!s.recorder || !s.converted) { return; }
     s.convertedNames = playerNames;
+    if (!s.converted->recordedStarts.empty())
+    {
+        try { s.convertedRecords.emplace_back(epochMillis, inputRecord); }
+        catch (...) {} // at worst a match gets a second file
+    }
     s.recorder->StepFrame(s.LiveRdram(), epochMillis);
 }
 

@@ -49,6 +49,8 @@ struct PublishedFiles
     std::size_t queued = 0;
     std::vector<std::filesystem::path> written;
     std::vector<std::filesystem::path> alreadyThere;
+    // Matches not handed to the writer: they start where one that has a file already does.
+    std::size_t skipped = 0;
 };
 
 // Completed match payload moved off the emulation thread to AsyncFileWriter so

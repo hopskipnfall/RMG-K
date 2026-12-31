@@ -34,15 +34,17 @@ CORE_EXPORT bool CoreStartKrecConversion(CoreKrecConversion conversion)
     session.cheats = std::move(conversion.cheats);
     session.gfxPluginFile = std::move(conversion.gfxPluginFile);
     session.rspPluginFile = std::move(conversion.rspPluginFile);
+    session.recordedStarts = std::move(conversion.recordedStarts);
     rmgk::replay::OnEmulationStart(
         true, std::move(conversion.outputDirectory), true, std::move(patches), std::move(session));
     return rmgk::replay::IsReplayArmed();
 }
 
 CORE_EXPORT void CoreKrecConversionFrame(std::uint64_t epochMillis,
-                                         const std::array<std::array<char, 32>, 4>& playerNames)
+                                         const std::array<std::array<char, 32>, 4>& playerNames,
+                                         int inputRecord)
 {
-    rmgk::replay::OnConvertedFrame(epochMillis, playerNames);
+    rmgk::replay::OnConvertedFrame(epochMillis, playerNames, inputRecord);
 }
 
 CORE_EXPORT void CoreKrecConversionStateLoaded(void)
@@ -62,6 +64,7 @@ CORE_EXPORT CoreKrecConversionResult CoreFinishKrecConversion(std::chrono::milli
         std::lock_guard<std::mutex> lock(files->mutex);
         result.written = files->written;
         result.alreadyThere = files->alreadyThere;
+        result.skipped = files->skipped;
         result.failed = files->queued - files->written.size() - files->alreadyThere.size();
     }
     return result;

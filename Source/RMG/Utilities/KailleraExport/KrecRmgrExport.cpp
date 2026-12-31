@@ -91,7 +91,7 @@ static void frameCallback(unsigned int)
     // the time the frame was played, not the time it's converted
     const std::uint64_t epochMillis =
         std::uint64_t{s_KrecData->header.timestamp} * 1000 + static_cast<std::uint64_t>(s_Frames) * 1000 / 60;
-    CoreKrecConversionFrame(epochMillis, portNames());
+    CoreKrecConversionFrame(epochMillis, portNames(), GetPifReplayFrameIndex());
     s_Frames++;
 
     // the progress line the Replays window reads, as the MP4 export's
@@ -214,6 +214,10 @@ static bool runExport(const QCommandLineParser& parser, std::string& error)
     conversion.gameOptions = setup.gameOptions;
     conversion.gameFixes = setup.gameFixes;
     conversion.cheats = setup.cheats;
+    for (const QString& start : parser.values("export-rmgr-skip"))
+    {
+        conversion.recordedStarts.push_back(start.toInt());
+    }
     if (!CoreStartKrecConversion(std::move(conversion)))
     {
         error = "This replay's matches can't be recorded";
@@ -251,7 +255,7 @@ static bool runExport(const QCommandLineParser& parser, std::string& error)
         fprintf(stderr, "Wrote %s\n", reinterpret_cast<const char*>(path.u8string().c_str()));
     }
     fprintf(stderr, "Replay export matches: %zu new, %zu already there\n",
-            result.written.size(), result.alreadyThere.size());
+            result.written.size(), result.alreadyThere.size() + result.skipped);
     if (result.failed > 0)
     {
         error = "Couldn't write " + std::to_string(result.failed) + (result.failed == 1 ? " match" : " matches");

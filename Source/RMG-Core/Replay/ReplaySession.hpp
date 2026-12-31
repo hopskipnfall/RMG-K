@@ -92,7 +92,12 @@ struct ConvertedSession
     std::vector<CoreAppliedCheatCode> cheats;
     std::string gfxPluginFile;
     std::string rspPluginFile;
+    // The input records where matches that already have a file start: a match starting
+    // within kRecordedStartSlack of one isn't written again.
+    std::vector<int> recordedStarts;
 };
+
+constexpr int kRecordedStartSlack = 120;
 
 // Session lifecycle hooks called from Emulation.cpp, Callback.cpp, and rmgk_gekko.cpp.
 // outputDir is where .rmgr files are written; the caller passes an absolute path so the
@@ -103,10 +108,11 @@ struct ConvertedSession
 void OnEmulationStart(
     bool enabled, std::filesystem::path outputDir, bool netplaySession = false,
     SessionRomPatches romPatches = {}, std::optional<ConvertedSession> converted = std::nullopt) noexcept;
-// A converted session's frame hook, in place of OnFrameSlow: the time the frame was played, and
-// who held each port then.
+// A converted session's frame hook, in place of OnFrameSlow: the time the frame was played, who
+// held each port then, and how many of the recording's input records have been read.
 void OnConvertedFrame(
-    std::uint64_t epochMillis, const std::array<std::array<char, 32>, 4>& playerNames) noexcept;
+    std::uint64_t epochMillis, const std::array<std::array<char, 32>, 4>& playerNames,
+    int inputRecord = 0) noexcept;
 // Where this converted session's matches went. Complete after FlushPendingWrites; null when
 // nothing was converted.
 std::shared_ptr<PublishedFiles> ConvertedFiles() noexcept;

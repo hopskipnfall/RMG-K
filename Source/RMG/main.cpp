@@ -352,6 +352,7 @@ int main(int argc, char **argv)
     QCommandLineOption exportRomOption("export-rom", "Internal replay export mode: input ROM file", "path");
     QCommandLineOption exportOutputOption("export-output", "Internal replay export mode: output MP4 file", "path");
     QCommandLineOption exportRmgrOption("export-rmgr", "Internal replay export mode: folder for .rmgr files, instead of an MP4", "path");
+    QCommandLineOption exportRmgrSkipOption("export-rmgr-skip", "Internal replay export mode: input record of a match that already has a .rmgr (can be repeated)", "record");
     QCommandLineOption exportFfmpegOption("export-ffmpeg", "Internal replay export mode: FFmpeg executable", "path");
     QCommandLineOption exportWidthOption("export-width", "Internal replay export mode: render width", "pixels");
     QCommandLineOption exportHeightOption("export-height", "Internal replay export mode: render height", "pixels");
@@ -362,6 +363,7 @@ int main(int argc, char **argv)
     exportRomOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportOutputOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportRmgrOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    exportRmgrSkipOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportFfmpegOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportWidthOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportHeightOption.setFlags(QCommandLineOption::HiddenFromHelp);
@@ -395,6 +397,7 @@ int main(int argc, char **argv)
     parser.addOption(exportRomOption);
     parser.addOption(exportOutputOption);
     parser.addOption(exportRmgrOption);
+    parser.addOption(exportRmgrSkipOption);
     parser.addOption(exportFfmpegOption);
     parser.addOption(exportWidthOption);
     parser.addOption(exportHeightOption);
