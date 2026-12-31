@@ -62,6 +62,9 @@ pub struct Summary {
     /// A hash of every recorded input, the same in each player's file of a
     /// match.
     pub inputs: String,
+    /// Whether the players did enough for the inputs to tell this match from
+    /// another.
+    pub pressed: bool,
     /// "notChecked", "noSigns" or "possible".
     pub desync: &'static str,
     /// Where a possible desync seems to start: a 0-based index into the frames
@@ -189,6 +192,7 @@ pub fn summarize(replay: &Replay) -> Summary {
 
     let report = assess_emulator_replayability(replay);
     let (desync, desync_frame) = desync(replay);
+    let sequences = input_sequences(replay);
     let pause_frames: usize = replay.pauses.iter().map(|p| p.frames.len()).sum();
     Summary {
         file_id: file_id(&replay.header),
@@ -202,7 +206,8 @@ pub fn summarize(replay: &Replay) -> Summary {
         teams,
         aborted: replay.match_end.end_reason != GameEndReason::Normal,
         frames: (replay.countdown_frames.len() + replay.frames.len() + pause_frames) as u64,
-        inputs: fingerprint(&input_sequences(replay)),
+        inputs: fingerprint(&sequences),
+        pressed: presses(&sequences, &humans(replay)) >= ENOUGH_PRESSES,
         desync,
         desync_frame,
         replayability: match report.status {
@@ -216,6 +221,51 @@ pub fn summarize(replay: &Replay) -> Summary {
         required_rom_patches: patches(&report.required_rom_patches),
         ports,
     }
+}
+
+/// Fewer presses than this could be a controller left alone.
+const ENOUGH_PRESSES: usize = 30;
+/// A stick this far from the middle is being held, not drifting.
+const HELD: u8 = 16;
+
+fn humans(replay: &Replay) -> [bool; PORT_COUNT] {
+    std::array::from_fn(|port| replay.match_start.slot_type[port] == SlotType::Human)
+}
+
+/// How often a human player's inputs changed to something other than leaving
+/// the pad alone.
+fn presses(sequences: &[Vec<u32>; PORT_COUNT], humans: &[bool; PORT_COUNT]) -> usize {
+    sequences
+        .iter()
+        .zip(humans)
+        .filter(|(_, human)| **human)
+        .map(|(port, _)| {
+            port.windows(2)
+                .filter(|pair| {
+                    let [stick_y, stick_x, low, high] = pair[1].to_le_bytes();
+                    pair[0] != pair[1]
+                        && (low != 0
+                            || high != 0
+                            || (stick_x as i8).unsigned_abs() > HELD
+                            || (stick_y as i8).unsigned_abs() > HELD)
+                })
+                .count()
+        })
+        .sum()
+}
+
+/// Whether `shorter`'s inputs, over its whole length and every human port, are
+/// those `longer` starts with, and hold enough presses to mean something.
+pub fn begins_with(longer: &Replay, shorter: &Replay) -> bool {
+    let players = humans(shorter);
+    if players != humans(longer) {
+        return false;
+    }
+    let (long, short) = (input_sequences(longer), input_sequences(shorter));
+    presses(&short, &players) >= ENOUGH_PRESSES
+        && (0..PORT_COUNT)
+            .filter(|&port| players[port])
+            .all(|port| long[port].starts_with(&short[port]))
 }
 
 /// FNV-1a over the ports' inputs.

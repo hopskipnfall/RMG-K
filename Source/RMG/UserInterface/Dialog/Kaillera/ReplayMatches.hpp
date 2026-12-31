@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,13 @@ struct Port
     int team = -1;   // -1 when teams are off
     int stocks = -1; // left at the end, -1 when not known
     int damage = -1;
+};
+
+// Another file of a match.
+struct Copy
+{
+    std::string path; // UTF-8
+    std::uint64_t size = 0;
 };
 
 struct Match
@@ -70,6 +78,9 @@ struct Match
     // where it seems to start, when Possible: 60 a second from the match's
     // first frame, the countdown and pauses left out
     int desyncFrame = -1;
+    // The other files of this match, left out of the list. Only files that
+    // are certainly of it, as deleting the match should delete them too.
+    std::vector<Copy> copies;
 };
 
 // Whether a recording is one of Project64k's, which this emulator doesn't
@@ -81,13 +92,16 @@ bool IsProject64kRecording(const std::uint8_t* head, std::size_t size);
 
 // Matches starting this close to each other in one recording are one match.
 constexpr std::int64_t kSameMatchRecords = 120;
+// ...and closer than this they are certainly one, found at the same place.
+constexpr std::int64_t kSamePlaceRecords = 5;
 
 // Whether a match recorded at this time can be in a recording that started at
 // timestamp (in seconds) and holds this many input records. Wide: pauses and
 // lag make a recording take longer than its records add up to.
 bool IsInTimeSpan(std::uint64_t recordedAtMillis, std::int64_t timestamp, std::int64_t records);
-// In the order played, one per match: of two files of one, the one placed by
-// its inputs, then the longer.
+// In the order played, one per match: of two files of one, the longer. The
+// other is among its copies if it starts at the same place and stage, players
+// and characters agree.
 void SortAndDeduplicate(std::vector<Match>& matches);
 
 // A match replay, and what tells it apart where there's no recording to place
@@ -98,6 +112,8 @@ struct ReplayEntry
     std::uint64_t recordedAt = 0; // in milliseconds
     std::string game;             // the ROM's name
     std::string inputs;           // a hash, the same in every copy of the match
+    // whether the players did enough for the inputs to tell the match apart
+    bool pressed = false;
     // the recorder's folder for its session, empty for a file kept elsewhere
     std::string sessionFolder;
 };
@@ -117,12 +133,31 @@ constexpr std::uint64_t kSessionGapMillis = 30 * 60 * 1000;
 
 // Whether two files are of one match, such as two players' own.
 bool IsSameMatch(const ReplayEntry& a, const ReplayEntry& b);
+// Whether every human player's inputs in the file `shorter` are those the
+// file `longer` starts with, and there are enough of them to mean something.
+using BeginsWith = std::function<bool(const std::string& longer, const std::string& shorter)>;
+// Whether they are certainly of one match, which is stricter: recorded within
+// minutes of each other with the same stage, players and characters, and one
+// file's inputs are the other's, over the whole of the shorter, which was cut
+// short if it is shorter. False when any of that is unknown.
+bool IsTrueCopy(const ReplayEntry& a, const ReplayEntry& b, const BeginsWith& beginsWith);
+// A copy of a claimed match, by that match's path.
+struct ClaimedCopy
+{
+    std::string of;
+    Copy copy;
+};
+// Adds a file and its copies to a match's copies, once each.
+void AddCopy(Match& match, const Copy& copy);
 // The sessions of the matches no recording has, oldest first. `claimed` are
 // the matches recordings have: their other copies are left out, as are second
 // copies among `loose`. A session folder is one session; other files go
-// together by game and players, with short breaks.
+// together by game and players, with short breaks. True copies of claimed
+// matches are listed in `claimedCopies`.
 std::vector<LooseSession> GroupLooseMatches(std::vector<ReplayEntry> loose,
-                                            const std::vector<ReplayEntry>& claimed);
+                                            const std::vector<ReplayEntry>& claimed,
+                                            std::vector<ClaimedCopy>* claimedCopies = nullptr,
+                                            const BeginsWith& beginsWith = {});
 
 // A player, or a team, and the matches it won.
 struct Side

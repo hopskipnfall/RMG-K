@@ -76,6 +76,9 @@ public:
     // .rmgr files, in any layout; cachePath is where results are kept.
     void start(const QVector<Recording>& recordings, const QString& replaysDirectory, const QString& cachePath);
     void cancel();
+    // A recording comes a second time, at the end, when files of its matches
+    // turn up elsewhere: the later one has them in Match::copies, so copies
+    // are complete once isRunning() is false.
     std::vector<Result> takeResults();
     // All of them, once, after every recording has been tried; a new start()
     // gives the whole list again. Collect it after isRunning() turns false.

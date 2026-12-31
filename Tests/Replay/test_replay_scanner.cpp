@@ -124,6 +124,11 @@ void checkMatches(const Scan& found)
         CHECK(match.rating != Rating::Unknown);
         CHECK(match.desync == ReplayMatches::Match::Desync::NotChecked);
     }
+    // the other player's file, found under the same recording
+    if (linked.size() == 2u)
+    {
+        CHECK(linked[0].copies.size() == 1u && linked[1].copies.empty());
+    }
     // the day before's, then the one the recording hasn't; no second copy
     CHECK(found.loose.size() == 2u);
     if (found.loose.size() == 2u)

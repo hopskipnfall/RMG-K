@@ -8,7 +8,7 @@ use std::ffi::{c_char, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub use locate::{Krec, Link};
-pub use summary::{error_json, header_json, input_sequences, summarize};
+pub use summary::{begins_with, error_json, header_json, input_sequences, summarize};
 
 /// A panic must not unwind into C++: it gives `None` instead.
 fn guard<T>(work: impl FnOnce() -> Option<T>) -> Option<T> {
@@ -48,6 +48,27 @@ pub unsafe extern "C" fn rmgk_replays_summary(data: *const u8, len: usize) -> *m
         Ok(replay) => serde_json::to_value(summarize(&replay)).ok(),
         Err(error) => Some(error_json(&error)),
     }))
+}
+
+/// 1 when every human player's inputs in the `.rmgr` file `shorter` are those
+/// `longer` starts with, and there are enough of them to mean something.
+///
+/// # Safety
+/// Each pointer must have its length of readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rmgk_replays_begins_with(
+    longer: *const u8,
+    longer_len: usize,
+    shorter: *const u8,
+    shorter_len: usize,
+) -> i32 {
+    let (longer, shorter) = (bytes(longer, longer_len), bytes(shorter, shorter_len));
+    guard(|| {
+        let longer = rmgr::parse_replay(longer).ok()?;
+        let shorter = rmgr::parse_replay(shorter).ok()?;
+        Some(begins_with(&longer, &shorter))
+    })
+    .map_or(0, i32::from)
 }
 
 /// # Safety

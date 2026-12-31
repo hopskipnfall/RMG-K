@@ -1,6 +1,7 @@
 // Who won the matches of a recording, and which match replays belong to it.
 #include "ReplayMatches.hpp"
 
+#include <set>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -193,6 +194,21 @@ std::string Paths(const std::vector<LooseSession>& sessions)
     return text;
 }
 
+ReplayEntry File(const char* path, std::uint64_t seconds, const char* inputs, std::int64_t length = 3600)
+{
+    ReplayEntry entry = Entry(path, seconds, inputs);
+    entry.pressed = true;
+    entry.match.size = 7;
+    entry.match.length = length;
+    entry.match.aborted = length < 3600;
+    entry.match.stage = "Dream Land";
+    for (Port& port : entry.match.ports)
+    {
+        port.character = port.slot == Port::Slot::Empty ? "" : "Fox";
+    }
+    return entry;
+}
+
 void TestLooseSessions()
 {
     // a session folder is one session, however long its breaks and whoever sat down
@@ -217,19 +233,97 @@ void TestLooseSessions()
 void TestCopies()
 {
     // another player's file: the same inputs, a clock a minute off
-    CHECK(IsSameMatch(Entry("a", 0, "1"), Entry("b", 60, "1", "", "Bob", "Alice")));
-    CHECK(!IsSameMatch(Entry("a", 0, "1"), Entry("b", 60, "2")));
-    CHECK(!IsSameMatch(Entry("a", 0, "1"), Entry("b", 3600, "1")));
+    CHECK(IsSameMatch(File("a", 0, "1"), File("b", 60, "1")));
+    CHECK(!IsSameMatch(File("a", 0, "1"), File("b", 60, "2")));
+    CHECK(!IsSameMatch(File("a", 0, "1"), File("b", 3600, "1")));
     CHECK(!IsSameMatch(Entry("a", 0, "1"), Entry("b", 60, "1", "", "Alice", "Carl")));
     // cut short: other inputs, but it began at the same moment
     CHECK(IsSameMatch(Entry("a", 0, "1"), Entry("b", 2, "2")));
 
     // one of a recording's matches is never loose as well
-    CHECK(GroupLooseMatches({Entry("o/a", 30, "1")}, {Entry("r/a", 0, "1")}).empty());
+    CHECK(GroupLooseMatches({File("o/a", 30, "1")}, {File("r/a", 0, "1")}).empty());
 
     ReplayEntry fuller = Entry("y/b", 1, "2");
     fuller.match.length = 4000;
     CHECK(Paths(GroupLooseMatches({Entry("x/a", 0, "1"), fuller}, {})) == "[b]");
+}
+
+std::string CopiesOf(const Match& match)
+{
+    std::string names;
+    for (const Copy& copy : match.copies)
+    {
+        names += copy.path.substr(copy.path.find_last_of('/') + 1) + ":" + std::to_string(copy.size) + " ";
+    }
+    return names;
+}
+
+// stands in for reading the files: whose inputs start whose
+BeginsWith Starts(std::set<std::pair<std::string, std::string>> pairs)
+{
+    return [pairs](const std::string& longer, const std::string& shorter) {
+        return pairs.count({longer, shorter}) != 0;
+    };
+}
+
+void TestTrueCopies()
+{
+    const BeginsWith yes = [](const std::string&, const std::string&) { return true; };
+    const BeginsWith no = [](const std::string&, const std::string&) { return false; };
+    CHECK(IsTrueCopy(File("a", 0, "1"), File("b", 60, "1"), yes));
+    CHECK(IsTrueCopy(File("a", 0, "1"), File("b", 60, "2", 900), yes));
+    CHECK(!IsTrueCopy(File("a", 0, "1"), File("b", 60, "2", 900), no));
+    // as long, with other inputs
+    CHECK(!IsTrueCopy(File("a", 0, "1"), File("b", 2, "2"), yes));
+    // shorter, having run to its own end
+    ReplayEntry ended = File("b", 2, "2", 900);
+    ended.match.aborted = false;
+    CHECK(!IsTrueCopy(File("a", 0, "1"), ended, yes));
+    // too long apart, or something not known
+    CHECK(!IsTrueCopy(File("a", 0, "1"), File("b", 6 * 60, "1"), yes));
+    CHECK(!IsTrueCopy(File("a", 0, "1"), File("b", 60, "1"), {}));
+    ReplayEntry unknown = File("b", 60, "1");
+    unknown.match.stage.clear();
+    CHECK(!IsTrueCopy(File("a", 0, "1"), unknown, yes));
+    // left alone, two matches look the same
+    ReplayEntry idle = File("a", 0, "1");
+    ReplayEntry later = File("b", 60, "1");
+    idle.pressed = later.pressed = false;
+    CHECK(!IsTrueCopy(idle, later, yes));
+    CHECK(!IsSameMatch(idle, later));
+    CHECK(GroupLooseMatches({idle, later}, {}, nullptr, yes)[0].matches.size() == 2u);
+}
+
+void TestCopiesKept()
+{
+    // two files under one recording; one that starts a little later is left
+    // out of the list, not listed with it
+    const Match first = File("r/a", 0, "1").match;
+    Match longer = File("r/b", 0, "1", 4000).match;
+    Match near = File("r/c", 0, "3").match;
+    near.start = kSamePlaceRecords + 1;
+    std::vector<Match> matches{first, longer, near};
+    SortAndDeduplicate(matches);
+    CHECK(matches.size() == 1u && matches[0].path == "r/b" && CopiesOf(matches[0]) == "a:7 ");
+
+    // two in loose sessions, the fuller second
+    const auto loose = GroupLooseMatches({File("x/a", 0, "1", 900), File("y/b", 1, "2"), File("z/c", 2, "2"),
+                                          File("w/d", 3, "9")}, {}, nullptr,
+                                         Starts({{"y/b", "x/a"}, {"y/b", "z/c"}, {"z/c", "y/b"}}));
+    CHECK(loose.size() == 1u && loose[0].matches.size() == 1u);
+    CHECK(!loose.empty() && loose[0].matches[0].path == "y/b" && CopiesOf(loose[0].matches[0]) == "a:7 c:7 ");
+
+    // a rematch straight after an abort, and two short matches that start the
+    // same way, stay two
+    const auto rematch = GroupLooseMatches({File("o/a", 0, "1", 300), File("o/b", 8, "2")}, {}, nullptr, Starts({}));
+    CHECK(rematch.size() == 1u && rematch[0].matches.size() == 2u && rematch[0].matches[0].copies.empty());
+
+    // one under a recording, one loose
+    std::vector<ClaimedCopy> claimed;
+    CHECK(GroupLooseMatches({File("o/b", 60, "1")}, {File("r/a", 0, "1")}, &claimed,
+                            Starts({{"o/b", "r/a"}, {"r/a", "o/b"}})).empty());
+    CHECK(claimed.size() == 1u && claimed[0].of == "r/a" && claimed[0].copy.path == "o/b" &&
+          claimed[0].copy.size == 7u);
 }
 
 void TestRating()
@@ -274,6 +368,8 @@ int main()
     TestLooseSessions();
     TestCopies();
     TestRating();
+    TestTrueCopies();
+    TestCopiesKept();
     TestProject64kRecording();
     if (g_Failures != 0)
     {

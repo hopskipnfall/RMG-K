@@ -27,13 +27,19 @@ char* rmgk_replays_header(const uint8_t* data, size_t len);
 
 /* A whole .rmgr file's summary:
  * {"fileId", "client", "goodName", "recordedAt", "stage", "gameType",
- *  "teams", "aborted", "frames", "inputs", "replayability", "reasons": [..],
+ *  "teams", "aborted", "frames", "inputs", "pressed", "replayability", "reasons": [..],
  *  "desync": "notChecked"|"noSigns"|"possible", "desyncFrame": null|frame,
  *  "ports": [4 x {"slot": "human"|"cpu"|"empty", "name", "character",
  *                 "team", "stocks", "damage"}]}
  * "frames" counts the countdown and pause frames too. "stocks" is the number
  * left (0 when out), null when the file doesn't say. */
 char* rmgk_replays_summary(const uint8_t* data, size_t len);
+
+/* 1 when every human player's inputs in the .rmgr file `shorter` are those
+ * `longer` starts with, over its whole length, and hold enough presses to mean
+ * something: then they are of one match. */
+int32_t rmgk_replays_begins_with(const uint8_t* longer, size_t longer_len,
+                                 const uint8_t* shorter, size_t shorter_len);
 
 /* The input records of a .krec: `records` holds `count` records of `width`
  * bytes (4 per player), one after the other. NULL when the arguments make no

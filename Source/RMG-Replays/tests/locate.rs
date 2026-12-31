@@ -3,7 +3,7 @@
 use rmgk_replays::{
     header_json, input_sequences, rmgk_replays_header, rmgk_replays_krec_free,
     rmgk_replays_krec_new, rmgk_replays_locate, rmgk_replays_string_free, rmgk_replays_summary,
-    summarize, Krec,
+    begins_with, summarize, Krec,
 };
 use rmgr::{
     derive_processed_input, get_character_name, serialize_replay, ControllerInput, Frame,
@@ -409,6 +409,43 @@ fn stages_are_named_by_the_build_and_names_stay_utf8() {
         assert!(text.contains(&format!("\"stage\":\"{name}\"")), "{text}");
         assert!(text.contains("\"name\":\"テスト\""), "{text}");
     }
+}
+
+/// A match whose players press as `seed` says, after `quiet` frames of
+/// leaving the pads alone.
+fn played(seed: u32, quiet: usize, frames: i32) -> Replay {
+    let mut replay = make([1, 2], frames, None).replay;
+    let all = replay.countdown_frames.iter_mut().chain(&mut replay.frames);
+    for (at, frame) in all.enumerate() {
+        for data in frame.ports.iter_mut().flatten() {
+            data.input.buttons = 0;
+            data.input.stick_x = 0;
+            data.input.stick_y = 0;
+            if at >= quiet && (at as u32 / 7 + seed) % 2 == 0 {
+                data.input.stick_x = 60 + ((at as u32 / 7 * seed) % 20) as i8;
+            }
+        }
+    }
+    parsed(&replay).1
+}
+
+#[test]
+fn only_a_file_that_starts_the_same_way_throughout_is_a_copy() {
+    let whole = played(3, 200, 2000);
+    assert!(summarize(&whole).pressed);
+    assert!(begins_with(&whole, &played(3, 200, 900)));
+    assert!(begins_with(&whole, &whole));
+    assert!(!begins_with(&played(3, 200, 900), &whole));
+    // two short matches, and a rematch, that start without a press
+    assert!(!begins_with(&played(5, 200, 900), &played(3, 200, 700)));
+    assert!(!begins_with(&whole, &played(5, 200, 900)));
+    // nothing but the neutral start to compare
+    assert!(!begins_with(&whole, &played(5, 200, 150)));
+    // nobody there
+    let idle = played(3, 100_000, 2000);
+    assert!(!summarize(&idle).pressed);
+    assert!(!begins_with(&idle, &idle));
+    assert!(!begins_with(&idle, &played(3, 100_000, 900)));
 }
 
 /// The summary's desync fields for a match of the original game.

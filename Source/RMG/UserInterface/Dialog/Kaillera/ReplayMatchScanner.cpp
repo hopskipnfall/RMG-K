@@ -52,7 +52,7 @@ namespace
 {
 
 // change when matching or what's kept changes, to search again
-constexpr int kCacheVersion = 9;
+constexpr int kCacheVersion = 11;
 // far more than a match of an hour takes
 constexpr qint64 kMaxReplaySize = 64 * 1024 * 1024;
 constexpr qint64 kReplayHeaderSize = 152;
@@ -139,6 +139,7 @@ static ReplayMatches::ReplayEntry toEntry(const ReplayFile& file, const QJsonObj
     entry.recordedAt = file.recordedAt;
     entry.game = summary.value("goodName").toString().toStdString();
     entry.inputs = summary.value("inputs").toString().toStdString();
+    entry.pressed = summary.value("pressed").toBool();
     entry.sessionFolder = file.sessionFolder.toStdString();
     return entry;
 }
@@ -296,12 +297,47 @@ static QJsonObject readCache(const QString& path)
     return cache.value("version").toInt() == kCacheVersion ? cache : QJsonObject();
 }
 
+// Whether one file's inputs begin with all of another's; the answer is kept
+// with the shorter file.
+static bool beginsWith(const std::vector<ReplayFile>& files, QJsonObject& replays,
+                       const std::string& longerPath, const std::string& shorterPath)
+{
+    const QString longer = QString::fromStdString(longerPath);
+    const QString shorter = QString::fromStdString(shorterPath);
+    const auto file = std::find_if(files.begin(), files.end(),
+                                   [&](const ReplayFile& f) { return f.path == longer; });
+    if (file == files.end())
+    {
+        return false;
+    }
+    QJsonObject entry = replays.value(shorter).toObject();
+    QJsonObject answers = entry.value("beginsWith").toObject();
+    QJsonObject answer = answers.value(longer).toObject();
+    if (!isSameFile(answer, file->size, file->modified))
+    {
+        QFile a(longer), b(shorter);
+        if (!a.open(QIODevice::ReadOnly) || !b.open(QIODevice::ReadOnly))
+        {
+            return false;
+        }
+        const QByteArray first = a.readAll();
+        const QByteArray second = b.readAll();
+        const bool yes = rmgk_replays_begins_with(bytes(first), first.size(), bytes(second), second.size()) != 0;
+        answer = QJsonObject{{"size", file->size}, {"modified", file->modified}, {"yes", yes}};
+        answers.insert(longer, answer);
+        entry.insert("beginsWith", answers);
+        replays.insert(shorter, entry);
+    }
+    return answer.value("yes").toBool();
+}
+
 // The sessions of the files no recording claimed. What their files hold is
 // kept in `replays` with their headers.
 static std::vector<ReplayMatchScanner::LooseSession> looseSessions(
     const std::vector<ReplayFile>& files, const QSet<QString>& claimedPaths,
     const std::vector<ReplayMatches::ReplayEntry>& claimed, QJsonObject& replays,
-    std::vector<Unreadable>& unreadable, const std::atomic<bool>& canceled, const std::function<void()>& keep)
+    std::vector<Unreadable>& unreadable, const std::atomic<bool>& canceled, const std::function<void()>& keep,
+    std::vector<ReplayMatches::ClaimedCopy>& claimedCopies)
 {
     std::vector<ReplayMatches::ReplayEntry> loose;
     for (const ReplayFile& file : files)
@@ -341,12 +377,48 @@ static std::vector<ReplayMatchScanner::LooseSession> looseSessions(
     }
 
     std::vector<ReplayMatchScanner::LooseSession> sessions;
-    for (ReplayMatches::LooseSession& found : ReplayMatches::GroupLooseMatches(std::move(loose), claimed))
+    for (ReplayMatches::LooseSession& found : ReplayMatches::GroupLooseMatches(
+             std::move(loose), claimed, &claimedCopies, [&](const std::string& longer, const std::string& shorter) {
+                 return !canceled && beginsWith(files, replays, longer, shorter);
+             }))
     {
         sessions.push_back({QString::fromStdString(found.folder), found.timestamp,
                             QString::fromStdString(found.game), std::move(found.matches)});
     }
     return sessions;
+}
+
+// The results whose matches have copies among the files no recording claimed,
+// with those added.
+static std::vector<ReplayMatchScanner::Result> withCopies(
+    std::vector<ReplayMatchScanner::Result> results, const std::vector<ReplayMatches::ClaimedCopy>& copies)
+{
+    std::vector<ReplayMatchScanner::Result> changed;
+    for (ReplayMatchScanner::Result& result : results)
+    {
+        bool added = false;
+        for (const ReplayMatches::ClaimedCopy& copy : copies)
+        {
+            for (ReplayMatches::Match& match : result.matches)
+            {
+                // the claimed file may itself be one of the match's copies
+                const bool of = match.path == copy.of ||
+                    std::any_of(match.copies.begin(), match.copies.end(),
+                                [&](const ReplayMatches::Copy& other) { return other.path == copy.of; });
+                if (of)
+                {
+                    const size_t before = match.copies.size();
+                    ReplayMatches::AddCopy(match, copy.copy);
+                    added = added || match.copies.size() != before;
+                }
+            }
+        }
+        if (added)
+        {
+            changed.push_back(std::move(result));
+        }
+    }
+    return changed;
 }
 
 // Says which recording or loose session has each file's session folder.
@@ -405,6 +477,7 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
         QJsonObject current; // entries of the recordings that are still there
         QSet<QString> claimedPaths;
         std::vector<ReplayMatches::ReplayEntry> claimed;
+        std::vector<Result> given; // to give again if copies turn up
         // of the recorder's session folders only: others hold anything
         QHash<QString, QString> recordingOfFolder;
         for (const Recording& recording : recordings)
@@ -485,6 +558,7 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
             kept.insert(recording.path, entry);
 
             ReplayMatches::SortAndDeduplicate(result.matches);
+            given.push_back(result);
             {
                 std::lock_guard<std::mutex> lock(job->mutex);
                 job->results.push_back(std::move(result));
@@ -495,15 +569,23 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
                 sinceSave.restart();
             }
         }
+        std::vector<ReplayMatches::ClaimedCopy> claimedCopies;
         std::vector<LooseSession> loose = looseSessions(files, claimedPaths, claimed, replays, unreadable, job->canceled, [&]() {
             if (sinceSave.elapsed() > kSaveIntervalMs)
             {
                 writeCache(cachePath, replays, kept);
                 sinceSave.restart();
             }
-        });
+        }, claimedCopies);
         {
             std::lock_guard<std::mutex> lock(job->mutex);
+            if (!job->canceled)
+            {
+                for (Result& result : withCopies(std::move(given), claimedCopies))
+                {
+                    job->results.push_back(std::move(result));
+                }
+            }
             placeUnreadable(unreadable, recordingOfFolder, loose);
             job->loose = std::move(loose);
             job->unreadable = std::move(unreadable);

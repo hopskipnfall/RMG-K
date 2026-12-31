@@ -46,26 +46,23 @@ bool IsProject64kRecording(const std::uint8_t* head, std::size_t size)
     return !at(4, "RMG-K") && (at(4, "Project 64k") || at(0x8c, "Project 64k"));
 }
 
-void SortAndDeduplicate(std::vector<Match>& matches)
+void AddCopy(Match& match, const Copy& copy)
 {
-    std::sort(matches.begin(), matches.end(), [](const Match& a, const Match& b) {
-        return a.start != b.start ? a.start < b.start : a.path < b.path;
-    });
-    std::vector<Match> kept;
-    for (Match& match : matches)
+    const auto known = [&](const Copy& other) { return other.path == copy.path; };
+    if (copy.path != match.path && std::none_of(match.copies.begin(), match.copies.end(), known))
     {
-        if (kept.empty() || match.start - kept.back().start > kSameMatchRecords)
-        {
-            kept.push_back(std::move(match));
-            continue;
-        }
-        Match& other = kept.back();
-        if (match.length > other.length)
-        {
-            other = std::move(match);
-        }
+        match.copies.push_back(copy);
     }
-    matches = std::move(kept);
+}
+
+// `file` and its copies are copies of `match` too
+static void takeCopies(Match& match, const Match& file)
+{
+    AddCopy(match, {file.path, file.size});
+    for (const Copy& copy : file.copies)
+    {
+        AddCopy(match, copy);
+    }
 }
 
 // who sat down, however the ports fell
@@ -83,36 +80,109 @@ static std::vector<std::string> seated(const Match& match)
     return players;
 }
 
+static bool sameCharacters(const Match& a, const Match& b)
+{
+    for (int port = 0; port < 4; port++)
+    {
+        if (a.ports[port].character != b.ports[port].character)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void SortAndDeduplicate(std::vector<Match>& matches)
+{
+    std::sort(matches.begin(), matches.end(), [](const Match& a, const Match& b) {
+        return a.start != b.start ? a.start < b.start : a.path < b.path;
+    });
+    std::vector<Match> kept;
+    for (Match& match : matches)
+    {
+        if (kept.empty() || match.start - kept.back().start > kSameMatchRecords)
+        {
+            kept.push_back(std::move(match));
+            continue;
+        }
+        Match& other = kept.back();
+        // both were found at the same place in the recording by their inputs
+        const bool copy = match.start - other.start <= kSamePlaceRecords && match.stage == other.stage && seated(match) == seated(other) &&
+            sameCharacters(match, other);
+        if (match.length > other.length)
+        {
+            if (copy)
+            {
+                takeCopies(match, other);
+            }
+            other = std::move(match);
+        }
+        else if (copy)
+        {
+            takeCopies(other, match);
+        }
+    }
+    matches = std::move(kept);
+}
+
+// the players' clocks may differ
+constexpr std::uint64_t kClocksApart = 10 * 60 * 1000;
+// ...but by less than this for a file to be certainly a copy
+constexpr std::uint64_t kCertainClocksApart = 5 * 60 * 1000;
+// no match, its countdown included, is over this soon
+constexpr std::uint64_t kSameStart = 5 * 1000;
+
+static std::uint64_t between(const ReplayEntry& a, const ReplayEntry& b)
+{
+    return a.recordedAt > b.recordedAt ? a.recordedAt - b.recordedAt : b.recordedAt - a.recordedAt;
+}
+
 bool IsSameMatch(const ReplayEntry& a, const ReplayEntry& b)
 {
-    const std::uint64_t apart = a.recordedAt > b.recordedAt ? a.recordedAt - b.recordedAt
-                                                            : b.recordedAt - a.recordedAt;
-    // the players' clocks may differ
-    constexpr std::uint64_t kClocksApart = 10 * 60 * 1000;
-    // no match, its countdown included, is over this soon
-    constexpr std::uint64_t kSameStart = 5 * 1000;
+    const std::uint64_t apart = between(a, b);
     if (apart > kClocksApart || a.game != b.game || seated(a.match) != seated(b.match) ||
         a.match.stage != b.match.stage)
     {
         return false;
     }
-    if (!a.inputs.empty() && a.inputs == b.inputs)
+    // matches nobody presses in all look alike
+    if (a.pressed && b.pressed && !a.inputs.empty() && a.inputs == b.inputs)
     {
         return true;
     }
     // a copy cut short has fewer inputs
-    for (int port = 0; port < 4; port++)
+    return sameCharacters(a.match, b.match) && apart <= kSameStart;
+}
+
+static bool charactersKnown(const Match& match)
+{
+    return std::all_of(match.ports.begin(), match.ports.end(), [](const Port& port) {
+        return port.slot == Port::Slot::Empty || !port.character.empty();
+    });
+}
+
+bool IsTrueCopy(const ReplayEntry& a, const ReplayEntry& b, const BeginsWith& beginsWith)
+{
+    if (between(a, b) > kCertainClocksApart || a.game.empty() || a.game != b.game || a.match.stage.empty() ||
+        a.match.stage != b.match.stage || seated(a.match) != seated(b.match) ||
+        !charactersKnown(a.match) || !sameCharacters(a.match, b.match) || !a.pressed || !beginsWith)
     {
-        if (a.match.ports[port].character != b.match.ports[port].character)
-        {
-            return false;
-        }
+        return false;
     }
-    return apart <= kSameStart;
+    const bool aShorter = a.match.length < b.match.length;
+    const ReplayEntry& shorter = aShorter ? a : b;
+    const ReplayEntry& longer = aShorter ? b : a;
+    if (a.match.length == b.match.length ? a.inputs.empty() || a.inputs != b.inputs : !shorter.match.aborted)
+    {
+        return false;
+    }
+    return beginsWith(longer.match.path, shorter.match.path);
 }
 
 std::vector<LooseSession> GroupLooseMatches(std::vector<ReplayEntry> loose,
-                                            const std::vector<ReplayEntry>& claimed)
+                                            const std::vector<ReplayEntry>& claimed,
+                                            std::vector<ClaimedCopy>* claimedCopies,
+                                            const BeginsWith& beginsWith)
 {
     const auto earlier = [](const ReplayEntry& a, const ReplayEntry& b) {
         return a.recordedAt != b.recordedAt ? a.recordedAt < b.recordedAt : a.match.path < b.match.path;
@@ -130,20 +200,37 @@ std::vector<LooseSession> GroupLooseMatches(std::vector<ReplayEntry> loose,
         bool copy = false;
         for (auto other = std::lower_bound(others.begin(), others.end(), from,
                  [](const ReplayEntry& e, std::uint64_t at) { return e.recordedAt < at; });
-             !copy && other != others.end() && other->recordedAt <= entry.recordedAt + kNear; ++other)
+             other != others.end() && other->recordedAt <= entry.recordedAt + kNear; ++other)
         {
-            copy = IsSameMatch(entry, *other);
+            const bool certain = IsTrueCopy(entry, *other, beginsWith);
+            copy = certain || IsSameMatch(entry, *other) || copy;
+            // every recording's match of it has to hear of the file
+            if (claimedCopies != nullptr && certain)
+            {
+                claimedCopies->push_back({other->match.path, {entry.match.path, entry.match.size}});
+            }
         }
         for (auto other = kept.rbegin(); !copy && other != kept.rend() && other->recordedAt >= from; ++other)
         {
-            if (IsSameMatch(entry, *other))
+            const bool certain = IsTrueCopy(entry, *other, beginsWith);
+            if (certain || IsSameMatch(entry, *other))
             {
                 copy = true;
                 // the fuller of the two, where its first was
                 if (entry.match.length > other->match.length)
                 {
-                    other->match = entry.match;
+                    Match taken = entry.match;
+                    if (certain)
+                    {
+                        takeCopies(taken, other->match);
+                    }
+                    other->match = std::move(taken);
                     other->inputs = entry.inputs;
+                    other->pressed = entry.pressed;
+                }
+                else if (certain)
+                {
+                    takeCopies(other->match, entry.match);
                 }
             }
         }
