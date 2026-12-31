@@ -225,3 +225,12 @@ rmgk_add_replay_test(test_replay_session
     LIBS ZLIB::ZLIB Threads::Threads
     DEFS RMGK_HAVE_P2P_TRANSPORT
 )
+
+set(REPLAYS_UI ${CMAKE_SOURCE_DIR}/Source/RMG/UserInterface/Dialog/Kaillera)
+rmgk_add_replay_test(test_replay_matches
+    SOURCES
+        Replay/test_replay_matches.cpp
+        ${REPLAYS_UI}/ReplayMatches.cpp
+    INCLUDES
+        ${REPLAYS_UI}
+)

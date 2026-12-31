@@ -12,9 +12,12 @@
 
 #ifdef NETPLAY
 
+#include "ReplayMatchScanner.hpp"
+
 #include <QDialog>
+#include <QHash>
 #include <QTimer>
-#include <QTableWidget>
+#include <QTreeWidget>
 #include <QPushButton>
 #include <QLabel>
 #include <QProcess>
@@ -72,7 +75,7 @@ private slots:
     void onPlaybackOpenFolder();
     void onPlaybackExport();
     void onPlaybackExportReplays();
-    void onPlaybackDoubleClicked(int row, int column);
+    void onPlaybackDoubleClicked(QTreeWidgetItem* item, int column);
     void onPlaybackTimer();
     void onExportProcessOutput();
     void onExportProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
@@ -126,9 +129,17 @@ private:
     // the list's count and its empty note, and the buttons that need a
     // recording selected
     void updateListState();
-    // the list's row for a recording's file, -1 for none
-    int rowForRecording(const QString& krecPath) const;
+    // the list's row for a recording's file, null for none
+    QTreeWidgetItem* itemForRecording(const QString& krecPath) const;
     void populatePlaybackList();
+    // looks for the listed recordings' match replays in the background
+    void startMatchScan();
+    // shows what the search has found so far
+    void takeMatchResults();
+    // a recording's row, with its matches under it
+    void setMatches(QTreeWidgetItem* recording, const std::vector<ReplayMatches::Match>& matches);
+    // the input records the recording's listed matches start at
+    QList<qint64> matchStarts(const QString& krecPath) const;
     QString getSelectedRecordingPath() const;
     QString getSelectedRecordingGameName(QString* recordingPath = nullptr, int* totalFrames = nullptr) const;
     // recordingTitle: the players and the game, for the window's heading
@@ -159,7 +170,13 @@ private:
     double exportProgressFraction() const;
 
     int m_styledDark = -1;
-    QTableWidget* m_playbackTable = nullptr;
+    QTreeWidget* m_playbackList = nullptr;
+    ReplayMatchScanner m_matchScanner;
+    QHash<QString, QList<qint64>> m_matchStarts; // by recording
+    // the match being played: playback stops at m_matchStop unless the user
+    // jumps outside it, -1 when a whole recording plays
+    int m_matchStart = -1;
+    int m_matchStop = -1;
     QPushButton* m_btnPlay = nullptr;
     QPushButton* m_btnPause = nullptr;
     QPushButton* m_btnStepForward = nullptr;

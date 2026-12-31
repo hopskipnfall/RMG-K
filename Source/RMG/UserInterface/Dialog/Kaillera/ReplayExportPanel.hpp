@@ -17,6 +17,8 @@
 #include <QProcess>
 #include <QString>
 
+#include <functional>
+
 class QLabel;
 class QListWidget;
 class QProgressBar;
@@ -47,6 +49,14 @@ public:
     // Starts now, or after the ones ahead of it.
     void add(const QString& krecPath, const QString& romPath);
 
+    // Asked as an export starts: the input records where the recording's
+    // matches that already have a replay start, which aren't exported again.
+    void setRecordedStarts(std::function<QList<qint64>(const QString&)> starts);
+
+signals:
+    // an export ended, and may have written match replays
+    void exported();
+
 private:
     struct Export
     {
@@ -63,6 +73,7 @@ private:
     void log(const char* icon, const QString& krecPath, const QString& text);
     void updateLabels();
 
+    std::function<QList<qint64>(const QString&)> m_recordedStarts;
     QList<Export> m_queue;
     Export m_current;
     QProcess* m_process = nullptr;

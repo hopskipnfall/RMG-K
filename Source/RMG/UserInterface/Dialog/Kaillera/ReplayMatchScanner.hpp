@@ -1,0 +1,60 @@
+/*
+ * Rosalie's Mupen GUI - https://github.com/Rosalie241/RMG
+ * Copyright (C) 2020 Rosalie Wanders <rosalie@mailbox.org>
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 3.
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+#ifndef REPLAYMATCHSCANNER_HPP
+#define REPLAYMATCHSCANNER_HPP
+
+#ifdef NETPLAY
+
+#include "ReplayMatches.hpp"
+
+#include <QString>
+#include <QVector>
+
+#include <memory>
+#include <vector>
+
+// Finds the match replays of recordings on a worker thread. The owner collects
+// what's been found from a timer. Destroying it cancels the search without
+// waiting for it.
+class ReplayMatchScanner
+{
+public:
+    struct Recording
+    {
+        QString path;
+        qint64 timestamp = 0; // its header's, in seconds
+        qint64 records = 0;   // input records
+    };
+
+    struct Result
+    {
+        QString path; // the recording's
+        std::vector<ReplayMatches::Match> matches;
+    };
+
+    // false in a build without the Rust library
+    static bool isAvailable();
+
+    ~ReplayMatchScanner();
+
+    // Cancels what's running and searches again. replaysDirectory holds the
+    // .rmgr files, in any layout; cachePath is where results are kept.
+    void start(const QVector<Recording>& recordings, const QString& replaysDirectory, const QString& cachePath);
+    void cancel();
+    std::vector<Result> takeResults();
+    bool isRunning() const;
+
+private:
+    struct Job;
+    std::shared_ptr<Job> m_job;
+};
+
+#endif // NETPLAY
+#endif // REPLAYMATCHSCANNER_HPP

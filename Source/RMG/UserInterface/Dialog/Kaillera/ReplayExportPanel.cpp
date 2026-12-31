@@ -138,6 +138,11 @@ void ReplayExportPanel::add(const QString& krecPath, const QString& romPath)
     updateLabels();
 }
 
+void ReplayExportPanel::setRecordedStarts(std::function<QList<qint64>(const QString&)> starts)
+{
+    m_recordedStarts = std::move(starts);
+}
+
 void ReplayExportPanel::startNext()
 {
     if (m_process != nullptr || m_queue.isEmpty())
@@ -157,9 +162,17 @@ void ReplayExportPanel::startNext()
     m_process = new QProcess(this);
     m_process->setProcessChannelMode(QProcess::MergedChannels);
     m_process->setProgram(replayExportProgram());
-    m_process->setArguments({"--export-krec", m_current.krecPath,
-                             "--export-rom", m_current.romPath,
-                             "--export-rmgr", replaysDirectory()});
+    QStringList arguments{"--export-krec", m_current.krecPath,
+                          "--export-rom", m_current.romPath,
+                          "--export-rmgr", replaysDirectory()};
+    if (m_recordedStarts)
+    {
+        for (const qint64 start : m_recordedStarts(m_current.krecPath))
+        {
+            arguments << "--export-rmgr-skip" << QString::number(start);
+        }
+    }
+    m_process->setArguments(arguments);
     connect(m_process, &QProcess::readyRead, this, &ReplayExportPanel::onOutput);
     connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         // any other error is followed by finished()
@@ -263,6 +276,8 @@ void ReplayExportPanel::finish(const QString& problem)
         const bool good = !m_incomplete && m_written + m_alreadyThere > 0;
         log(good ? "check-line" : "error-warning-line", m_current.krecPath, parts.join(QStringLiteral(", ")));
     }
+    // a canceled or failed export may have written some too
+    emit exported();
     startNext();
 }
 

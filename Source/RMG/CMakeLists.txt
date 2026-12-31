@@ -147,6 +147,8 @@ if (NETPLAY)
         UserInterface/Dialog/Kaillera/KailleraPlaybackDialog.cpp
         UserInterface/Dialog/Kaillera/PlaybackTimeline.cpp
         UserInterface/Dialog/Kaillera/ReplayExportPanel.cpp
+        UserInterface/Dialog/Kaillera/ReplayMatches.cpp
+        UserInterface/Dialog/Kaillera/ReplayMatchScanner.cpp
         UserInterface/Dialog/Kaillera/KailleraServerBrowserDialog.cpp
         UserInterface/Dialog/Kaillera/KailleraOptionsDialog.cpp
         UserInterface/Dialog/Kaillera/KailleraP2PDialog.cpp
@@ -315,6 +317,11 @@ if (NETPLAY)
         )
     endif(WIN32)
 endif(NETPLAY)
+
+# Match replays in the Replays window: the Rust library in ../RMG-Replays
+if (NETPLAY AND REPLAY_MATCHES)
+    include(ReplayMatches.cmake)
+endif()
 
 if (SCRIPTING)
     target_link_libraries(RMG RMG-Scripting quickjs RMG-Core)
