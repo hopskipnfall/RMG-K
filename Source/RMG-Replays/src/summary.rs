@@ -1,8 +1,10 @@
 //! What the Replays window shows of a match replay.
 
+use rmgr::constants::ButtonBit;
 use rmgr::{
-    assess_emulator_replayability, get_character_name, get_stage_name, parse_header, GameEndReason,
-    Language, Replay, ReplayabilityStatus, SlotType, PORT_COUNT,
+    assess_emulator_replayability, derive_processed_input, get_character_name, get_stage_name,
+    parse_header, ControllerInput, GameEndReason, Language, Replay, ReplayabilityStatus, SlotType,
+    PORT_COUNT,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -121,16 +123,35 @@ pub fn summarize(replay: &Replay) -> Summary {
     }
 }
 
+pub(crate) fn pack(buttons: u16, stick_x: i8, stick_y: i8) -> u32 {
+    let [low, high] = buttons.to_le_bytes();
+    u32::from_le_bytes([stick_y as u8, stick_x as u8, low, high])
+}
+
+/// A record's inputs as older recorders kept them: what the game made of the
+/// pad, without Start. Applying it twice changes nothing.
+pub(crate) fn processed(value: u32) -> u32 {
+    let [stick_y, stick_x, low, high] = value.to_le_bytes();
+    let input = derive_processed_input(
+        ControllerInput {
+            buttons: u16::from_le_bytes([low, high]),
+            stick_x: stick_x as i8,
+            stick_y: stick_y as i8,
+        },
+        0,
+    );
+    pack(
+        input.buttons & !ButtonBit::START,
+        input.stick_x,
+        input.stick_y,
+    )
+}
+
 /// Each port's inputs on every recorded frame in the order they were played
 /// (countdown, then the match with its pauses), as a `.krec` record holds one
 /// player's: stick Y, stick X, then the two button bytes. A port without an
 /// input on a frame keeps its last one.
 pub fn input_sequences(replay: &Replay) -> [Vec<u32>; PORT_COUNT] {
-    fn pack(buttons: u16, stick_x: i8, stick_y: i8) -> u32 {
-        let [low, high] = buttons.to_le_bytes();
-        u32::from_le_bytes([stick_y as u8, stick_x as u8, low, high])
-    }
-
     let mut sequences: [Vec<u32>; PORT_COUNT] = Default::default();
     let mut last = [0u32; PORT_COUNT];
     let mut push = |inputs: [Option<u32>; PORT_COUNT]| {

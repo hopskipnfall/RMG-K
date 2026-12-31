@@ -3,11 +3,12 @@
 //! recording's input records, so the two are lined up by the inputs alone.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
-use rmgr::{Replay, SlotType, PORT_COUNT};
+use rmgr::{input_kind, InputKind, Replay, SlotType, PORT_COUNT};
 use serde::Serialize;
 
-use crate::summary::input_sequences;
+use crate::summary::{input_sequences, processed};
 
 /// A port with fewer input changes than this can't be placed by them.
 const MIN_CHANGES: usize = 20;
@@ -20,6 +21,8 @@ const MIN_CHANGE_AGREEMENT: f64 = 0.90;
 const MIN_FRAME_AGREEMENT: f64 = 0.98;
 /// How far a match may run past the recording's end (3 s).
 const MAX_OVERHANG: usize = 180;
+/// The countdown a match is recorded from, for replays that leave it out.
+const COUNTDOWN_RECORDS: usize = 390;
 /// Name fields hold this many bytes.
 const NAME_BYTES: usize = 31;
 
@@ -40,8 +43,25 @@ struct Column {
     changes: HashMap<(u32, u32), Vec<u32>>,
 }
 
+impl Column {
+    fn new(values: Vec<u32>) -> Self {
+        let mut changes: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        for i in 1..values.len() {
+            if values[i] != values[i - 1] {
+                changes
+                    .entry((values[i - 1], values[i]))
+                    .or_default()
+                    .push(i as u32);
+            }
+        }
+        Self { values, changes }
+    }
+}
+
 pub struct Krec {
     columns: Vec<Column>,
+    /// the columns as older recorders would have kept them, made when needed
+    processed: OnceLock<Vec<Column>>,
     names: Vec<String>,
 }
 
@@ -94,28 +114,20 @@ impl Krec {
         }
         let columns = (0..width / 4)
             .map(|player| {
-                let values: Vec<u32> = records
-                    .chunks_exact(width)
-                    .map(|record| {
-                        let at = 4 * player;
-                        u32::from_le_bytes([
-                            record[at],
-                            record[at + 1],
-                            record[at + 2],
-                            record[at + 3],
-                        ])
-                    })
-                    .collect();
-                let mut changes: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
-                for i in 1..values.len() {
-                    if values[i] != values[i - 1] {
-                        changes
-                            .entry((values[i - 1], values[i]))
-                            .or_default()
-                            .push(i as u32);
-                    }
-                }
-                Column { values, changes }
+                Column::new(
+                    records
+                        .chunks_exact(width)
+                        .map(|record| {
+                            let at = 4 * player;
+                            u32::from_le_bytes([
+                                record[at],
+                                record[at + 1],
+                                record[at + 2],
+                                record[at + 3],
+                            ])
+                        })
+                        .collect(),
+                )
             })
             .collect();
         let names = names
@@ -123,7 +135,11 @@ impl Krec {
             .filter(|name| !name.is_empty())
             .map(str::to_owned)
             .collect();
-        Some(Self { columns, names })
+        Some(Self {
+            columns,
+            processed: OnceLock::new(),
+            names,
+        })
     }
 
     fn records(&self) -> usize {
@@ -148,7 +164,22 @@ impl Krec {
     }
 
     pub fn locate(&self, replay: &Replay, estimate: i64) -> Option<Link> {
-        let sequences = input_sequences(replay);
+        let mut sequences = input_sequences(replay);
+        // Older replays hold the game's processed input, so compare like with
+        // like.
+        let columns = if input_kind(replay, 1) == InputKind::Processed {
+            for value in sequences.iter_mut().flatten() {
+                *value = processed(*value);
+            }
+            self.processed.get_or_init(|| {
+                self.columns
+                    .iter()
+                    .map(|c| Column::new(c.values.iter().map(|&v| processed(v)).collect()))
+                    .collect()
+            })
+        } else {
+            &self.columns
+        };
         let slots = replay.match_start.slot_type;
         let mut humans: Vec<usize> = (0..PORT_COUNT)
             .filter(|&port| slots[port] == SlotType::Human)
@@ -171,7 +202,9 @@ impl Krec {
             .filter(|&i| changed[i].len() >= MIN_CHANGES)
             .collect();
         if active.is_empty() {
-            return self.locate_by_time(replay, length, estimate);
+            return self
+                .locate_by_time(replay, length, estimate)
+                .map(|link| with_countdown(replay, link));
         }
 
         // Each change of a port's inputs votes for every offset that puts it
@@ -180,7 +213,7 @@ impl Krec {
         for &i in &active {
             let sequence = &sequences[humans[i]];
             let mut best: HashMap<usize, u32> = HashMap::new();
-            for column in &self.columns {
+            for column in columns {
                 let mut own: HashMap<usize, u32> = HashMap::new();
                 for &at in changed[i].iter().take(VOTING_CHANGES) {
                     let pair = (sequence[at - 1], sequence[at]);
@@ -207,56 +240,17 @@ impl Krec {
         ranked
             .iter()
             .take(3)
-            .find(|&&(offset, _)| self.agrees(&sequences, &humans, &changed, offset))
-            .map(|&(offset, _)| Link {
-                start: offset as i64,
-                length: length as i64,
-                approximate: false,
+            .find(|&&(offset, _)| agrees(columns, &sequences, &humans, &changed, offset))
+            .map(|&(offset, _)| {
+                with_countdown(
+                    replay,
+                    Link {
+                        start: offset as i64,
+                        length: length as i64,
+                        approximate: false,
+                    },
+                )
             })
-    }
-
-    /// Whether every human port's inputs are in a column of their own from
-    /// `offset` on. The port and the column needn't match: ports get swapped.
-    fn agrees(
-        &self,
-        sequences: &[Vec<u32>; PORT_COUNT],
-        humans: &[usize],
-        changed: &[Vec<usize>],
-        offset: usize,
-    ) -> bool {
-        let mut used = vec![false; self.columns.len()];
-        // the ports that pressed the most choose first
-        let mut order: Vec<usize> = (0..humans.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(changed[i].len()));
-        order.into_iter().all(|i| {
-            let found = self
-                .columns
-                .iter()
-                .enumerate()
-                .filter(|&(c, _)| !used[c])
-                .map(|(c, column)| {
-                    (
-                        c,
-                        agreement(&sequences[humans[i]], &changed[i], column, offset),
-                    )
-                })
-                .filter(|&(_, (changes, frames))| {
-                    frames >= MIN_FRAME_AGREEMENT
-                        && (changed[i].len() < MIN_CHANGES || changes >= MIN_CHANGE_AGREEMENT)
-                })
-                .max_by(|a, b| {
-                    (a.1 .0 + a.1 .1)
-                        .partial_cmp(&(b.1 .0 + b.1 .1))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-            match found {
-                Some((column, _)) => {
-                    used[column] = true;
-                    true
-                }
-                None => false,
-            }
-        })
     }
 
     fn locate_by_time(&self, replay: &Replay, length: usize, estimate: i64) -> Option<Link> {
@@ -274,4 +268,61 @@ impl Krec {
             approximate: true,
         })
     }
+}
+
+/// Replays of older recorders start at the match, not at its countdown: play
+/// and skip from where the countdown began.
+fn with_countdown(replay: &Replay, link: Link) -> Link {
+    if !replay.countdown_frames.is_empty() {
+        return link;
+    }
+    let before = link.start.min(COUNTDOWN_RECORDS as i64);
+    Link {
+        start: link.start - before,
+        length: link.length + before,
+        ..link
+    }
+}
+
+/// Whether every human port's inputs are in a column of their own from
+/// `offset` on. The port and the column needn't match: ports get swapped.
+fn agrees(
+    columns: &[Column],
+    sequences: &[Vec<u32>; PORT_COUNT],
+    humans: &[usize],
+    changed: &[Vec<usize>],
+    offset: usize,
+) -> bool {
+    let mut used = vec![false; columns.len()];
+    // the ports that pressed the most choose first
+    let mut order: Vec<usize> = (0..humans.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(changed[i].len()));
+    order.into_iter().all(|i| {
+        let found = columns
+            .iter()
+            .enumerate()
+            .filter(|&(c, _)| !used[c])
+            .map(|(c, column)| {
+                (
+                    c,
+                    agreement(&sequences[humans[i]], &changed[i], column, offset),
+                )
+            })
+            .filter(|&(_, (changes, frames))| {
+                frames >= MIN_FRAME_AGREEMENT
+                    && (changed[i].len() < MIN_CHANGES || changes >= MIN_CHANGE_AGREEMENT)
+            })
+            .max_by(|a, b| {
+                (a.1 .0 + a.1 .1)
+                    .partial_cmp(&(b.1 .0 + b.1 .1))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        match found {
+            Some((column, _)) => {
+                used[column] = true;
+                true
+            }
+            None => false,
+        }
+    })
 }

@@ -6,9 +6,9 @@ use rmgk_replays::{
     summarize, Krec,
 };
 use rmgr::{
-    serialize_replay, Frame, FramePortData, GameEndReason, InputFrame, MatchEnd, MatchResult,
-    MatchSettings, MatchStart, PauseFrame, PauseSpan, PausedFrame, Replay, SerializableReplay,
-    SlotType,
+    derive_processed_input, serialize_replay, ControllerInput, Frame, FramePortData, GameEndReason,
+    InputFrame, MatchEnd, MatchResult, MatchSettings, MatchStart, PauseFrame, PauseSpan,
+    PausedFrame, Replay, SerializableReplay, SlotType,
 };
 
 /// A made-up pad: changes every few frames, differently for each seed.
@@ -335,4 +335,34 @@ fn a_match_between_cpus_is_found_by_the_watchers_inputs() {
     let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
     let (_, replay) = parsed(&made.replay);
     assert_eq!(krec.locate(&replay, 0).expect("linked").start, 200);
+}
+
+#[test]
+fn processed_inputs_of_older_replays_are_still_found() {
+    let mut made = make([17, 18], 1500, None);
+    // what an older recorder kept: the processed input, and no countdown
+    made.replay.input_kind = None;
+    made.replay.countdown_frames.clear();
+    for data in made
+        .replay
+        .frames
+        .iter_mut()
+        .flat_map(|f| f.ports.iter_mut().flatten())
+    {
+        let raw = ControllerInput::from(&data.input);
+        let kept = derive_processed_input(raw, 0);
+        data.input.buttons = kept.buttons & !0x1000;
+        data.input.stick_x = kept.stick_x;
+        data.input.stick_y = kept.stick_y;
+    }
+    let records = recording(500, &[&made]);
+    let krec = Krec::new(&records, 8, "Alice\nBob\n").expect("krec");
+    let (_, replay) = parsed(&made.replay);
+    let link = krec.locate(&replay, 0).expect("linked");
+    // the records hold the countdown the replay left out
+    assert_eq!(
+        link.start,
+        500 + i64::from(COUNTDOWN) - 390.min(500 + i64::from(COUNTDOWN))
+    );
+    assert_eq!(link.start + link.length, 500 + i64::from(COUNTDOWN) + 1500);
 }
