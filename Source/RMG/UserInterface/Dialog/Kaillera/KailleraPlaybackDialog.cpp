@@ -77,7 +77,6 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
-
 #include <filesystem>
 #include <fstream>
 
@@ -669,6 +668,7 @@ void KailleraPlaybackDialog::setupUI()
     // where a drag would jump, or the selected recording's length
     m_frameLabel = new QLabel("", playerCard);
     m_frameLabel->setObjectName("KailleraPaneMeta");
+    m_frameLabel->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Preferred);
     m_frameLabel->setFont(LobbyTheme::uiFont(12));
     m_frameLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     nowRow->addWidget(m_frameLabel);
@@ -901,6 +901,11 @@ void KailleraPlaybackDialog::updateNowShowing()
     m_subtitleLabel->setText(match != nullptr ? tr("%1 \u00b7 %2 \u00b7 %3")
                                                     .arg(match->text(ColumnDate), match->text(ColumnPlayers), game)
                                               : tr("Whole recording · %1").arg(game));
+    if (!m_playbackWasActive && !n02::isPlaybackActive() && m_restartSeekTarget < 0 && !m_timeline->isDragging())
+    {
+        const auto* selection = match ? match : item;
+        m_frameLabel->setText(selection ? selection->text(ColumnDuration) : QString());
+    }
     m_shownMatchKey = matchKey(match);
     m_subtitleLabel->setRole(LobbyTheme::Role::Muted);
 }
@@ -1071,9 +1076,8 @@ void KailleraPlaybackDialog::onPlaybackTimer()
     }
     else if (m_frameLabel)
     {
-        // stopped: how long the selected recording runs
-        const int frames = m_playbackWasActive ? 0 : selectedRecordingFrames();
-        m_frameLabel->setText(frames > 0 ? PlaybackTimeText(frames) : QString());
+        const auto* selected = selectedPlaybackItem(m_playbackList);
+        m_frameLabel->setText(selected ? selected->text(ColumnDuration) : QString());
     }
     updateTimeline();
 
@@ -1367,7 +1371,7 @@ void KailleraPlaybackDialog::populatePlaybackList()
         if (!gameLabels.isEmpty())
             gameStr = QStringLiteral("%1 (%2)").arg(gameStr, gameLabels.join(QStringLiteral(", ")));
         item->setText(ColumnGame, gameStr);
-        item->setText(ColumnDuration, playbackDurationText(frames));
+        item->setText(ColumnDuration, PlaybackTimeText(frames));
         item->setData(ColumnDuration, Qt::UserRole, frames);
         item->setText(ColumnSize, playbackSizeText(static_cast<qint64>(len)));
         item->setText(ColumnFile, fi.fileName());
@@ -1380,6 +1384,8 @@ void KailleraPlaybackDialog::populatePlaybackList()
     }
 
     m_playbackList->setSortingEnabled(true);
+    if (m_playbackList->topLevelItemCount())
+        m_playbackList->setCurrentItem(m_playbackList->topLevelItem(0));
 
     updateListState();
     updateNowShowing();
@@ -1525,25 +1531,28 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         item->setData(ColumnDate, kLengthRole, static_cast<qint64>(match.length));
         item->setText(ColumnDate, tr("Game %1").arg(number));
 
-        // "Fox vs Kirby", and who was who in the tooltip
-        QStringList characters;
+        // Keep a compact matchup for the transport and the full lineup for the list.
+        QStringList characters, lineup;
         QStringList players;
         for (const std::vector<int>& side : result.sides)
         {
-            QStringList sideCharacters;
+            QStringList sideCharacters, sidePlayers;
             for (int port : side)
             {
                 const QString character = QString::fromStdString(match.ports[port].character);
                 sideCharacters << character;
                 QString player = tr("%1 (%2)").arg(QString::fromStdString(result.labels[port]), character);
+                sidePlayers << player;
                 if (match.ports[port].damage >= 0)
                 {
                     player += QStringLiteral("  %1%").arg(match.ports[port].damage);
                 }
                 players << player;
             }
+            lineup << sidePlayers.join(QStringLiteral(" & "));
             characters << sideCharacters.join(QStringLiteral(" & "));
         }
+        item->setData(0, kLineupRole, lineup.join(QStringLiteral(" %1 ").arg(tr("vs"))));
         item->setText(ColumnPlayers, characters.join(QStringLiteral(" %1 ").arg(tr("vs"))));
         item->setToolTip(ColumnPlayers, players.join(QLatin1Char('\n')));
         item->setText(ColumnGame, QString::fromStdString(match.stage));
@@ -1556,10 +1565,13 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         else if (result.outcome == ReplayMatches::Outcome::Won)
         {
             std::vector<std::string> winners;
+            QList<int> ports;
             for (int port : result.sides[result.winner])
             {
+                ports << port + 1;
                 winners.push_back(result.labels[port]);
             }
+            item->setData(0, kWinnerPortsRole, QVariant::fromValue(ports));
             outcome = tr("%1 won").arg(QString::fromStdString(ReplayMatches::SideName(winners)));
             item->setData(0, kStocksRole, result.stocksLeft == 1 ? tr("1 stock left")
                                                                 : tr("%1 stocks left").arg(result.stocksLeft));

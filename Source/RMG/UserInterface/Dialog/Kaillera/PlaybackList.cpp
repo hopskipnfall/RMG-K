@@ -98,25 +98,54 @@ public:
         const int right = row.right() - 16;
         const int top = row.top() + 9;
         int end = right;
+        int metadataEnd = right;
+        const QFont heading = Theme::uiFont(number ? 13 : 15, QFont::Bold);
         QString title = field(ColumnPlayers);
         QStringList info = {field(ColumnGame)};
         if (number)
         {
             label(QRect(row.left() + 16, row.top(), 36, row.height()), QString::number(number), bold, t.muted, Qt::AlignCenter);
-            const QString outcome = field(ColumnResult);
+            title = index.data(kLineupRole).toString();
+            QString outcome = field(ColumnResult);
             const QString stocks = index.data(kStocksRole).toString();
-            const int width = qMin(row.width() / 2, qMax(QFontMetrics(bold).horizontalAdvance(outcome),
-                                                        QFontMetrics(small).horizontalAdvance(stocks)) + 4);
-            end -= width;
-            label(QRect(end, top, width, stocks.isEmpty() ? 40 : 21), outcome, bold,
-                  stocks.isEmpty() ? t.ink2 : t.accentInk, Qt::AlignRight);
-            label(QRect(end, top + 21, width, 19), stocks, small, t.ink2, Qt::AlignRight);
+            const auto ports = index.data(kWinnerPortsRole).value<QList<int>>();
+            const QFontMetrics metrics(bold);
+            const int needed = metrics.horizontalAdvance(outcome) + ports.size() * 11 + 28;
+            // Give long lineups both lines at full width. Put the result
+            // alongside the stage and duration in that case.
+            const bool below = QFontMetrics(heading).horizontalAdvance(title) + needed > right - left;
+            if (below && !stocks.isEmpty())
+                outcome += QStringLiteral("  ·  ") + stocks;
+            const int width = qMin((right - left) * 3 / 4, metrics.horizontalAdvance(outcome) + 4);
+            const int y = below ? row.top() + 37 : top;
+            label(QRect(right - width, y, width, !below && stocks.isEmpty() ? 40 : 21), outcome, bold,
+                  stocks.isEmpty() ? t.ink2 : t.ink, Qt::AlignRight);
+            // The text identifies winners independently of port colours.
+            int x = right - width - 6;
+            p->setPen(Qt::NoPen);
+            for (auto port = ports.crbegin(); port != ports.crend(); ++port)
+            {
+                p->setBrush(Theme::portColor(*port));
+                p->drawEllipse(QPoint(x, y + 10), 4, 4);
+                x -= 11;
+            }
+            if (below)
+                metadataEnd = x;
+            else
+            {
+                end = qMin(x, right - QFontMetrics(small).horizontalAdvance(stocks) - 4);
+                label(QRect(end, top + 21, right - end, 19), stocks, small, t.ink2, Qt::AlignRight);
+            }
         }
         else
         {
             const int games = index.model()->rowCount(index);
             if (title.isEmpty() || title == QStringLiteral("?"))
-                title = field(ColumnFile);
+            {
+                title = info.takeFirst();
+                if (title.isEmpty())
+                    title = field(ColumnFile);
+            }
             if (index.data(kScoreRole).toBool())
                 title = field(ColumnResult);
             else if (!field(ColumnResult).isEmpty())
@@ -146,8 +175,7 @@ public:
         }
         info << field(ColumnDuration);
         const int width = end - left - 14;
-        const QFont heading = Theme::uiFont(number ? 13 : 15, QFont::Bold);
-        int metadataTop = top + 21;
+        int metadataTop = metadataEnd < right ? row.top() + 38 : top + 21;
         if (width > 0 && QFontMetrics(heading).horizontalAdvance(title) > width)
         {
             // Keep predictable scrolling even for four 32-byte names. Allow
@@ -168,7 +196,7 @@ public:
         }
         else
             label(QRect(left, top, width, 21), title, heading, t.ink);
-        label(QRect(left, metadataTop, width, 19), info.join(QStringLiteral("   ·   ")), small, t.ink2);
+        label(QRect(left, metadataTop, qMin(end, metadataEnd) - left - 14, 19), info.join(QStringLiteral("   ·   ")), small, t.ink2);
         p->restore();
     }
 };

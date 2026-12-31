@@ -35,7 +35,9 @@ enum PlaybackRole
     kMatchesKeyRole,
     kScanningRole,
     kScoreRole,
-    kStocksRole
+    kStocksRole,
+    kLineupRole,
+    kWinnerPortsRole
 };
 
 class PlaybackItem final : public QTreeWidgetItem
