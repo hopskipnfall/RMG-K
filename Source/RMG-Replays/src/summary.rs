@@ -2,9 +2,9 @@
 
 use rmgr::constants::ButtonBit;
 use rmgr::{
-    assess_emulator_replayability, derive_processed_input, get_character_name, get_stage_name,
-    parse_header, ControllerInput, GameEndReason, Language, Replay, ReplayabilityStatus, SlotType,
-    PORT_COUNT,
+    assess_emulator_replayability, derive_processed_input, get_character_name_for_rom,
+    get_stage_name, parse_header, ControllerInput, GameEndReason, Language, Replay,
+    ReplayabilityStatus, RomPatch, SlotType, PORT_COUNT,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -18,6 +18,30 @@ pub struct Port {
     /// Stocks left (0 when out), when the file says.
     pub stocks: Option<u32>,
     pub damage: Option<u32>,
+}
+
+/// A change made to the ROM in memory before the match booted.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Patch {
+    /// 1 a game fix, 2 a game option.
+    pub kind: u8,
+    pub fix_number: u8,
+    pub hash: String,
+    pub id: String,
+    pub param: String,
+}
+
+fn patches(list: &[RomPatch]) -> Vec<Patch> {
+    list.iter()
+        .map(|p| Patch {
+            kind: p.kind,
+            fix_number: p.fix_number,
+            hash: format!("{:016x}", p.hash),
+            id: p.id.clone(),
+            param: p.param.clone(),
+        })
+        .collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -35,6 +59,11 @@ pub struct Summary {
     pub frames: u64,
     pub replayability: &'static str,
     pub reasons: Vec<String>,
+    /// Whether the file says which ROM patches were applied; older ones don't.
+    pub rom_patches_declared: bool,
+    pub rom_patches: Vec<Patch>,
+    /// The patches replaying the match needs.
+    pub required_rom_patches: Vec<Patch>,
     pub ports: Vec<Port>,
 }
 
@@ -88,7 +117,10 @@ pub fn summarize(replay: &Replay) -> Summary {
                 name: replay.match_start.player_names[port].clone(),
                 character: settings
                     .filter(|_| seated)
-                    .map(|s| get_character_name(s.character_id[port], Language::En).into_owned())
+                    .map(|s| {
+                        let id = s.character_id[port];
+                        get_character_name_for_rom(id, Language::En, Some(good_name)).into_owned()
+                    })
                     .unwrap_or_default(),
                 team: settings
                     .filter(|_| seated && teams)
@@ -119,6 +151,9 @@ pub fn summarize(replay: &Replay) -> Summary {
             _ => "unknown",
         },
         reasons: report.reasons.into_iter().map(|r| r.message).collect(),
+        rom_patches_declared: replay.has_rom_patch_data,
+        rom_patches: patches(&replay.rom_patches),
+        required_rom_patches: patches(&report.required_rom_patches),
         ports,
     }
 }

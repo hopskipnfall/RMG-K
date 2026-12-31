@@ -117,7 +117,7 @@ dependencies = [
 [[package]]
 name = "rmgr"
 version = "0.1.0"
-source = "git+https://github.com/hopskipnfall/rmgr-rs?rev=c4fc1746718fe52d1d7da82e49667adc831d7bbc#c4fc1746718fe52d1d7da82e49667adc831d7bbc"
+source = "git+https://github.com/hopskipnfall/rmgr-rs?rev=5d7cdcaa43c30df6c15785baa7ba27b73bda97ac#5d7cdcaa43c30df6c15785baa7ba27b73bda97ac"
 dependencies = [
  "flate2",
  "getrandom",

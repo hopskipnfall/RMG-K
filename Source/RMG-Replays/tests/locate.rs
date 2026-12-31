@@ -6,9 +6,9 @@ use rmgk_replays::{
     summarize, Krec,
 };
 use rmgr::{
-    derive_processed_input, serialize_replay, ControllerInput, Frame, FramePortData, GameEndReason,
-    InputFrame, MatchEnd, MatchResult, MatchSettings, MatchStart, PauseFrame, PauseSpan,
-    PausedFrame, Replay, SerializableReplay, SlotType,
+    derive_processed_input, get_character_name, serialize_replay, ControllerInput, Frame,
+    FramePortData, GameEndReason, InputFrame, Language, MatchEnd, MatchResult, MatchSettings,
+    MatchStart, PauseFrame, PauseSpan, PausedFrame, Replay, RomPatch, SerializableReplay, SlotType,
 };
 
 /// A made-up pad: changes every few frames, differently for each seed.
@@ -365,4 +365,67 @@ fn processed_inputs_of_older_replays_are_still_found() {
         500 + i64::from(COUNTDOWN) - 390.min(500 + i64::from(COUNTDOWN))
     );
     assert_eq!(link.start + link.length, 500 + i64::from(COUNTDOWN) + 1500);
+}
+
+#[test]
+fn a_smash_remix_1_5_2_character_is_named_by_that_build() {
+    let mut made = make([1, 2], 300, None);
+    made.replay.good_name = "SmashRemix1.5.2".into();
+    made.replay.match_settings.as_mut().unwrap().character_id = [0x48, 1, 0, 0];
+    let (_, replay) = parsed(&made.replay);
+    let summary = summarize(&replay);
+    // that build's ids from 0x48 on are five short of the later ones
+    assert_eq!(
+        summary.ports[0].character,
+        get_character_name(0x4d, Language::En)
+    );
+    assert_eq!(
+        summary.ports[1].character,
+        get_character_name(1, Language::En)
+    );
+}
+
+#[test]
+fn rom_patches_are_passed_through() {
+    let mut made = make([1, 2], 300, None);
+    made.replay.has_rom_patch_data = Some(true);
+    made.replay.rom_patches = vec![
+        RomPatch {
+            kind: 1,
+            fix_number: 3,
+            hash: 0xab,
+            ..Default::default()
+        },
+        RomPatch {
+            kind: 2,
+            hash: u64::MAX,
+            id: "option".into(),
+            param: "choice".into(),
+            ..Default::default()
+        },
+    ];
+    let (_, replay) = parsed(&made.replay);
+    let summary = summarize(&replay);
+    assert!(summary.rom_patches_declared);
+    assert_eq!(summary.rom_patches.len(), 2);
+    assert_eq!(summary.rom_patches[0].fix_number, 3);
+    assert_eq!(summary.rom_patches[0].hash, "00000000000000ab");
+    assert_eq!(summary.rom_patches[1].hash, "ffffffffffffffff");
+    assert_eq!(summary.rom_patches[1].param, "choice");
+    assert_eq!(summary.required_rom_patches.len(), 2);
+}
+
+#[test]
+fn no_patches_differs_from_not_saying() {
+    let mut made = make([1, 2], 300, None);
+    made.replay.has_rom_patch_data = Some(true);
+    let (_, replay) = parsed(&made.replay);
+    let summary = summarize(&replay);
+    assert!(summary.rom_patches_declared && summary.rom_patches.is_empty());
+
+    // as files from before the event
+    made.replay.has_rom_patch_data = Some(false);
+    let (_, replay) = parsed(&made.replay);
+    let summary = summarize(&replay);
+    assert!(!summary.rom_patches_declared && summary.rom_patches.is_empty());
 }
