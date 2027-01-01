@@ -243,6 +243,17 @@ rmgk_add_replay_test(test_replay_matches
         ${REPLAYS_UI}
 )
 
+rmgk_add_replay_test(test_match_krec
+    SOURCES
+        Replay/test_match_krec.cpp
+        ${REPLAYS_UI}/MatchKrec.cpp
+        ${CMAKE_SOURCE_DIR}/Source/RMG/Utilities/KailleraExport/KrecParser.cpp
+    INCLUDES
+        ${REPLAYS_UI}
+        ${CMAKE_SOURCE_DIR}/Source/RMG
+        ${CMAKE_SOURCE_DIR}/Source/n02
+)
+
 # needs the Rust library, so only where RMG builds it
 if (NETPLAY AND TARGET RMG_replay_matches)
     find_package(Qt6 COMPONENTS Core REQUIRED)

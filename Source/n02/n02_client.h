@@ -329,6 +329,13 @@ UICallbacks& getUICallbacks();
 // Returns true on success
 bool playbackLoad(const char* filename);
 
+// The same for a recording held in memory.
+bool playbackLoadMemory(const std::string& bytes);
+
+// A new number for each recording or stream loaded, so that what goes with one
+// can't be taken for another's.
+unsigned int playbackSerial();
+
 // Live spectate: play a .krec that is still being received over the network.
 // playbackBeginStream() arms an empty growing buffer; playbackAppendBytes()
 // feeds krec bytes as they arrive (the game auto-starts once the header is in);

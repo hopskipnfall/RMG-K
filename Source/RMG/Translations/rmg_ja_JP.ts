@@ -8644,6 +8644,46 @@ The save you picked comes back when it's off.</source>
             <source>Right-click to rename or delete this bookmark</source>
             <translation>右クリックでこのブックマークの名前の変更や削除ができます</translation>
         </message>
+        <message>
+            <source>Starting the match...</source>
+            <translation>対戦を開始しています...</translation>
+        </message>
+        <message>
+            <source>Plays from the session recording.</source>
+            <translation>セッションの録画から再生します。</translation>
+        </message>
+        <message>
+            <source>Plays from the match file.</source>
+            <translation>対戦ファイルから再生します。</translation>
+        </message>
+        <message>
+            <source>Playback may differ from the original game.</source>
+            <translation>再生が実際の対戦と異なる場合があります。</translation>
+        </message>
+        <message>
+            <source>Unsupported match.</source>
+            <translation>対応していない対戦です。</translation>
+        </message>
+        <message>
+            <source>ROM needed: %1</source>
+            <translation>ROMが必要です：%1</translation>
+        </message>
+        <message>
+            <source>The replay&apos;s settings can&apos;t be used.</source>
+            <translation>このリプレイの設定は使用できません。</translation>
+        </message>
+        <message>
+            <source>This build can&apos;t play match files.</source>
+            <translation>このビルドでは対戦ファイルを再生できません。</translation>
+        </message>
+        <message>
+            <source>Couldn&apos;t play this match: %1</source>
+            <translation>この対戦を再生できませんでした：%1</translation>
+        </message>
+        <message>
+            <source>The match file couldn&apos;t be played, so this is the session recording.</source>
+            <translation>対戦ファイルを再生できなかったため、セッションの録画を再生しています。</translation>
+        </message>
     </context>
     <context>
         <name>MainWindow</name>

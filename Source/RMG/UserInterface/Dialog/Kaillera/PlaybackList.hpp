@@ -53,7 +53,10 @@ enum PlaybackRole
     kRomNameRole,
     kCopiesRole,
     kUnreadableRole,
-    kPlayProblemRole // why a match can't be played, empty when it can
+    kPlayProblemRole, // why a match can't be played, empty when it can
+    kPlaySourceRole,  // what a match is played from (ReplayMatches::PlaySource)
+    kPlayTipRole,     // Play Match's tooltip
+    kMatchGameRole    // the ROM's name as the match's file gives it
 };
 
 class PlaybackItem final : public QTreeWidgetItem

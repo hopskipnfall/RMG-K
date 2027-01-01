@@ -31,7 +31,9 @@
 #include "Callback.hpp"
 #include "Compression.hpp"
 #include "Directories.hpp"
+#include "Replay/KrecConversion.hpp"
 #include "Replay/ReplaySession.hpp"
+#include "Replay/StagedMatch.hpp"
 #include "rmgk_gekko.hpp"
 #ifdef RMGK_HAVE_P2P_TRANSPORT
 #include "n02_client.h"
@@ -41,6 +43,7 @@
 
 #include "ScriptingHooks.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -49,6 +52,7 @@
 #include <cstdio>
 #include <iostream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <vector>
@@ -512,12 +516,124 @@ static void apply_playback_pak_map(bool frameEnd)
 }
 #endif
 
+// A match played from its .rmgr (CoreStageMatchPlayback). The staged one and
+// the error are shared with the UI thread.
+static std::mutex                       s_MatchMutex;
+static std::optional<CoreMatchPlayback> s_StagedMatch;
+static unsigned int                     s_StagedMatchSerial = 0; // its n02 playback
+static std::string                      s_MatchError;
+// that serial until the match's own inputs play, else 0
+static std::atomic<unsigned int>        s_MatchStarting{0};
+
+#if defined(NETPLAY) && defined(RMGK_HAVE_P2P_TRANSPORT)
+// Emulation thread only. Set while the menus are driven to the battle, which
+// runs without the speed limiter, sound or picture.
+static std::unique_ptr<rmgk::replay::smash64::MatchPlayback> s_MatchStart;
+static bool s_MatchStartHidden = false;
+static bool s_MatchStartSkipping = false; // rendering, where the plugin can
+static bool s_MatchStartLimiter = true;   // to restore
+static unsigned int s_MatchStartSerial = 0;
+
+static void stop_match_start_skipping(void)
+{
+    if (s_MatchStartSkipping)
+    {
+        CorePluginsSetGfxSkipRendering(false);
+        s_MatchStartSkipping = false;
+    }
+}
+
+static void finish_match_start(void)
+{
+    if (!s_MatchStart)
+    {
+        return;
+    }
+    if (s_MatchStartHidden)
+    {
+        stop_match_start_skipping();
+        CoreSetFrameOutput(CoreFrameOutput_All);
+        CoreSetSpeedLimiterState(s_MatchStartLimiter);
+        s_MatchStartHidden = false;
+    }
+    s_MatchStart.reset();
+    // leaving a match staged since for the next start
+    unsigned int serial = s_MatchStartSerial;
+    s_MatchStarting.compare_exchange_strong(serial, 0);
+}
+
+static void fail_match_start(const std::string& reason)
+{
+    {
+        std::lock_guard<std::mutex> lock(s_MatchMutex);
+        s_MatchError = reason;
+    }
+    finish_match_start();
+    CoreStopEmulation();
+}
+
+// once per frame while the match starts
+static void match_start_frame(void)
+{
+    // the Replays window was closed, so nothing would play the match
+    if (!CoreIsKailleraPlaybackMode())
+    {
+        finish_match_start();
+        CoreStopEmulation();
+        return;
+    }
+    if (!s_MatchStartHidden)
+    {
+        s_MatchStartHidden = true;
+        s_MatchStartLimiter = CoreIsSpeedLimiterEnabled();
+        // pacing stays on, it also runs the pause loop
+        CoreSetFrameOutput(CoreFrameOutput_Pacing | CoreFrameOutput_Input);
+        CoreSetSpeedLimiterState(false);
+        s_MatchStartSkipping = CorePluginsSetGfxSkipRendering(true);
+    }
+
+    s_MatchStart->OnFrame(rmgk::replay::CoreGetRdramWriter());
+    if (s_MatchStart->Failed())
+    {
+        fail_match_start(s_MatchStart->Failure());
+    }
+    else if (s_MatchStart->BattleReached())
+    {
+        // drawing again ahead of the first frame shown
+        stop_match_start_skipping();
+    }
+}
+
+// At a frame's first controller read while the match starts: true with the
+// inputs that get to the battle, false once the playback's records take over.
+static bool match_start_poll(uint32_t (&inputs)[MAX_PLAYERS])
+{
+    const auto poll = s_MatchStart->OnPoll();
+    if (poll.tapeRecord)
+    {
+        if (n02::playbackSeekToFrame(static_cast<int>(*poll.tapeRecord)))
+        {
+            finish_match_start();
+            return false;
+        }
+        fail_match_start("the replay's inputs are cut short");
+    }
+    std::copy(poll.inputs.begin(), poll.inputs.end(), inputs);
+    return true;
+}
+#endif
+
 // Frame callback function
 static void FrameCallback(unsigned int frameIndex)
 {
     s_CurrentFrame = frameIndex;
 #if defined(NETPLAY) && defined(RMGK_HAVE_P2P_TRANSPORT)
     apply_playback_pak_map(true);
+    // before the recorder, which has to see what is written here
+    if (s_MatchStart) [[unlikely]]
+    {
+        match_start_frame();
+    }
 #endif
 #ifdef NETPLAY
     // lockstep frame buffer copies without a GekkoNet session (it returns at once otherwise)
@@ -715,6 +831,11 @@ static std::atomic<bool> s_ReplayRecordingForSession{true};
 // PI and SI interrupts and the answer to the controller check.
 static bool s_LobbyMatchPlayback = false;
 
+#ifdef NETPLAY
+// writes the frame's synchronized inputs, and answers for their controllers
+static void write_synced_inputs(struct pif* pif, bool inPlayback);
+#endif
+
 // Kaillera PIF sync callback (called from mupen64plus-core after netplay sync)
 static void KailleraPifSyncCallback(struct pif* pif)
 {
@@ -753,6 +874,21 @@ static void KailleraPifSyncCallback(struct pif* pif)
     if (isControllerRead && !s_SyncedThisFrame) {
         // First controller read this frame - read local input and sync with Kaillera
         s_SyncedThisFrame = true;  // Mark as synced BEFORE calling Kaillera
+
+#ifdef RMGK_HAVE_P2P_TRANSPORT
+        // A match from its .rmgr still on its way to the battle takes no record.
+        if (s_MatchStart) [[unlikely]]
+        {
+            uint32_t menuInputs[MAX_PLAYERS] = {0};
+            if (match_start_poll(menuInputs))
+            {
+                s_CachedNumReceived = PIF_CONTROLLER_CHANNELS_COUNT;
+                std::copy(menuInputs, menuInputs + MAX_PLAYERS, s_CachedSyncBuffer);
+                write_synced_inputs(pif, inPlayback);
+                return;
+            }
+        }
+#endif
 
         // Spectate keyframe restore: the first controller read after a keyframe is
         // staged, jump to the broadcaster's snapshot before consuming any
@@ -978,6 +1114,13 @@ static void KailleraPifSyncCallback(struct pif* pif)
         }
     }
 
+    write_synced_inputs(pif, inPlayback);
+#endif // NETPLAY
+}
+
+#ifdef NETPLAY
+static void write_synced_inputs(struct pif* pif, bool inPlayback)
+{
     // Write synchronized inputs to PIF RAM for all netplay players.
     // JCMD_STATUS/JCMD_RESET are handled unconditionally so games detect
     // controllers even before the first Kaillera sync (needed for playback
@@ -1057,8 +1200,8 @@ static void KailleraPifSyncCallback(struct pif* pif)
             }
         }
     }
-#endif // NETPLAY
 }
+#endif // NETPLAY
 
 CORE_EXPORT void CoreStageSpectateKeyframe(const unsigned char* data, int len, int frame)
 {
@@ -1380,8 +1523,10 @@ CORE_EXPORT void CoreSetEmulationStartError(std::string error)
     s_EmulationStartError = error;
 }
 
-CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesystem::path n64ddrom,
-    std::string address, int port, int player)
+// match: the staged one this start plays, or none; matchSerial: its playback
+static bool start_emulation(std::filesystem::path n64rom, std::filesystem::path n64ddrom,
+    std::string address, int port, int player, const std::optional<CoreMatchPlayback>& match,
+    unsigned int matchSerial)
 {
     std::string error;
     m64p_error  m64p_ret = M64ERR_SUCCESS;
@@ -1497,8 +1642,11 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
     // apply game core settings overrides
     apply_game_coresettings_overlay();
 
-    // apply pif rom settings
-    apply_pif_rom_settings();
+    // apply pif rom settings (a match from its .rmgr is played without one)
+    if (!match)
+    {
+        apply_pif_rom_settings();
+    }
 
     const bool localRollbackEnabled = !netplay &&
         CoreSettingsGetBoolValue(SettingsID::Rollback_EnableLocalTesting);
@@ -1511,6 +1659,11 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
     if (syncedSession)
     {
         apply_kaillera_deterministic_settings();
+    }
+    // the one timing setting a match has outside its ROM settings
+    if (match)
+    {
+        CoreSettingsSetValue(SettingsID::Core_CountPerOpDenomPot, match->countPerOpDenomPot);
     }
     // Game options come only with a lobby match's manifest, or with the replay
     // of one: never offline, on a Kaillera server or in a direct session.
@@ -1639,6 +1792,48 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
     // Then the game fixes: offline the ones this PC has on, in a lobby match
     // or its replay the ones that match was played with, else none.
     CoreApplyGameFixes(!netplay, gameOptionsSession);
+
+#if defined(NETPLAY) && defined(RMGK_HAVE_P2P_TRANSPORT)
+    // The match's inputs only mean something on the game they were recorded on.
+    if (match)
+    {
+        CoreRomSettings matchRom;
+        const std::vector<CoreAppliedGameFix> applied = CoreGetAppliedGameFixes();
+        std::string refusal;
+        if (!CoreGetCurrentRomSettings(matchRom) || CoreGetRecordableRomName(matchRom.MD5) != match->setup.goodName)
+        {
+            refusal = "The replay is of another game: " + match->setup.goodName;
+        }
+        else if (std::any_of(match->gameFixHashes.begin(), match->gameFixHashes.end(), [&](const auto& fix) {
+                     return std::none_of(applied.begin(), applied.end(), [&](const CoreAppliedGameFix& other) {
+                         return other.Id == fix.first && other.Hash == fix.second;
+                     });
+                 }))
+        {
+            refusal = "This ROM can't be patched the way the replay's was";
+        }
+        else
+        {
+            s_MatchStartSerial = matchSerial;
+            s_MatchStart = std::make_unique<rmgk::replay::smash64::MatchPlayback>(match->setup);
+            if (s_MatchStart->Failed())
+            {
+                refusal = s_MatchStart->Failure();
+                s_MatchStart.reset();
+            }
+        }
+        if (!refusal.empty())
+        {
+            CoreApplySessionControllers(std::nullopt);
+            CoreClearCheats();
+            CoreDetachPlugins();
+            CoreApplyPluginSettings();
+            CoreCloseRom();
+            CoreSetError(refusal);
+            return false;
+        }
+    }
+#endif
 
 #ifdef NETPLAY
 
@@ -1798,7 +1993,9 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
         // Set at every start, so a game never keeps the one before's.
         bool lobbyMatchPlayback = false;
 #ifdef RMGK_HAVE_P2P_TRANSPORT
-        lobbyMatchPlayback = address == "KAILLERA" && CoreIsKailleraPlaybackMode() &&
+        // A match from its .rmgr has ROM settings too, but .rmgr files don't say
+        // which interrupt timing was used, so it plays as when it's exported.
+        lobbyMatchPlayback = !match && address == "KAILLERA" && CoreIsKailleraPlaybackMode() &&
             (n02::playbackIsStream() || n02::playbackKnowsRomSettings());
 #endif
 #ifdef NETPLAY
@@ -1861,7 +2058,8 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
 #endif
             if (set_first_absent_port)
             {
-                set_first_absent_port(lobbyMatchPlayback ? CoreGetKailleraNumPlayers() : 0);
+                // (and a match from its .rmgr has only its own controllers in)
+                set_first_absent_port(lobbyMatchPlayback || match ? CoreGetKailleraNumPlayers() : 0);
             }
 
             typedef void (*set_rollback_match_timing_t)(int);
@@ -2011,6 +2209,9 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
 
     // a seek cut short by the end of emulation still restores normal output
     CoreStopPlaybackSeek();
+#if defined(NETPLAY) && defined(RMGK_HAVE_P2P_TRANSPORT)
+    finish_match_start(); // and so does a match's start
+#endif
     s_PlaybackSpeedRestore = -1;
 
     // a late joiner's replay restages its state each time it starts
@@ -2068,6 +2269,69 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
     }
 
     return m64p_ret == M64ERR_SUCCESS;
+}
+
+CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesystem::path n64ddrom,
+    std::string address, int port, int player)
+{
+    std::optional<CoreMatchPlayback> match;
+    unsigned int serial = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_MatchMutex);
+        match.swap(s_StagedMatch);
+        serial = s_StagedMatchSerial;
+        s_StagedMatchSerial = 0;
+        s_MatchError.clear();
+    }
+    // only ever for the playback it was staged with
+#if defined(NETPLAY) && defined(RMGK_HAVE_P2P_TRANSPORT)
+    if (address != "KAILLERA" || !CoreIsKailleraPlaybackMode() || n02::playbackSerial() != serial)
+    {
+        match.reset();
+    }
+#else
+    match.reset();
+#endif
+
+    const bool started = start_emulation(n64rom, n64ddrom, address, port, player, match, serial);
+
+    const bool failed = match && !started;
+    if (failed)
+    {
+        // for the Replays window to say, or to play the recording instead
+        std::lock_guard<std::mutex> lock(s_MatchMutex);
+        s_MatchError = CoreGetError();
+    }
+    // not a later start's
+    s_MatchStarting.compare_exchange_strong(serial, 0);
+    return started || failed;
+}
+
+CORE_EXPORT void CoreStageMatchPlayback(std::optional<CoreMatchPlayback> match)
+{
+    unsigned int serial = 0;
+#ifdef RMGK_HAVE_P2P_TRANSPORT
+    if (match)
+    {
+        serial = n02::playbackSerial();
+    }
+#endif
+    std::lock_guard<std::mutex> lock(s_MatchMutex);
+    s_StagedMatch = std::move(match);
+    s_StagedMatchSerial = serial;
+    s_MatchStarting = serial;
+    s_MatchError.clear();
+}
+
+CORE_EXPORT bool CoreIsMatchStarting(void)
+{
+    return s_MatchStarting.load() != 0;
+}
+
+CORE_EXPORT std::string CoreTakeMatchPlaybackError(void)
+{
+    std::lock_guard<std::mutex> lock(s_MatchMutex);
+    return std::exchange(s_MatchError, {});
 }
 
 CORE_EXPORT bool CoreStopEmulation(void)

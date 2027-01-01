@@ -19,6 +19,8 @@
 #include <QTemporaryDir>
 #include <memory>
 
+#include <RMG-Core/Replay/StagedMatch.hpp>
+
 #include <QDialog>
 #include <QHash>
 #include <QTimer>
@@ -100,6 +102,23 @@ private:
         bool labelPorts = false;
     };
 
+    // A match being played from its .rmgr (see ReplayMatches::ChoosePlaySource).
+    // Records are counted from the file's first, the countdown's.
+    struct MatchSource
+    {
+        QString path; // the .rmgr
+        // the session's recording, when the match has a position in it: what
+        // plays should the file not
+        QString recording;
+        int recordingStart = 0;
+        int recordingLength = 0;
+        CoreMatchPlayback playback;
+        std::string krec; // its inputs as a recording
+        QString rom;
+        int first = 0; // the first record shown, with the fighters entering
+        int end = 0;   // past the match's last
+    };
+
     // a bookmark in a recording's metadata
     struct Bookmark
     {
@@ -126,7 +145,25 @@ private:
     QString timelineRecordingPath() const;
     int selectedRecordingFrames() const;
     void refreshBookmarks();
-    void startPlayback(const QString& krecPath);
+    // path: a recording, or the file of m_matchSource
+    void startPlayback(const QString& path);
+    // plays the selected entry's recording from record `start`; length: of
+    // the match to stop after, -1 for the whole recording
+    void playRecording(const QString& krecPath, int start, int length);
+    void playMatchFile(const QTreeWidgetItem* item);
+    // false, saying why, when the match's file can't be played. Fills in the
+    // recording to fall back on either way.
+    bool loadMatch(const QTreeWidgetItem* item, MatchSource& source, QString& error);
+    // the file couldn't be played: the recording instead, or why not
+    void matchFailed(const QString& error);
+    // whether what's playing (or restarting) is a match's file
+    bool playingMatchFile() const;
+    bool isMatchStarting() const;
+    // the file Play would play the selected match from, empty when it wouldn't
+    QString selectedMatchFile() const;
+    QTreeWidgetItem* itemForMatch(const QString& path) const;
+    // the record the timeline starts at
+    int timelineBase() const;
     // restarting = stopping to replay from the start (a jump back)
     void stopPlayback(bool restarting);
     void finishSeek();
@@ -146,8 +183,12 @@ private:
     void populatePlaybackList();
     // finds a recording's ROM for its game's name, once per refresh
     void resolveRom(const QString& game);
-    // why a recording's match can't be played, empty when it can
-    static QString playProblem(const ReplayMatches::Match& match);
+    // the ROM a match file needs, empty when not listed; recordingGame: the
+    // session's recording's game, empty without one
+    QString matchRom(const std::string& game, const QString& recordingGame);
+    // what a match is played from, why it can't be and what Play Match says
+    void setPlaySource(QTreeWidgetItem* item, const ReplayMatches::Match& match, bool inRecording,
+                       const QString& rom);
     // looks for the listed recordings' match replays in the background
     void startMatchScan();
     // shows what the search has found so far
@@ -207,7 +248,11 @@ private:
     QHBoxLayout* m_bookmarkLayout = nullptr;
     QVector<Bookmark> m_bookmarks;         // of timelineRecordingPath()
     QString m_bookmarksPath;
-    QString m_activeRecordingPath;   // recording being played
+    // recording being played, or the match file
+    QString m_activeRecordingPath;
+    std::optional<MatchSource> m_matchSource; // the last match file played
+    QString m_playbackNote;                   // said while it plays
+    QHash<QString, QString> m_matchRoms;      // by game, once per refresh
     int m_seekTarget = -1;           // fast-forwarding to this record
     int m_seekFrom = 0;              // the record that jump started from
     int m_restartSeekTarget = -1;    // seek after restarting the playback

@@ -75,6 +75,7 @@ struct Match
     bool approximate = false; // never set now; the dialog still reads it
     bool aborted = false;
     int gameType = 0; // 1 time, 2 stock, 3 both
+    std::string game; // the ROM's name as the file gives it
     std::string stage;
     std::array<Port, 4> ports;
     Rating rating = Rating::Unknown;
@@ -87,6 +88,25 @@ struct Match
     // are certainly of it, as deleting the match should delete them too.
     std::vector<Copy> copies;
 };
+
+// What "Play Match" plays a match from.
+enum class PlaySource
+{
+    None,
+    Recording, // the session's .krec, from the match's position
+    ReplayFile // the match's .rmgr alone
+};
+
+struct PlayChoice
+{
+    PlaySource source = PlaySource::None;
+    bool fallback = false;  // the recording can be played should the file fail
+    bool mayDiffer = false; // worth a warning: the file isn't rated replayable
+};
+
+// inRecording: there is a recording, with the match's position in it. romFound:
+// the ROM the file needs is at hand.
+PlayChoice ChoosePlaySource(Match::Rating rating, bool inRecording, bool romFound);
 
 // Whether a recording is one of Project64k's, which this emulator doesn't
 // play, going by the client its header names: where a .krec has it, or where

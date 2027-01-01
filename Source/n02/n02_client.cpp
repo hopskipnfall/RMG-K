@@ -1162,8 +1162,12 @@ static bool player_RecordingEnabled() {
     return false;
 }
 
+// see n02::playbackSerial
+static std::atomic<unsigned int> playback_serial{0};
+
+static bool player_start(std::vector<char> bytes);
+
 static bool player_play(const char* fn) {
-    std::lock_guard<std::recursive_mutex> lock(playbackMutex);
     if (fn == nullptr)
         return false;
 
@@ -1180,11 +1184,22 @@ static bool player_play(const char* fn) {
         return false;
     }
 
+    std::vector<char> bytes((size_t)len);
+    file.read(bytes.data(), len);
+    file.close();
+    return player_start(std::move(bytes));
+}
+
+// Starts playing a whole recording.
+static bool player_start(std::vector<char> bytes) {
+    std::lock_guard<std::recursive_mutex> lock(playbackMutex);
+    if (bytes.size() < 272)
+        return false;
+
+    ++playback_serial;
     PlayBackBufferC& pb = PlayBackBuffer;
     pb.reset_all();
-    pb.data.resize((size_t)len);
-    file.read(pb.data.data(), len);
-    file.close();
+    pb.data = std::move(bytes);
 
     if (!parsePlaybackHeader()) {
         pb.reset_all();
@@ -1273,6 +1288,7 @@ static bool player_seekToFrame(int frameIdx) {
 // Live spectate: begin a stream fed incrementally by player_appendStream().
 static bool player_beginStream() {
     std::lock_guard<std::recursive_mutex> lock(playbackMutex);
+    ++playback_serial;
     PlayBackBufferC& pb = PlayBackBuffer;
     pb.reset_all();
     pb.streaming = true;
@@ -1829,6 +1845,14 @@ UICallbacks& getUICallbacks() {
 
 bool playbackLoad(const char* filename) {
     return player_play(filename);
+}
+
+bool playbackLoadMemory(const std::string& bytes) {
+    return player_start(std::vector<char>(bytes.begin(), bytes.end()));
+}
+
+unsigned int playbackSerial() {
+    return playback_serial.load();
 }
 
 bool playbackBeginStream() {

@@ -499,6 +499,33 @@ void TestProject64kRecording()
 
 } // namespace
 
+static void TestPlaySource()
+{
+    using Rating = Match::Rating;
+    // replayable: the file, with or without a recording, which is the fallback
+    PlayChoice choice = ChoosePlaySource(Rating::Replayable, true, true);
+    CHECK(choice.source == PlaySource::ReplayFile && choice.fallback && !choice.mayDiffer);
+    choice = ChoosePlaySource(Rating::Replayable, false, true);
+    CHECK(choice.source == PlaySource::ReplayFile && !choice.fallback && !choice.mayDiffer);
+    // other ratings: the recording while it has the match
+    for (const Rating rating : {Rating::Unknown, Rating::Unsupported})
+    {
+        for (const bool rom : {false, true})
+        {
+            choice = ChoosePlaySource(rating, true, rom);
+            CHECK(choice.source == PlaySource::Recording && !choice.fallback && !choice.mayDiffer);
+        }
+    }
+    // without one, an unknown match plays from its file with a warning
+    choice = ChoosePlaySource(Rating::Unknown, false, true);
+    CHECK(choice.source == PlaySource::ReplayFile && !choice.fallback && choice.mayDiffer);
+    CHECK(ChoosePlaySource(Rating::Unsupported, false, true).source == PlaySource::None);
+    // without the ROM its file needs
+    CHECK(ChoosePlaySource(Rating::Replayable, true, false).source == PlaySource::Recording);
+    CHECK(ChoosePlaySource(Rating::Replayable, false, false).source == PlaySource::None);
+    CHECK(ChoosePlaySource(Rating::Unknown, false, false).source == PlaySource::None);
+}
+
 int main()
 {
     TestTwoPlayers();
@@ -519,6 +546,7 @@ int main()
     TestPlacedBySessionFolder();
     TestUnlocatedOrderAndCopies();
     TestProject64kRecording();
+    TestPlaySource();
     if (g_Failures != 0)
     {
         std::fprintf(stderr, "test_replay_matches: %d check(s) failed\n", g_Failures);

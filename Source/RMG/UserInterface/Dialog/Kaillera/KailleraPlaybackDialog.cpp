@@ -8,12 +8,16 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 #include "KailleraPlaybackDialog.hpp"
+#include "MatchKrec.hpp"
 #include "PlaybackList.hpp"
 #include "PlaybackTimeline.hpp"
 #include "ReplayBuildQueue.hpp"
 #include "UserInterface/MainWindow.hpp"
 #include "Utilities/KailleraExport/FfmpegEncoder.hpp"
 #include "Utilities/KailleraExport/KrecParser.hpp"
+#ifdef RMGK_HAVE_REPLAY_MATCHES
+#include "Utilities/KailleraExport/RmgrPlaybackFile.hpp"
+#endif
 
 #ifdef NETPLAY
 
@@ -27,6 +31,9 @@
 #include <RMG-Core/Error.hpp>
 #include <RMG-Core/Cheats.hpp>
 #include <RMG-Core/GameOptions.hpp>
+#include <RMG-Core/GameFixes.hpp>
+#include <RMG-Core/NetplaySave.hpp>
+#include <RMG-Core/RomSettings.hpp>
 #include <RMG-Core/SpeedFactor.hpp>
 
 #include "n02_client.h"
@@ -112,6 +119,11 @@ static constexpr const char* kManagedFfmpegUrl =
     "https://github.com/GyanD/codexffmpeg/releases/download/8.1/ffmpeg-8.1-essentials_build.7z";
 static constexpr const char* kManagedFfmpegSha256 =
     "9b299a21fc1ca36ac22e4911f8958404c228e4059583c4651743122a8d0a7e56";
+
+static bool isMatchFile(const QString& path)
+{
+    return path.endsWith(QLatin1String(".rmgr"), Qt::CaseInsensitive);
+}
 
 static QString getKailleraRecordsDirectory()
 {
@@ -694,7 +706,8 @@ void KailleraPlaybackDialog::setupUI()
 
     // The selected or playing recording's timeline: click or drag to jump
     m_timeline = new PlaybackTimeline(playerCard);
-    connect(m_timeline, &PlaybackTimeline::seekRequested, this, &KailleraPlaybackDialog::seekTo);
+    connect(m_timeline, &PlaybackTimeline::seekRequested, this,
+            [this](int record) { seekTo(timelineBase() + record); });
     connect(m_timeline, &PlaybackTimeline::dragPreview, this, [this](int record) {
         m_frameLabel->setText(tr("Jump to %1").arg(PlaybackTimeText(record)));
     });
@@ -834,6 +847,50 @@ QTreeWidgetItem* KailleraPlaybackDialog::itemForRecording(const QString& krecPat
     return nullptr;
 }
 
+QTreeWidgetItem* KailleraPlaybackDialog::itemForMatch(const QString& path) const
+{
+    for (int row = 0; m_playbackList != nullptr && row < m_playbackList->topLevelItemCount(); row++)
+    {
+        QTreeWidgetItem* session = m_playbackList->topLevelItem(row);
+        for (int i = 0; i < session->childCount(); i++)
+        {
+            if (session->child(i)->data(0, kPathRole).toString() == path)
+            {
+                return session->child(i);
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool KailleraPlaybackDialog::playingMatchFile() const
+{
+    return m_matchSource && m_activeRecordingPath == m_matchSource->path &&
+           (m_playbackWasActive || n02::isPlaybackActive() || m_restartSeekTarget >= 0);
+}
+
+bool KailleraPlaybackDialog::isMatchStarting() const
+{
+    return playingMatchFile() && (m_restartSeekTarget >= 0 || CoreIsMatchStarting());
+}
+
+int KailleraPlaybackDialog::timelineBase() const
+{
+    return playingMatchFile() ? m_matchSource->first : 0;
+}
+
+QString KailleraPlaybackDialog::selectedMatchFile() const
+{
+    const QTreeWidgetItem* item = selectedPlaybackItem(m_playbackList);
+    if (item == nullptr || item->data(ColumnDate, kEntryRole).toInt() <= 0 ||
+        item->data(0, kUnreadableRole).toBool() || !item->data(0, kPlayProblemRole).toString().isEmpty() ||
+        item->data(0, kPlaySourceRole).toInt() != int(ReplayMatches::PlaySource::ReplayFile))
+    {
+        return {};
+    }
+    return item->data(0, kPathRole).toString();
+}
+
 // The match being played, or with nothing playing the one selected.
 const QTreeWidgetItem* KailleraPlaybackDialog::shownMatch() const
 {
@@ -848,6 +905,10 @@ const QTreeWidgetItem* KailleraPlaybackDialog::shownMatch() const
         return item != nullptr && item->data(ColumnDate, kEntryRole).toInt() > 0 ? item : nullptr;
     }
 
+    if (playingMatchFile())
+    {
+        return itemForMatch(m_activeRecordingPath);
+    }
     const QTreeWidgetItem* recording = itemForRecording(m_activeRecordingPath);
     if (recording == nullptr)
     {
@@ -892,6 +953,7 @@ void KailleraPlaybackDialog::updateNowShowing()
     auto* entry = selectedPlaybackItem(m_playbackList);
     const auto* session = recordingRow(entry);
     const bool unreadable = path.isEmpty() && entry && entry->data(0, kUnreadableRole).toBool();
+    // a session with no recording, or one of its matches that can't be played
     const bool loose = unreadable || (path.isEmpty() && session && session->data(0, kLooseRole).toBool());
     m_timeline->setVisible(!loose);
     m_speedLabel->setVisible(!loose);
@@ -910,15 +972,8 @@ void KailleraPlaybackDialog::updateNowShowing()
         }
         else if (entry->parent())
         {
-            using Rating = ReplayMatches::Match::Rating;
-            const auto rating = Rating(entry->data(0, kRatingRole).toInt());
             m_titleLabel->setText(tr("%1 · %2").arg(entry->text(ColumnDate), entry->text(ColumnPlayers)));
-            if (rating == Rating::Unknown)
-                m_subtitleLabel->setText(tr("RMG-K can’t play match files without the session recording yet. This kind of match is untested."));
-            else if (rating == Rating::Unsupported)
-                m_subtitleLabel->setText(reason.isEmpty() ? tr("Unsupported match.") : reason);
-            else
-                m_subtitleLabel->setText(tr("RMG-K can’t play match files without the session recording yet."));
+            m_subtitleLabel->setText(reason);
         }
         else
         {
@@ -945,6 +1000,10 @@ void KailleraPlaybackDialog::updateNowShowing()
     // the players, and the game under them; a recording that's left the list
     // (deleted while it plays) by its file's name
     const QTreeWidgetItem* item = itemForRecording(path);
+    if (item == nullptr && isMatchFile(path))
+    {
+        item = recordingRow(itemForMatch(path));
+    }
     const QString players = item != nullptr ? item->text(ColumnPlayers) : QString();
     const QString game = item != nullptr ? item->text(ColumnGame) : QString();
     m_gameBadge->setVisible(!game.isEmpty());
@@ -966,6 +1025,8 @@ void KailleraPlaybackDialog::updateNowShowing()
         m_subtitleLabel->setText(match->data(0, kReasonRole).toString());
     if (!match && item && !item->data(0, kBuildReasonRole).toString().isEmpty())
         m_subtitleLabel->setText(item->data(0, kBuildReasonRole).toString());
+    if (!m_playbackNote.isEmpty() && (m_playbackWasActive || m_restartSeekTarget >= 0))
+        m_subtitleLabel->setText(m_playbackNote);
     m_shownMatchKey = matchKey(match);
     m_subtitleLabel->setRole(LobbyTheme::Role::Muted);
 }
@@ -996,17 +1057,23 @@ void KailleraPlaybackDialog::updateListState()
     m_btnShowFile->setToolTip(hasFile ? plainToolTip(entry->data(0, kPathRole).toString()) : QString());
     m_btnPlay->setText(match ? tr("Play Match") : tr("Play Entire Session"));
     const bool recorded = entry && !loose && !entry->data(0, kUnreadableRole).toBool();
-    const QString problem = recorded ? entry->data(0, kPlayProblemRole).toString() : QString();
+    const bool readable = entry && !entry->data(0, kUnreadableRole).toBool();
+    const QString problem = readable ? entry->data(0, kPlayProblemRole).toString() : QString();
     // a match is exported from the recording, so it needs its position there
     const bool unplaced = recorded && entry->parent() && !entry->data(0, kStartRole).isValid();
-    m_btnPlay->setEnabled(recorded && problem.isEmpty());
-    m_btnPlay->setToolTip(loose ? tr("This version requires a session recording (.krec) for playback.") : problem);
+    // a match may play from its own file, without a recording
+    const bool playable = readable && (recorded || (loose && entry->parent()));
+    m_btnPlay->setEnabled(playable && problem.isEmpty());
+    m_btnPlay->setToolTip(loose && !playable ? tr("This version requires a session recording (.krec) for playback.")
+        : !problem.isEmpty() || !entry ? problem : entry->data(0, kPlayTipRole).toString());
     m_btnExport->setEnabled(recorded && !unplaced && !m_exportProcess);
     m_btnExport->setToolTip(unplaced ? tr("This match couldn't be found in the recording.") : QString());
 
     const QString path = session ? session->data(0, kPathRole).toString() : QString();
     const auto state = m_replayExports->status(path).state;
+    const auto* playedMatch = playingMatchFile() ? itemForMatch(m_activeRecordingPath) : nullptr;
     const bool busy = (!path.isEmpty() && path == m_activeRecordingPath) || m_exportProcess ||
+        (playedMatch && playedMatch->parent() == session) ||
         state == ReplayBuildQueue::Waiting || state == ReplayBuildQueue::Building;
     m_btnPBDelete->setText(match ? tr("Delete Match…") : tr("Delete Session…"));
     m_btnPBDelete->setEnabled(entry && !busy && !m_scanPending);
@@ -1047,6 +1114,13 @@ void KailleraPlaybackDialog::onPlaybackTimer()
 
     takeMatchResults();
 
+    const std::string matchError = CoreTakeMatchPlaybackError();
+    if (!matchError.empty() && playingMatchFile())
+    {
+        matchFailed(QString::fromStdString(matchError));
+        return;
+    }
+
     // A jump back replays from the start once the old session is gone.
     if (m_restartSeekTarget >= 0 && !m_playbackWasActive && !n02::isPlaybackActive() &&
         !emulationAlive())
@@ -1067,10 +1141,12 @@ void KailleraPlaybackDialog::onPlaybackTimer()
     }
 
     const bool running = n02::isPlaybackActive() && emulationAlive();
+    // a match's file gets to the match first; jumps and pauses wait for that
+    const bool starting = isMatchStarting();
 
     // the speed picked here, on each emulation (the core puts its own back
     // when a playback stops); later changes from the main window are kept
-    if (running && !m_speedApplied)
+    if (running && !starting && !m_speedApplied)
     {
         m_speedApplied = true;
         if (CoreGetSpeedFactor() != m_speed)
@@ -1078,7 +1154,7 @@ void KailleraPlaybackDialog::onPlaybackTimer()
             CoreSetSpeedFactor(m_speed);
         }
     }
-    else if (running && CoreGetSpeedFactor() != m_speed)
+    else if (running && !starting && CoreGetSpeedFactor() != m_speed)
     {
         m_speed = CoreGetSpeedFactor();
         syncSpeedCombo();
@@ -1086,7 +1162,7 @@ void KailleraPlaybackDialog::onPlaybackTimer()
 
     // Seeking: the core fast-forwards to the target record and stops there; a
     // seek it no longer runs either arrived or can't start
-    if (m_seekTarget >= 0 && running && !CoreIsPlaybackSeeking() &&
+    if (m_seekTarget >= 0 && running && !starting && !CoreIsPlaybackSeeking() &&
         !CoreStartPlaybackSeek(m_seekTarget, m_seekPause))
     {
         if (m_seekPause && !CoreIsEmulationPaused())
@@ -1117,14 +1193,20 @@ void KailleraPlaybackDialog::onPlaybackTimer()
     }
 
     // Update frame counter display
+    const int base = timelineBase();
     if (m_frameLabel && m_timeline != nullptr && m_timeline->isDragging())
     {
         // showing where the drag would jump
     }
+    else if (starting && m_frameLabel)
+    {
+        m_frameLabel->setText(tr("Starting the match..."));
+    }
     else if (n02::isPlaybackActive() && m_frameLabel)
     {
-        const int cur = n02::playbackGetCurrentFrame();
-        const int total = n02::playbackGetTotalFrames();
+        // a match file's times count from where it's shown from
+        const int cur = std::max(0, n02::playbackGetCurrentFrame() - base);
+        const int total = playingMatchFile() ? m_matchSource->end - base : n02::playbackGetTotalFrames();
         // time first, the frames it comes from in parentheses
         QString text = tr("%1 / %2  (frame %3 / %4)").arg(PlaybackTimeText(cur), PlaybackTimeText(total))
             .arg(QLocale().toString(cur), QLocale().toString(total));
@@ -1132,13 +1214,13 @@ void KailleraPlaybackDialog::onPlaybackTimer()
         {
             const int span = m_seekTarget - m_seekFrom;
             text += tr("  —  jumping (%1%)").arg(
-                span > 0 ? std::clamp((cur - m_seekFrom) * 100 / span, 0, 100) : 100);
+                span > 0 ? std::clamp((cur + base - m_seekFrom) * 100 / span, 0, 100) : 100);
         }
         m_frameLabel->setText(text);
     }
     else if (m_frameLabel && m_restartSeekTarget >= 0)
     {
-        m_frameLabel->setText(tr("Jumping to %1...").arg(PlaybackTimeText(m_restartSeekTarget)));
+        m_frameLabel->setText(tr("Jumping to %1...").arg(PlaybackTimeText(m_restartSeekTarget - base)));
     }
     else if (m_frameLabel)
     {
@@ -1161,6 +1243,8 @@ void KailleraPlaybackDialog::onPlaybackTimer()
         m_isPaused = false;
         m_matchStop = -1;
         m_activeRecordingPath.clear();
+        m_playbackNote.clear();
+        CoreStageMatchPlayback(std::nullopt);
         CoreMarkKailleraGameInactive();
         CoreStopEmulation();
         updatePlaybackControls();
@@ -1182,21 +1266,28 @@ void KailleraPlaybackDialog::updatePlaybackControls()
     if (m_btnPause != nullptr)
     {
         m_btnPause->setVisible(playbackSessionOpen);
-        m_btnPause->setText(m_isPaused ? tr("Play") : tr("Pause"));
+        // including a pause asked for while the match was starting
+        const bool paused = m_isPaused || (m_seekPause && isMatchStarting());
+        m_btnPause->setText(paused ? tr("Play") : tr("Pause"));
         if (auto* lobbyButton = qobject_cast<LobbyButton*>(m_btnPause))
         {
-            lobbyButton->setIconName(m_isPaused ? QStringLiteral("header-play") : QStringLiteral("header-pause"));
+            lobbyButton->setIconName(paused ? QStringLiteral("header-play") : QStringLiteral("header-pause"));
             // paused, going on is the thing to do: Play's own look
-            lobbyButton->setKind(m_isPaused ? LobbyButton::Kind::Primary : LobbyButton::Kind::Secondary);
+            lobbyButton->setKind(paused ? LobbyButton::Kind::Primary : LobbyButton::Kind::Secondary);
         }
     }
 
-    for (QPushButton* button : {m_btnStepForward, m_btnBack, m_btnForward, m_btnStop, m_btnAddBookmark})
+    for (QPushButton* button : {m_btnStepForward, m_btnBack, m_btnForward, m_btnStop})
     {
         if (button != nullptr)
         {
             button->setVisible(playbackSessionOpen);
         }
+    }
+    // bookmarks are a recording's
+    if (m_btnAddBookmark != nullptr)
+    {
+        m_btnAddBookmark->setVisible(playbackSessionOpen && !playingMatchFile());
     }
 }
 
@@ -1209,6 +1300,7 @@ void KailleraPlaybackDialog::populatePlaybackList()
     m_matchStarts.clear();
     m_buildRoms.clear();
     m_recordableNames.clear();
+    m_matchRoms.clear();
     m_playbackList->setSortingEnabled(false);
     m_playbackList->clear();
 
@@ -1711,12 +1803,12 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         auto* item = new PlaybackItem();
         const int number = static_cast<int>(i) + 1;
         item->setData(ColumnDate, kEntryRole, number);
-        // one with no position in the recording has neither
+        // one with no position in the recording has no start there
         if (match.located)
         {
             item->setData(ColumnDate, kStartRole, static_cast<qint64>(match.start));
-            item->setData(ColumnDate, kLengthRole, static_cast<qint64>(match.length));
         }
+        item->setData(ColumnDate, kLengthRole, static_cast<qint64>(match.length));
         item->setText(ColumnDate, tr("Match %1").arg(number));
 
         // Keep a compact matchup for the transport and the full lineup for the list.
@@ -1767,8 +1859,9 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         item->setText(ColumnResult, outcome);
 
         using Match = ReplayMatches::Match;
+        const bool loose = recording->data(0, kLooseRole).toBool();
         QStringList reasons;
-        if (recording->data(0, kLooseRole).toBool())
+        if (loose)
         {
             item->setData(0, kRatingRole, int(match.rating));
             for (const auto& reason : match.ratingReasons)
@@ -1782,13 +1875,16 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
             reasons.prepend(match.desyncFrame < 0 ? tr("Playback may differ from the original game.")
                 : tr("Playback may differ from the original game from about %1.").arg(PlaybackTimeText(match.desyncFrame)));
         }
-        if (!recording->data(0, kLooseRole).toBool())
-        {
-            const QString problem = playProblem(match);
-            item->setData(0, kPlayProblemRole, problem);
-            if (!problem.isEmpty())
-                reasons.prepend(problem);
-        }
+        item->setData(0, kMatchGameRole, QString::fromStdString(match.game));
+        const QString recordingGame = loose ? QString() : recording->data(0, kRomNameRole).toString();
+        setPlaySource(item, match, !loose && match.located, matchRom(match.game, recordingGame));
+        const QString problem = item->data(0, kPlayProblemRole).toString();
+        if (!problem.isEmpty() && !reasons.contains(problem))
+            reasons.prepend(problem);
+        // a match played from its file though it isn't known to play back right
+        else if (problem.isEmpty() && match.desync != Match::Desync::Possible && match.rating != Match::Rating::Replayable &&
+                 item->data(0, kPlaySourceRole).toInt() == int(ReplayMatches::PlaySource::ReplayFile))
+            reasons.prepend(tr("Playback may differ from the original game."));
         item->setData(0, kReasonRole, reasons.join(QLatin1Char(' ')));
         item->setText(ColumnDuration, playbackDurationText(match.length));
         item->setText(ColumnSize, playbackSizeText(static_cast<qint64>(match.size)));
@@ -1804,9 +1900,67 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
     }
 }
 
-QString KailleraPlaybackDialog::playProblem(const ReplayMatches::Match& match)
+QString KailleraPlaybackDialog::matchRom(const std::string& game, const QString& recordingGame)
 {
-    return match.located ? QString() : tr("This match couldn't be found in the recording.");
+    const QString name = QString::fromStdString(game);
+    const QString key = name + QLatin1Char('\n') + recordingGame;
+    if (const auto found = m_matchRoms.constFind(key); found != m_matchRoms.constEnd())
+    {
+        return *found;
+    }
+    auto* main = qobject_cast<UserInterface::MainWindow*>(parentWidget());
+    QString rom;
+    if (main != nullptr && !game.empty())
+    {
+        // the recording's ROM when that's the match's game, else any that is
+        rom = recordingGame.isEmpty() ? QString() : main->ResolveKailleraRomByName(recordingGame);
+        CoreRomSettings settings;
+        if (rom.isEmpty() ||
+            !CoreGetCachedRomHeaderAndSettings(std::filesystem::path(rom.toStdU16String()), nullptr, nullptr, nullptr,
+                                               &settings) ||
+            CoreGetRecordableRomName(settings.MD5) != game)
+        {
+            rom = main->FindRomByRecordableName(game);
+        }
+    }
+    m_matchRoms.insert(key, rom);
+    return rom;
+}
+
+void KailleraPlaybackDialog::setPlaySource(QTreeWidgetItem* item, const ReplayMatches::Match& match,
+                                           bool inRecording, const QString& rom)
+{
+    const ReplayMatches::PlayChoice choice =
+        ReplayMatches::ChoosePlaySource(match.rating, inRecording, !rom.isEmpty());
+    QString problem, tip;
+    if (choice.source == ReplayMatches::PlaySource::Recording)
+    {
+        tip = tr("Plays from the session recording.");
+    }
+    else if (choice.source == ReplayMatches::PlaySource::ReplayFile)
+    {
+        tip = tr("Plays from the match file.");
+        if (choice.mayDiffer)
+        {
+            tip += QLatin1Char(' ') + tr("Playback may differ from the original game.");
+        }
+    }
+    else if (match.rating == ReplayMatches::Match::Rating::Unsupported)
+    {
+        QStringList reasons;
+        for (const auto& reason : match.ratingReasons)
+        {
+            reasons << QString::fromStdString(reason);
+        }
+        problem = reasons.isEmpty() ? tr("Unsupported match.") : reasons.join(QLatin1Char(' '));
+    }
+    else
+    {
+        problem = tr("ROM needed: %1").arg(QString::fromStdString(match.game));
+    }
+    item->setData(0, kPlaySourceRole, int(choice.source));
+    item->setData(0, kPlayProblemRole, problem);
+    item->setData(0, kPlayTipRole, tip);
 }
 
 QList<qint64> KailleraPlaybackDialog::matchStarts(const QString& krecPath) const
@@ -2553,6 +2707,17 @@ void KailleraPlaybackDialog::onPlaybackPlay()
     // the game is still starting: it can't be stopped cleanly yet
     if (playing && !restarting && !emulationAlive()) return;
 
+    const QTreeWidgetItem* item = selectedPlaybackItem(m_playbackList);
+    if (item == nullptr || item->data(0, kUnreadableRole).toBool() ||
+        !item->data(0, kPlayProblemRole).toString().isEmpty())
+        return;
+    const bool match = item->data(ColumnDate, kEntryRole).toInt() > 0;
+    if (match && item->data(0, kPlaySourceRole).toInt() == int(ReplayMatches::PlaySource::ReplayFile))
+    {
+        playMatchFile(item);
+        return;
+    }
+
     const QString filename = getSelectedRecordingPath();
     if (filename.isEmpty()) return;
     if (!QFileInfo(filename).isFile())
@@ -2560,14 +2725,17 @@ void KailleraPlaybackDialog::onPlaybackPlay()
         QMessageBox::warning(this, tr("Play"), tr("The recording is missing. Refresh the list and try again."));
         return;
     }
-
     // a match's entry: its recording, from where the match starts
-    const QTreeWidgetItem* item = selectedPlaybackItem(m_playbackList);
-    if (!item->data(0, kPlayProblemRole).toString().isEmpty())
-        return;
-    const bool match = item->data(ColumnDate, kEntryRole).toInt() > 0;
-    const int start = match ? item->data(ColumnDate, kStartRole).toInt() : 0;
-    const int length = match ? item->data(ColumnDate, kLengthRole).toInt() : 0;
+    m_playbackNote.clear();
+    playRecording(filename, match ? item->data(ColumnDate, kStartRole).toInt() : 0,
+                  match ? item->data(ColumnDate, kLengthRole).toInt() : -1);
+}
+
+void KailleraPlaybackDialog::playRecording(const QString& filename, int start, int length)
+{
+    const bool restarting = m_restartSeekTarget >= 0;
+    const bool playing = m_playbackWasActive || n02::isPlaybackActive();
+    const bool match = length >= 0;
 
     if (playing && !restarting && filename == m_activeRecordingPath)
     {
@@ -2613,16 +2781,154 @@ void KailleraPlaybackDialog::onPlaybackPlay()
     }
 }
 
-void KailleraPlaybackDialog::startPlayback(const QString& krecPath)
+bool KailleraPlaybackDialog::loadMatch(const QTreeWidgetItem* item, MatchSource& source, QString& error)
 {
-    QByteArray pathBytes = krecPath.toUtf8();
+    source.path = item->data(0, kPathRole).toString();
+    const QTreeWidgetItem* session = item->parent();
+    if (session != nullptr && !session->data(0, kLooseRole).toBool() && item->data(ColumnDate, kStartRole).isValid() &&
+        QFileInfo(session->data(0, kPathRole).toString()).isFile())
+    {
+        source.recording = session->data(0, kPathRole).toString();
+        source.recordingStart = item->data(ColumnDate, kStartRole).toInt();
+        source.recordingLength = item->data(ColumnDate, kLengthRole).toInt();
+    }
+    const QString game = item->data(0, kMatchGameRole).toString();
+    source.rom = matchRom(game.toStdString(),
+                          source.recording.isEmpty() ? QString() : session->data(0, kRomNameRole).toString());
+    if (source.rom.isEmpty() || !QFileInfo(source.rom).isFile())
+    {
+        error = tr("ROM needed: %1").arg(game);
+        return false;
+    }
+
+#ifdef RMGK_HAVE_REPLAY_MATCHES
+    KailleraExport::RmgrPlaybackFile file;
+    std::string message;
+    if (!KailleraExport::ReadRmgrPlaybackFile(std::filesystem::path(source.path.toStdU16String()), file, message))
+    {
+        error = QString::fromStdString(message);
+        return false;
+    }
+
+    MatchKrec::Setup krec;
+    krec.game = file.setup.goodName;
+    krec.names = file.playerNames;
+    krec.players = file.controllers;
+    krec.romSettings = CoreSerializeNetplayRomSettings(file.romSettings);
+    if ((!file.saveData.IsEmpty() && !CoreSerializeNetplaySaveData(file.saveData, krec.saveData)) ||
+        (!file.cheats.empty() && !CoreSerializeNetplayCheats(file.cheats, krec.cheats)) ||
+        (!file.gameOptions.IsEmpty() && !CoreSerializeNetplayGameOptions(file.gameOptions, krec.gameOptions)))
+    {
+        error = tr("The replay's settings can't be used.");
+        return false;
+    }
+    if (file.gameFixes != 0)
+    {
+        krec.gameFixes = CoreSerializeNetplayGameFixes(file.gameFixes);
+    }
+    source.first = static_cast<int>(file.setup.anchorRecord) + 1;
+    source.end = static_cast<int>(file.setup.tape.size());
+    // The tail is past where the window stops the match. A match that was cut
+    // off ends where its inputs do; with one player only, its last record needs
+    // another behind it to get past the reader's end-of-file margin.
+    source.krec = MatchKrec::Build(krec, file.setup.tape,
+        !file.aborted ? kMatchTailRecords + 1 : file.controllers < 2 ? 1 : 0);
+    source.playback.countPerOpDenomPot = file.countPerOpDenomPot;
+    source.playback.gameFixHashes = file.gameFixHashes;
+    source.playback.setup = std::move(file.setup);
+    return true;
+#else
+    error = tr("This build can't play match files.");
+    return false;
+#endif
+}
+
+void KailleraPlaybackDialog::playMatchFile(const QTreeWidgetItem* item)
+{
+    MatchSource source;
+    QString error;
+    m_playbackNote.clear();
+    if (!loadMatch(item, source, error))
+    {
+        if (source.recording.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Play"), tr("Couldn't play this match: %1").arg(error));
+            return;
+        }
+        m_playbackNote = tr("The match file couldn't be played, so this is the session recording.");
+        playRecording(source.recording, source.recordingStart, source.recordingLength);
+        updateNowShowing();
+        return;
+    }
+
+    const bool restarting = m_restartSeekTarget >= 0;
+    const bool playing = m_playbackWasActive || n02::isPlaybackActive();
+    const QString path = source.path;
+    const int first = source.first;
+    const int end = source.end;
+    if (playing && !restarting)
+    {
+        stopPlayback(true);
+    }
+    finishSeek();
+    m_matchSource = std::move(source);
+    m_seekTarget = -1;
+    m_seekPause = false;
+    m_seekFrom = first;
+    m_matchStop = -1;
+    if (playing || restarting)
+    {
+        // onPlaybackTimer starts it once the old game is gone
+        m_activeRecordingPath = path;
+        m_restartSeekTarget = first;
+        updatePlaybackControls();
+        refreshBookmarks();
+    }
+    else
+    {
+        startPlayback(path);
+        if (!m_playbackWasActive) return;
+    }
+    m_matchStart = first;
+    m_matchStop = end + kMatchTailRecords;
+}
+
+void KailleraPlaybackDialog::matchFailed(const QString& error)
+{
+    const MatchSource source = *m_matchSource;
+    stopPlayback(false);
+    if (source.recording.isEmpty())
+    {
+        QMessageBox::warning(this, tr("Play"), tr("Couldn't play this match: %1").arg(error));
+        return;
+    }
+    // onPlaybackTimer starts it once the failed game is gone
+    m_activeRecordingPath = source.recording;
+    m_restartSeekTarget = source.recordingStart;
+    m_seekFrom = 0;
+    m_matchStart = source.recordingStart;
+    m_matchStop = source.recordingStart + source.recordingLength + kMatchTailRecords;
+    m_playbackNote = tr("The match file couldn't be played, so this is the session recording.");
+    updatePlaybackControls();
+    refreshBookmarks();
+}
+
+void KailleraPlaybackDialog::startPlayback(const QString& path)
+{
+    const bool matchFile = m_matchSource && path == m_matchSource->path;
 
     // Ensure playback mode is active
     n02::activateMode(2);
 
-    if (n02::playbackLoad(pathBytes.constData()))
+    if (matchFile ? n02::playbackLoadMemory(m_matchSource->krec) : n02::playbackLoad(path.toUtf8().constData()))
     {
-        m_activeRecordingPath = krecPath;
+        // for the start this load brings about
+        CoreStageMatchPlayback(matchFile ? std::optional(m_matchSource->playback) : std::nullopt);
+        if (auto* main = qobject_cast<UserInterface::MainWindow*>(parentWidget()))
+        {
+            main->SetPlaybackRomFile(matchFile ? m_matchSource->rom : QString());
+        }
+        m_activeRecordingPath = path;
         m_playbackWasActive = true;
         m_isPaused = false;
         m_speedApplied = false;
@@ -2632,7 +2938,7 @@ void KailleraPlaybackDialog::startPlayback(const QString& krecPath)
     }
     else
     {
-        QMessageBox::warning(this, tr("Replays"), tr("Failed to load recording: %1").arg(QFileInfo(krecPath).fileName()));
+        QMessageBox::warning(this, tr("Replays"), tr("Failed to load recording: %1").arg(QFileInfo(path).fileName()));
     }
 }
 
@@ -2646,6 +2952,7 @@ void KailleraPlaybackDialog::stopPlayback(bool restarting)
 {
     finishSeek();
     m_restartSeekTarget = -1;
+    CoreStageMatchPlayback(std::nullopt);
 
     // Resume first if paused, so emulation can shut down cleanly
     if (m_isPaused)
@@ -2666,6 +2973,7 @@ void KailleraPlaybackDialog::stopPlayback(bool restarting)
     {
         m_matchStop = -1;
         m_activeRecordingPath.clear();
+        m_playbackNote.clear();
         refreshBookmarks();
     }
     updatePlaybackControls();
@@ -2674,8 +2982,13 @@ void KailleraPlaybackDialog::stopPlayback(bool restarting)
 void KailleraPlaybackDialog::seekTo(int record)
 {
     int target = std::max(0, record);
+    if (playingMatchFile())
+    {
+        // a match file holds this match only, from where it's shown from
+        target = std::clamp(target, m_matchSource->first, std::max(m_matchSource->first, m_matchSource->end - 1));
+    }
     // a jump out of the match being played: it goes on past its end
-    if (m_matchStop >= 0 && (target < m_matchStart || target > m_matchStop))
+    else if (m_matchStop >= 0 && (target < m_matchStart || target > m_matchStop))
     {
         m_matchStop = -1;
     }
@@ -2695,7 +3008,18 @@ void KailleraPlaybackDialog::seekTo(int record)
             m_seekTarget = target; // still starting up
             return;
         }
-        // not playing yet: start the selected recording, then seek
+        // not playing yet: start the selected match file, whose timeline
+        // starts at its first record shown
+        if (!selectedMatchFile().isEmpty())
+        {
+            onPlaybackPlay();
+            if (playingMatchFile() && target > 0)
+            {
+                m_seekTarget = std::min(m_matchSource->first + target, m_matchSource->end - 1);
+            }
+            return;
+        }
+        // or the selected recording, then seek
         const QString selected = getSelectedRecordingPath();
         if (selected.isEmpty()) return;
         m_seekTarget = -1;
@@ -2707,6 +3031,13 @@ void KailleraPlaybackDialog::seekTo(int record)
             m_seekFrom = 0;
             m_seekTarget = std::min(target, std::max(0, m_playbackTotal - 1));
         }
+        return;
+    }
+
+    // done once the match has started
+    if (isMatchStarting())
+    {
+        m_seekTarget = target;
         return;
     }
 
@@ -2886,7 +3217,7 @@ bool KailleraPlaybackDialog::editBookmarks(const QString& krecPath, const std::f
 
 void KailleraPlaybackDialog::onPlaybackAddBookmark()
 {
-    if (m_activeRecordingPath.isEmpty())
+    if (m_activeRecordingPath.isEmpty() || playingMatchFile())
     {
         return;
     }
@@ -3010,11 +3341,21 @@ void KailleraPlaybackDialog::deleteBookmark(const Bookmark& bookmark)
 QString KailleraPlaybackDialog::timelineRecordingPath() const
 {
     const bool playing = m_playbackWasActive || n02::isPlaybackActive() || m_restartSeekTarget >= 0;
-    return playing && !m_activeRecordingPath.isEmpty() ? m_activeRecordingPath : getSelectedRecordingPath();
+    if (playing && !m_activeRecordingPath.isEmpty())
+    {
+        return m_activeRecordingPath;
+    }
+    const QString match = selectedMatchFile();
+    return match.isEmpty() ? getSelectedRecordingPath() : match;
 }
 
 int KailleraPlaybackDialog::selectedRecordingFrames() const
 {
+    const QTreeWidgetItem* entry = selectedPlaybackItem(m_playbackList);
+    if (!selectedMatchFile().isEmpty())
+    {
+        return entry->data(ColumnDate, kLengthRole).toInt();
+    }
     const QTreeWidgetItem* item = recordingRow(selectedPlaybackItem(m_playbackList));
     return item != nullptr ? item->data(ColumnDuration, Qt::UserRole).toInt() : 0;
 }
@@ -3041,7 +3382,7 @@ void KailleraPlaybackDialog::refreshBookmarks()
     m_bookmarksPath = timelineRecordingPath();
     m_bookmarks.clear();
     QJsonObject metadata;
-    if (!m_bookmarksPath.isEmpty() && loadReplayMetadata(m_bookmarksPath, metadata))
+    if (!m_bookmarksPath.isEmpty() && !isMatchFile(m_bookmarksPath) && loadReplayMetadata(m_bookmarksPath, metadata))
     {
         const QJsonArray marks = metadata.value("bookmarks").toArray();
         for (int i = 0; i < marks.size(); i++)
@@ -3153,12 +3494,15 @@ void KailleraPlaybackDialog::updateTimeline()
 
     if (playing || restarting || m_playbackWasActive)
     {
-        m_timeline->setTotal(m_playbackTotal);
+        // a match file's covers its match only
+        const int base = timelineBase();
+        m_timeline->setTotal(playingMatchFile() ? m_matchSource->end - base : m_playbackTotal);
         if (!m_timeline->isDragging())
         {
-            m_timeline->setPosition(playing ? n02::playbackGetCurrentFrame() : 0);
+            m_timeline->setPosition(playing ? std::max(0, n02::playbackGetCurrentFrame() - base) : 0);
         }
-        m_timeline->setSeekTarget(restarting ? m_restartSeekTarget : m_seekTarget);
+        const int target = restarting ? m_restartSeekTarget : m_seekTarget;
+        m_timeline->setSeekTarget(target < 0 ? -1 : std::max(0, target - base));
     }
     else
     {
@@ -3172,8 +3516,10 @@ void KailleraPlaybackDialog::updateTimeline()
     }
 
     const QTreeWidgetItem* match = shownMatch();
-    const int start = match != nullptr ? match->data(ColumnDate, kStartRole).toInt() : 0;
-    m_timeline->setSpan(start, match != nullptr ? start + match->data(ColumnDate, kLengthRole).toInt() : 0);
+    // (a match file's timeline is all its match)
+    const bool span = match != nullptr && !playingMatchFile() && selectedMatchFile().isEmpty();
+    const int start = span ? match->data(ColumnDate, kStartRole).toInt() : 0;
+    m_timeline->setSpan(start, span ? start + match->data(ColumnDate, kLengthRole).toInt() : 0);
     if (matchKey(match) != m_shownMatchKey)
     {
         updateNowShowing();
@@ -3183,6 +3529,18 @@ void KailleraPlaybackDialog::updateTimeline()
 void KailleraPlaybackDialog::onPlaybackPause()
 {
     if (!n02::isPlaybackActive()) return;
+
+    // takes effect once the match has started
+    if (isMatchStarting() && !m_isPaused)
+    {
+        m_seekPause = !m_seekPause;
+        if (m_seekTarget < 0)
+        {
+            m_seekTarget = m_matchSource->first;
+        }
+        updatePlaybackControls();
+        return;
+    }
 
     if (!m_isPaused)
     {
@@ -3205,6 +3563,13 @@ void KailleraPlaybackDialog::onPlaybackPause()
 void KailleraPlaybackDialog::onPlaybackStepForward()
 {
     if (!n02::isPlaybackActive() || m_stepping) return;
+
+    // as pressing Pause does there
+    if (isMatchStarting() && !m_isPaused)
+    {
+        if (!m_seekPause) onPlaybackPause();
+        return;
+    }
 
     // Pause first if running
     if (!m_isPaused)

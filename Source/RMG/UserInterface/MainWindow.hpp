@@ -79,6 +79,10 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     static QString OpenRomStartDirectory(void);
 #ifdef NETPLAY
     QString ResolveKailleraRomByName(QString gameName);
+    // a listed ROM whose match replays carry this name, empty for none
+    QString FindRomByRecordableName(const std::string& name);
+    // the ROM the next recording playback starts, rather than one found by name
+    void SetPlaybackRomFile(const QString& file) { this->ui_PlaybackRomFile = file; }
     // Makes this a live replay viewer window (--stream-viewer): it plays the
     // one stream the main window sends down the named pipe, with a window
     // stripped to watching. Call before Init.
@@ -258,6 +262,7 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     bool    ui_SpectateCleanupPending = false;
     quint64 ui_SpectateMatchId = 0;
     QString ui_SpectateRomFile;      // the match's ROM, matched by MD5 (empty when unknown)
+    QString ui_PlaybackRomFile;      // see SetPlaybackRomFile
     int     ui_SpectateTimerId = 0;
     bool    ui_SpectateNamesShown = false; // OSD port labels set from krec header
 

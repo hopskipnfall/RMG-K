@@ -101,6 +101,7 @@ static ReplayMatches::Match toMatch(const ReplayFile& file, const QJsonObject& s
     match.length = link.value("length").toInteger();
     match.aborted = summary.value("aborted").toBool(true);
     match.gameType = summary.value("gameType").toInt();
+    match.game = summary.value("goodName").toString().toStdString();
     match.stage = summary.value("stage").toString().toStdString();
     const QString rating = summary.value("replayability").toString();
     match.rating = rating == QLatin1String("replayable") ? ReplayMatches::Match::Rating::Replayable

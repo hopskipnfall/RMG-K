@@ -19,6 +19,20 @@
 namespace ReplayMatches
 {
 
+PlayChoice ChoosePlaySource(Match::Rating rating, bool inRecording, bool romFound)
+{
+    const bool replayable = rating == Match::Rating::Replayable;
+    if (inRecording && (!replayable || !romFound))
+    {
+        return {PlaySource::Recording};
+    }
+    if (rating == Match::Rating::Unsupported || !romFound)
+    {
+        return {};
+    }
+    return {PlaySource::ReplayFile, inRecording, !replayable};
+}
+
 bool IsInTimeSpan(std::uint64_t recordedAtMillis, std::int64_t timestamp, std::int64_t records)
 {
     constexpr std::int64_t kEarlySeconds = 5 * 60;

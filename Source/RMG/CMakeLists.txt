@@ -149,6 +149,7 @@ if (NETPLAY)
         UserInterface/Dialog/Kaillera/PlaybackTimeline.cpp
         UserInterface/Dialog/Kaillera/ReplayBuildQueue.cpp
         UserInterface/Dialog/Kaillera/ReplayMatches.cpp
+        UserInterface/Dialog/Kaillera/MatchKrec.cpp
         UserInterface/Dialog/Kaillera/ReplayMatchScanner.cpp
         UserInterface/Dialog/Kaillera/KailleraServerBrowserDialog.cpp
         UserInterface/Dialog/Kaillera/KailleraOptionsDialog.cpp

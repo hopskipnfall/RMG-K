@@ -126,6 +126,7 @@
 #include <RMG-Core/SpeedFactor.hpp>
 #include <RMG-Core/Screenshot.hpp>
 #include <RMG-Core/Emulation.hpp>
+#include <RMG-Core/Replay/KrecConversion.hpp>
 #include <RMG-Core/RollbackNetcode.hpp>
 #include <RMG-Core/rmgk_gekko.hpp>
 #include <RMG-Core/SaveState.hpp>
@@ -5687,6 +5688,8 @@ void MainWindow::on_Kaillera_GameStarted(QString gameName, int playerNum, int to
     // matched by MD5 in the lobby; a name can also match another build.
     QString romFile = (this->ui_SpectateActive && !this->ui_SpectateRomFile.isEmpty())
         ? this->ui_SpectateRomFile
+        : CoreIsKailleraPlaybackMode() && !this->ui_PlaybackRomFile.isEmpty()
+        ? this->ui_PlaybackRomFile
         : this->findRomByName(gameName);
     if (romFile.isEmpty())
     {
@@ -6485,6 +6488,19 @@ void MainWindow::showLagReportOverlay(bool wholeMatch)
 QString MainWindow::ResolveKailleraRomByName(QString gameName)
 {
     return this->findRomByName(gameName);
+}
+
+QString MainWindow::FindRomByRecordableName(const std::string& name)
+{
+    const QMap<QString, CoreRomSettings> romData = this->ui_Widget_RomBrowser->GetModelData();
+    for (auto it = romData.begin(); it != romData.end(); ++it)
+    {
+        if (!name.empty() && CoreGetRecordableRomName(it.value().MD5) == name && QFileInfo(it.key()).isFile())
+        {
+            return it.key();
+        }
+    }
+    return QString();
 }
 #endif // NETPLAY
 
