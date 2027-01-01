@@ -159,6 +159,8 @@ private:
     // whether what's playing (or restarting) is a match's file
     bool playingMatchFile() const;
     bool isMatchStarting() const;
+    // whether a game is still open, closing ones included: none can start yet
+    bool isGameOpen() const;
     // the file Play would play the selected match from, empty when it wouldn't
     QString selectedMatchFile() const;
     QTreeWidgetItem* itemForMatch(const QString& path) const;

@@ -6492,6 +6492,11 @@ QString MainWindow::ResolveKailleraRomByName(QString gameName)
     return this->findRomByName(gameName);
 }
 
+bool MainWindow::IsGameOpen(void) const
+{
+    return this->emulationThread != nullptr && this->emulationThread->isRunning();
+}
+
 QString MainWindow::FindRomByRecordableName(const std::string& name)
 {
     const QMap<QString, CoreRomSettings> romData = this->ui_Widget_RomBrowser->GetModelData();

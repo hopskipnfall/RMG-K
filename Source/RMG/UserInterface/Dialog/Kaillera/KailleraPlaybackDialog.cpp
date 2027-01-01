@@ -874,6 +874,12 @@ bool KailleraPlaybackDialog::isMatchStarting() const
     return playingMatchFile() && (m_restartSeekTarget >= 0 || CoreIsMatchStarting());
 }
 
+bool KailleraPlaybackDialog::isGameOpen() const
+{
+    const auto* main = qobject_cast<const UserInterface::MainWindow*>(parentWidget());
+    return emulationAlive() || (main != nullptr && main->IsGameOpen());
+}
+
 int KailleraPlaybackDialog::timelineBase() const
 {
     return playingMatchFile() ? m_matchSource->first : 0;
@@ -1114,23 +1120,29 @@ void KailleraPlaybackDialog::onPlaybackTimer()
 
     takeMatchResults();
 
+    // while a match waits for the last game to close, an error is that game's
     const std::string matchError = CoreTakeMatchPlaybackError();
-    if (!matchError.empty() && playingMatchFile())
+    if (!matchError.empty() && playingMatchFile() && m_restartSeekTarget < 0)
     {
         matchFailed(QString::fromStdString(matchError));
         return;
     }
 
     // A jump back replays from the start once the old session is gone.
-    if (m_restartSeekTarget >= 0 && !m_playbackWasActive && !n02::isPlaybackActive() &&
-        !emulationAlive())
+    const bool waiting = m_restartSeekTarget >= 0 && !m_playbackWasActive && !n02::isPlaybackActive();
+    if (waiting && emulationAlive())
+    {
+        // again, for a game that was still starting when it was told to
+        CoreStopEmulation();
+    }
+    else if (waiting && !isGameOpen())
     {
         const int target = m_restartSeekTarget;
         m_restartSeekTarget = -1;
         startPlayback(m_activeRecordingPath);
         if (m_playbackWasActive)
         {
-            m_seekTarget = target;
+            m_seekTarget = std::min(target, std::max(0, m_playbackTotal - 1));
         }
         else
         {
@@ -2737,6 +2749,7 @@ void KailleraPlaybackDialog::playRecording(const QString& filename, int start, i
 {
     const bool restarting = m_restartSeekTarget >= 0;
     const bool playing = m_playbackWasActive || n02::isPlaybackActive();
+    const bool closing = !playing && isGameOpen();
     const bool match = length >= 0;
 
     if (playing && !restarting && filename == m_activeRecordingPath)
@@ -2753,7 +2766,7 @@ void KailleraPlaybackDialog::playRecording(const QString& filename, int start, i
             updatePlaybackControls();
         }
     }
-    else if (playing || restarting)
+    else if (playing || restarting || closing)
     {
         // onPlaybackTimer starts it once the old game is gone
         if (!restarting)
@@ -2865,10 +2878,11 @@ void KailleraPlaybackDialog::playMatchFile(const QTreeWidgetItem* item)
 
     const bool restarting = m_restartSeekTarget >= 0;
     const bool playing = m_playbackWasActive || n02::isPlaybackActive();
+    const bool closing = !playing && isGameOpen();
     const QString path = source.path;
     const int first = source.first;
     const int end = source.end;
-    if (playing && !restarting)
+    if ((playing || closing) && !restarting)
     {
         stopPlayback(true);
     }
@@ -2878,7 +2892,7 @@ void KailleraPlaybackDialog::playMatchFile(const QTreeWidgetItem* item)
     m_seekPause = false;
     m_seekFrom = first;
     m_matchStop = -1;
-    if (playing || restarting)
+    if (playing || restarting || closing)
     {
         // onPlaybackTimer starts it once the old game is gone
         m_activeRecordingPath = path;
@@ -3018,13 +3032,20 @@ void KailleraPlaybackDialog::seekTo(int record)
             onPlaybackPlay();
             if (playingMatchFile() && target > 0)
             {
-                m_seekTarget = std::min(m_matchSource->first + target, m_matchSource->end - 1);
+                // where it waits for the last game to close, that start's
+                (m_restartSeekTarget >= 0 ? m_restartSeekTarget : m_seekTarget) =
+                    std::min(m_matchSource->first + target, m_matchSource->end - 1);
             }
             return;
         }
         // or the selected recording, then seek
         const QString selected = getSelectedRecordingPath();
         if (selected.isEmpty()) return;
+        if (isGameOpen())
+        {
+            playRecording(selected, target, -1);
+            return;
+        }
         m_seekTarget = -1;
         m_seekPause = false;
         m_matchStop = -1;

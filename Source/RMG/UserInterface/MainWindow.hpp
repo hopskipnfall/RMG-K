@@ -83,6 +83,8 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     QString FindRomByRecordableName(const std::string& name);
     // the ROM the next recording playback starts, rather than one found by name
     void SetPlaybackRomFile(const QString& file) { this->ui_PlaybackRomFile = file; }
+    // whether a game is running, or still starting or closing
+    bool IsGameOpen(void) const;
     // Makes this a live replay viewer window (--stream-viewer): it plays the
     // one stream the main window sends down the named pipe, with a window
     // stripped to watching. Call before Init.
