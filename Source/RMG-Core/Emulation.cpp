@@ -572,13 +572,20 @@ static void fail_match_start(const std::string& reason)
     CoreStopEmulation();
 }
 
+// Whether nothing would play the match: the Replays window was closed, or the
+// playback it was staged with was stopped or replaced. The start is then left
+// for the end of the run to finish, so no other playback's records are taken.
+static bool match_start_abandoned(void)
+{
+    return !CoreIsKailleraPlaybackMode() || !n02::isPlaybackActive() ||
+        n02::playbackSerial() != s_MatchStartSerial;
+}
+
 // once per frame while the match starts
 static void match_start_frame(void)
 {
-    // the Replays window was closed, so nothing would play the match
-    if (!CoreIsKailleraPlaybackMode())
+    if (match_start_abandoned())
     {
-        finish_match_start();
         CoreStopEmulation();
         return;
     }
@@ -608,6 +615,11 @@ static void match_start_frame(void)
 // inputs that get to the battle, false once the playback's records take over.
 static bool match_start_poll(uint32_t (&inputs)[MAX_PLAYERS])
 {
+    if (match_start_abandoned())
+    {
+        CoreStopEmulation();
+        return true; // with no input
+    }
     const auto poll = s_MatchStart->OnPoll();
     if (poll.tapeRecord)
     {
@@ -2301,6 +2313,10 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
         // for the Replays window to say, or to play the recording instead
         std::lock_guard<std::mutex> lock(s_MatchMutex);
         s_MatchError = CoreGetError();
+        if (s_MatchError.empty())
+        {
+            s_MatchError = "The match couldn't be started";
+        }
     }
     // not a later start's
     s_MatchStarting.compare_exchange_strong(serial, 0);

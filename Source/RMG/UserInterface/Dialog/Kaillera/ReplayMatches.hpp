@@ -193,6 +193,7 @@ struct RecordingInfo
     // everyone who played in it, empty when it names nobody
     std::vector<std::string> players;
     std::set<std::string> sessionFolders; // of the matches found in it by their inputs
+    bool unrecordable = false; // its ROM is at hand, and no match is recorded from it
 };
 
 // A name as a .krec keeps it: 31 bytes at most, with no character cut short.

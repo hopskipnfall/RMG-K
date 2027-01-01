@@ -399,6 +399,8 @@ void TestPlacedByTimeRules()
                 {Recorded(At(22, 0), 10, {"Alice", "Bob", "Dan"})}) == 0);
     // a recording that names nobody takes anyone
     CHECK(place(Entry("a", At(22, 5), "1", "", "Alice", "Dan"), {Recorded(At(22, 0), 10, {})}) == 0);
+    // nor is a port with no name
+    CHECK(place(Entry("a", At(22, 5), "1", "", "Alice", ""), two) == 0);
     // CPUs are nobody
     ReplayEntry cpu = Entry("a", At(22, 5), "1");
     cpu.match = MakeMatch({{"Alice", 1}, {"", 0, -1, true}});
@@ -407,6 +409,11 @@ void TestPlacedByTimeRules()
     // another game, unless the recording's isn't known
     CHECK(place(Entry("a", At(22, 5), "1"), {Recorded(At(22, 0), 10, {"Alice", "Bob"}, "remix")}) == -1);
     CHECK(place(Entry("a", At(22, 5), "1"), {Recorded(At(22, 0), 10, {"Alice", "Bob"}, "")}) == 0);
+    // and never in one of a ROM that no match is recorded from
+    RecordingInfo other = Recorded(At(22, 0), 10, {"Alice", "Bob"}, "");
+    other.unrecordable = true;
+    CHECK(place(Entry("a", At(22, 5), "1"), {other}) == -1);
+    CHECK(PlaceByTime({Entry("a", At(22, 5), "1", "s")}, {other}) == std::vector<int>{-1});
 
     // names longer than the 31 bytes a .krec keeps, cut between characters
     const std::string longName(40, 'x');

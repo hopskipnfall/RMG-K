@@ -314,7 +314,8 @@ std::vector<int> PlaceByTime(const std::vector<ReplayEntry>& files, const std::v
     const auto played = [&](const ReplayEntry& file, std::size_t r) {
         return players[r].empty() ||
             std::all_of(file.match.ports.begin(), file.match.ports.end(), [&](const Port& port) {
-                return port.slot != Port::Slot::Human || players[r].count(KrecName(port.name)) != 0;
+                return port.slot != Port::Slot::Human || port.name.empty() ||
+                    players[r].count(KrecName(port.name)) != 0;
             });
     };
     // of the recordings that fit, the one that started last before the match,
@@ -325,7 +326,8 @@ std::vector<int> PlaceByTime(const std::vector<ReplayEntry>& files, const std::v
         for (std::size_t r = 0; r < recordings.size(); r++)
         {
             const RecordingInfo& recording = recordings[r];
-            if (!IsInTimeSpan(file.recordedAt, recording.timestamp, recording.records) ||
+            if (recording.unrecordable ||
+                !IsInTimeSpan(file.recordedAt, recording.timestamp, recording.records) ||
                 (!recording.game.empty() && recording.game != file.game) || !fits(r))
             {
                 continue;

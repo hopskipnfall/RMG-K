@@ -32,6 +32,7 @@ public:
         qint64 timestamp = 0; // its header's, in seconds
         qint64 records = 0;   // input records
         QString game;         // the ROM's name as .rmgr files give it, empty when not known
+        bool unrecordable = false; // see ReplayMatches::RecordingInfo
     };
 
     struct Result

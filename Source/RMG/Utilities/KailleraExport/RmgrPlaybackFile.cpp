@@ -17,6 +17,9 @@ namespace KailleraExport
 namespace
 {
 
+// as high as the setting and the core go
+constexpr int kMaxCountPerOpDenomPot = 31;
+
 static std::uint8_t byteValue(const QJsonObject& object, const char* name)
 {
     return static_cast<std::uint8_t>(object.value(name).toInt());
@@ -129,11 +132,33 @@ bool ReadRmgrPlaybackFile(const std::filesystem::path& path, RmgrPlaybackFile& f
         error = "Couldn't read the replay";
         return false;
     }
-    const QJsonObject json = QJsonDocument::fromJson(result).object();
+    QJsonParseError parsed;
+    const QJsonObject json = QJsonDocument::fromJson(result, &parsed).object();
     rmgk_replays_string_free(result);
+    if (parsed.error != QJsonParseError::NoError || json.isEmpty())
+    {
+        error = "Couldn't read the replay";
+        return false;
+    }
     if (json.contains("error"))
     {
         error = "Can't play this replay: " + json.value("error").toString().toStdString();
+        return false;
+    }
+
+    // 4 ports of 8 hex digits a record
+    const qint64 records = json.value("records").toInteger(-1);
+    const QString tape = json.value("tape").toString();
+    if (records < 0 || tape.size() != records * 32 || hexBytes(json.value("tape")).size() != records * 16)
+    {
+        error = "Can't play this replay: its inputs are damaged";
+        return false;
+    }
+    const QJsonObject session = json.value("session").toObject();
+    const qint64 denomPot = session.value("countPerOpDenomPot").toInteger();
+    if (denomPot < 0 || denomPot > kMaxCountPerOpDenomPot)
+    {
+        error = "Can't play this replay: its overclocking factor is out of range";
         return false;
     }
 
@@ -159,12 +184,11 @@ bool ReadRmgrPlaybackFile(const std::filesystem::path& path, RmgrPlaybackFile& f
         }
     }
 
-    const QJsonObject session = json.value("session").toObject();
     file.romSettings.SaveType = static_cast<uint16_t>(session.value("saveType").toInt());
     file.romSettings.DisableExtraMem = !session.value("expansionPak").toBool();
     file.romSettings.CountPerOp = session.value("countPerOp").toInt();
     file.romSettings.SiDMADuration = session.value("siDmaDuration").toInt();
-    file.countPerOpDenomPot = session.value("countPerOpDenomPot").toInt();
+    file.countPerOpDenomPot = static_cast<int>(denomPot);
 
     for (const QJsonValue& value : json.value("saveData").toArray())
     {

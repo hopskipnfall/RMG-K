@@ -1590,10 +1590,12 @@ void KailleraPlaybackDialog::startMatchScan()
         updateBuildAction(item);
         const QString game = item->data(0, kRomNameRole).toString();
         resolveRom(game);
+        // a name only where the ROM was read, empty when it isn't recordable
+        const QString name = m_recordableNames.value(game);
         recordings.append({recordsDir.absoluteFilePath(item->text(ColumnFile)),
                            item->data(ColumnDate, kTimestampRole).toLongLong(),
                            item->data(ColumnDuration, Qt::UserRole).toLongLong(),
-                           m_recordableNames.value(game)});
+                           name, name.isEmpty() && m_recordableNames.contains(game)});
     }
     m_matchScanner.start(recordings,
                          QDir(QString::fromStdU16String(CoreGetDefaultReplayDirectory().u16string())).absolutePath(),
@@ -2938,6 +2940,7 @@ void KailleraPlaybackDialog::startPlayback(const QString& path)
     }
     else
     {
+        m_playbackNote.clear();
         QMessageBox::warning(this, tr("Replays"), tr("Failed to load recording: %1").arg(QFileInfo(path).fileName()));
     }
 }
@@ -3564,10 +3567,11 @@ void KailleraPlaybackDialog::onPlaybackStepForward()
 {
     if (!n02::isPlaybackActive() || m_stepping) return;
 
+    // no frame advance on the way to the match, which would show the menus:
     // as pressing Pause does there
-    if (isMatchStarting() && !m_isPaused)
+    if (isMatchStarting())
     {
-        if (!m_seekPause) onPlaybackPause();
+        if (!m_isPaused && !m_seekPause) onPlaybackPause();
         return;
     }
 
@@ -4064,9 +4068,11 @@ void KailleraPlaybackDialog::resolveRom(const QString& game)
     std::string name;
     if (CoreGetCachedRomHeaderAndSettings(std::filesystem::path(found.toStdU16String()), nullptr, nullptr, nullptr,
                                           &settings))
+    {
         name = CoreGetRecordableRomName(settings.MD5);
+        m_recordableNames.insert(game, QString::fromStdString(name));
+    }
     m_buildRoms.insert(game, name.empty() ? QStringLiteral("") : found);
-    m_recordableNames.insert(game, QString::fromStdString(name));
 }
 
 void KailleraPlaybackDialog::buildReplays(QTreeWidgetItem* session)

@@ -676,6 +676,7 @@ void ReplayMatchScanner::start(const QVector<Recording>& recordings, const QStri
             now.info.timestamp = recording.timestamp;
             now.info.records = recording.records;
             now.info.game = recording.game.toStdString();
+            now.info.unrecordable = recording.unrecordable;
             for (const QJsonValue& player : entry.value("players").toArray())
             {
                 now.info.players.push_back(player.toString().toStdString());

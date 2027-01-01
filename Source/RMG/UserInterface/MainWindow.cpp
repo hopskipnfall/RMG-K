@@ -5686,10 +5686,12 @@ void MainWindow::on_Kaillera_GameStarted(QString gameName, int playerNum, int to
 
     // Find ROM file by game name. A live replay already has the exact ROM,
     // matched by MD5 in the lobby; a name can also match another build.
+    // A match file's ROM is for the one start it was set for.
+    const QString playbackRomFile = std::exchange(this->ui_PlaybackRomFile, {});
     QString romFile = (this->ui_SpectateActive && !this->ui_SpectateRomFile.isEmpty())
         ? this->ui_SpectateRomFile
-        : CoreIsKailleraPlaybackMode() && !this->ui_PlaybackRomFile.isEmpty()
-        ? this->ui_PlaybackRomFile
+        : !this->ui_SpectateActive && CoreIsKailleraPlaybackMode() && !playbackRomFile.isEmpty()
+        ? playbackRomFile
         : this->findRomByName(gameName);
     if (romFile.isEmpty())
     {
