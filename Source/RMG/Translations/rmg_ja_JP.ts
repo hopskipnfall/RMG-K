@@ -7385,8 +7385,8 @@ When off, challenges and invites appear only in history. In-game chat stays visi
             <translation>  —  移動中 (%1%)</translation>
         </message>
         <message>
-            <source>Jumping back to %1...</source>
-            <translation>%1 に戻っています...</translation>
+            <source>Jumping to %1...</source>
+            <translation>%1 へ移動中...</translation>
         </message>
         <message>
             <source>Failed to load recording: %1</source>

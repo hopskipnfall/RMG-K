@@ -118,6 +118,13 @@ static QString getKailleraRecordsDirectory()
     return QString::fromStdString(CoreGetKailleraRecordsDirectory());
 }
 
+// As the user's system writes dates: a pattern of our own would put the parts
+// in the wrong order in some languages.
+static QString dateText(const QDateTime& when)
+{
+    return QLocale().toString(when, QLocale::ShortFormat);
+}
+
 // The Replays window is drawn in the main window's design language: the
 // lobby's tokens, fonts and buttons, in the application's light or dark.
 static const LobbyTheme::Tokens& playbackTokens()
@@ -1126,7 +1133,7 @@ void KailleraPlaybackDialog::onPlaybackTimer()
     }
     else if (m_frameLabel && m_restartSeekTarget >= 0)
     {
-        m_frameLabel->setText(tr("Jumping back to %1...").arg(PlaybackTimeText(m_restartSeekTarget)));
+        m_frameLabel->setText(tr("Jumping to %1...").arg(PlaybackTimeText(m_restartSeekTarget)));
     }
     else if (m_frameLabel)
     {
@@ -1273,7 +1280,7 @@ void KailleraPlaybackDialog::populatePlaybackList()
         }
         if (!recorded.isValid())
             recorded = QDateTime::fromSecsSinceEpoch(timestamp);
-        const QString dateStr = QLocale().toString(recorded, tr("MMM d, yyyy  HH:mm"));
+        const QString dateStr = dateText(recorded);
 
         // Column 1: Players
         QString playersStr;
@@ -1552,8 +1559,7 @@ void KailleraPlaybackDialog::takeMatchResults()
         item->setData(0, kLooseRole, true);
         item->setData(0, kPathRole, session.folder);
         item->setData(0, Qt::UserRole, session.timestamp);
-        item->setText(ColumnDate, QLocale().toString(QDateTime::fromSecsSinceEpoch(session.timestamp),
-                                                     tr("MMM d, yyyy  HH:mm")));
+        item->setText(ColumnDate, dateText(QDateTime::fromSecsSinceEpoch(session.timestamp)));
         item->setText(ColumnPlayers, QStringLiteral("?"));
         item->setText(ColumnGame, session.game);
         setMatches(item, session.matches);
@@ -1596,7 +1602,7 @@ void KailleraPlaybackDialog::takeMatchResults()
             {
                 item->setData(0, kLooseRole, true);
                 item->setData(0, Qt::UserRole, info.lastModified().toSecsSinceEpoch());
-                item->setText(ColumnDate, QLocale().toString(info.lastModified(), tr("MMM d, yyyy  HH:mm")));
+                item->setText(ColumnDate, dateText(info.lastModified()));
                 item->setText(ColumnPlayers, info.fileName());
                 m_playbackList->addTopLevelItem(item);
             }
@@ -2505,7 +2511,10 @@ void KailleraPlaybackDialog::startExportProcess(const QString& recordingPath,
 void KailleraPlaybackDialog::onPlaybackPlay()
 {
     if (!m_playbackList) return;
-    if (n02::isPlaybackActive() || m_restartSeekTarget >= 0) return;
+    const bool restarting = m_restartSeekTarget >= 0;
+    const bool playing = m_playbackWasActive || n02::isPlaybackActive();
+    // the game is still starting: it can't be stopped cleanly yet
+    if (playing && !restarting && !emulationAlive()) return;
 
     const QString filename = getSelectedRecordingPath();
     if (filename.isEmpty()) return;
@@ -2521,13 +2530,45 @@ void KailleraPlaybackDialog::onPlaybackPlay()
     const int start = match ? item->data(ColumnDate, kStartRole).toInt() : 0;
     const int length = match ? item->data(ColumnDate, kLengthRole).toInt() : 0;
 
-    m_seekTarget = -1;
-    m_seekPause = false;
-    m_matchStop = -1;
-    startPlayback(filename);
-    if (match && m_playbackWasActive)
+    if (playing && !restarting && filename == m_activeRecordingPath)
     {
+        // another match of what's playing, which plays on even when paused
+        finishSeek();
+        m_matchStop = -1;
         seekTo(start);
+        m_seekPause = false;
+        if (m_isPaused || CoreIsEmulationPaused())
+        {
+            CoreResumeEmulation();
+            m_isPaused = false;
+            updatePlaybackControls();
+        }
+    }
+    else if (playing || restarting)
+    {
+        // onPlaybackTimer starts it once the old game is gone
+        if (!restarting)
+            stopPlayback(true);
+        m_activeRecordingPath = filename;
+        m_restartSeekTarget = start;
+        m_seekFrom = 0;
+        m_seekPause = false;
+        m_matchStop = -1;
+        updatePlaybackControls();
+        refreshBookmarks();
+    }
+    else
+    {
+        m_seekTarget = -1;
+        m_seekPause = false;
+        m_matchStop = -1;
+        startPlayback(filename);
+        if (!m_playbackWasActive) return;
+        if (match)
+            seekTo(start);
+    }
+    if (match)
+    {
         m_matchStart = start;
         m_matchStop = start + length + kMatchTailRecords;
     }
@@ -3591,6 +3632,8 @@ void KailleraPlaybackDialog::updateBuildAction(QTreeWidgetItem* session)
             }
             else if (job.state == ReplayBuildQueue::Canceled)
                 label = tr("Canceled");
+            else if (session->childCount())
+                action.clear(); // it has its replays
         }
     }
     session->setData(0, kBuildLabelRole, label);

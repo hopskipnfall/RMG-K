@@ -435,10 +435,9 @@ bool PlaybackList::onBuild(const QPoint& pos) const
 void PlaybackList::contextMenuEvent(QContextMenuEvent* event)
 {
     auto* item = event->reason() == QContextMenuEvent::Keyboard ? currentItem() : itemAt(event->pos());
-    if (!item)
+    if (!item || item->parent()) // building is for a whole recording
         return;
-    auto* session = item->parent() ? item->parent() : item;
-    const QString action = session->data(0, kBuildActionRole).toString();
+    const QString action = item->data(0, kBuildActionRole).toString();
     if (action.isEmpty())
         return;
     setCurrentItem(item);
@@ -446,7 +445,7 @@ void PlaybackList::contextMenuEvent(QContextMenuEvent* event)
     auto* build = menu.addAction(action);
     const QPoint at = event->reason() == QContextMenuEvent::Keyboard
         ? viewport()->mapToGlobal(visualItemRect(item).center()) : event->globalPos();
-    const QPersistentModelIndex target(indexFromItem(session));
+    const QPersistentModelIndex target(indexFromItem(item));
     if (menu.exec(at) == build && target.isValid() && target.data(kBuildActionRole).toString() == action)
         emit buildRequested(itemFromIndex(target));
 }
