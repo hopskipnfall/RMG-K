@@ -534,15 +534,6 @@ static bool s_MatchStartSkipping = false; // rendering, where the plugin can
 static bool s_MatchStartLimiter = true;   // to restore
 static unsigned int s_MatchStartSerial = 0;
 
-static void stop_match_start_skipping(void)
-{
-    if (s_MatchStartSkipping)
-    {
-        CorePluginsSetGfxSkipRendering(false);
-        s_MatchStartSkipping = false;
-    }
-}
-
 static void finish_match_start(void)
 {
     if (!s_MatchStart)
@@ -551,7 +542,11 @@ static void finish_match_start(void)
     }
     if (s_MatchStartHidden)
     {
-        stop_match_start_skipping();
+        if (s_MatchStartSkipping)
+        {
+            CorePluginsSetGfxSkipRendering(false);
+            s_MatchStartSkipping = false;
+        }
         CoreSetFrameOutput(CoreFrameOutput_All);
         CoreSetSpeedLimiterState(s_MatchStartLimiter);
         s_MatchStartHidden = false;
@@ -603,11 +598,6 @@ static void match_start_frame(void)
     if (s_MatchStart->Failed())
     {
         fail_match_start(s_MatchStart->Failure());
-    }
-    else if (s_MatchStart->BattleReached())
-    {
-        // drawing again ahead of the first frame shown
-        stop_match_start_skipping();
     }
 }
 
