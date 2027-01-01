@@ -12,6 +12,11 @@ CORE_EXPORT bool CoreCanRecordRomMatches(const std::string& md5)
     return rmgk::replay::LookupSupportedRomGoodNameByMd5(md5).has_value();
 }
 
+CORE_EXPORT std::string CoreGetRecordableRomName(const std::string& md5)
+{
+    return std::string(rmgk::replay::LookupSupportedRomGoodNameByMd5(md5).value_or(""));
+}
+
 CORE_EXPORT bool CoreHookKrecConversion(void* coreLibraryHandle)
 {
     const auto handle = static_cast<m64p_dynlib_handle>(coreLibraryHandle);

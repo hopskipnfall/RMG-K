@@ -2,12 +2,14 @@
 //! `rmgr` library, and where their matches are in a `.krec` recording.
 
 mod locate;
+mod playback;
 mod summary;
 
 use std::ffi::{c_char, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub use locate::{Krec, Link};
+pub use playback::playback_json;
 pub use summary::{begins_with, error_json, header_json, input_sequences, summarize};
 
 /// A panic must not unwind into C++: it gives `None` instead.
@@ -48,6 +50,14 @@ pub unsafe extern "C" fn rmgk_replays_summary(data: *const u8, len: usize) -> *m
         Ok(replay) => serde_json::to_value(summarize(&replay)).ok(),
         Err(error) => Some(error_json(&error)),
     }))
+}
+
+/// # Safety
+/// `data` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rmgk_replays_playback(data: *const u8, len: usize) -> *mut c_char {
+    let data = bytes(data, len);
+    to_c(guard(|| Some(playback_json(data))))
 }
 
 /// 1 when every human player's inputs in the `.rmgr` file `shorter` are those

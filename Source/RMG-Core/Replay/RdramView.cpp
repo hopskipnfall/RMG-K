@@ -33,6 +33,18 @@ CORE_EXPORT RdramView CoreGetRdramView(void) noexcept
     return RdramView(static_cast<const std::uint32_t*>(dram), rdramSize);
 }
 
+CORE_EXPORT RdramWriter CoreGetRdramWriter(void) noexcept
+{
+    const RdramView view = CoreGetRdramView();
+    if (!view.IsValid())
+    {
+        return RdramWriter();
+    }
+
+    void* dram = m64p::Core.DebugMemGetPointer(M64P_DBG_PTR_RDRAM);
+    return RdramWriter(static_cast<std::uint32_t*>(dram), view.ByteSize());
+}
+
 CORE_EXPORT RdramView CoreGetRdramViewAfterStop(std::size_t byteSize) noexcept
 {
     if (byteSize == 0 || !m64p::Core.IsHooked() || m64p::Core.DebugMemGetPointer == nullptr)

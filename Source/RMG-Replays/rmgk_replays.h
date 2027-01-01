@@ -35,6 +35,28 @@ char* rmgk_replays_header(const uint8_t* data, size_t len);
  * left (0 when out), null when the file doesn't say. */
 char* rmgk_replays_summary(const uint8_t* data, size_t len);
 
+/* What it takes to play the match from this file alone:
+ * {"replayability", "reasons": [..], "goodName", "recordedAt", "aborted",
+ *  "settings": {"stage", "gameType", "timeLimit", "stockSetting",
+ *               "handicapMode", "teamAttack", "teams", "damageRatio",
+ *               "itemFrequency", "itemToggles": 16 hex digits, "sceneSeed",
+ *               "sceneFrameCounter"},
+ *  "ports": [4 x {"slot": 0 human, 1 CPU, 2 empty, "name", "character",
+ *                 "costume", "team", "teamColor", "handicap", "cpuLevel"}],
+ *  "remix": null | {"toggles": [..], "cssMenu": [..], "modeGlobals": [..]},
+ *  "session": {"countPerOp", "countPerOpDenomPot", "siDmaDuration",
+ *              "expansionPak", "saveType", "saveSource", "randomizeInterrupt"},
+ *  "cheats": [{"index", "address", "value"}],
+ *  "saveData": [{"kind", "data": hex, in the cartridge's byte order}],
+ *  "romPatches": [{"kind", "fixNumber", "hash": hex, "id", "param"}],
+ *  "countdown": records before frame 0,
+ *  "anchor": the first countdown record with a fighter in the stage,
+ *  "records", "tape": per record, 4 ports of 8 hex digits
+ *                     (buttons << 16 | stickX << 8 | stickY)}
+ * The tape holds the countdown, then each frame followed by its pause frames.
+ * {"error": why} for a file that can't be played. */
+char* rmgk_replays_playback(const uint8_t* data, size_t len);
+
 /* 1 when every human player's inputs in the .rmgr file `shorter` are those
  * `longer` starts with, over its whole length, and hold enough presses to mean
  * something: then they are of one match. */

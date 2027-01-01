@@ -43,6 +43,11 @@ add_dependencies(RMG RMG_replay_matches)
 
 target_compile_definitions(RMG PRIVATE RMGK_HAVE_REPLAY_MATCHES)
 target_include_directories(RMG PRIVATE "${REPLAY_MATCHES_DIR}")
+# playing a match from its .rmgr needs the library to read it
+target_sources(RMG PRIVATE
+    Utilities/KailleraExport/RmgrPlaybackFile.cpp
+    Utilities/KailleraExport/RmgrPlaybackExport.cpp
+)
 
 # The library and what Rust's standard library needs, also for the tests
 add_library(RMG_replay_matches_link INTERFACE)

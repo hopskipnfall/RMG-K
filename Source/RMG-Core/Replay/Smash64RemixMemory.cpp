@@ -4,9 +4,6 @@ namespace rmgk::replay::smash64
 {
 namespace
 {
-// The same in every supported Smash Remix version (docs/RMGR_SPEC.md §5.1).
-constexpr std::uint32_t kAddrGlobalFrameCounter = 0x8003CB30u;
-
 // Toggles.block_head_table[0..4]: block_remix, block_gameplay, block_music, block_stage, block_pokemon.
 constexpr std::size_t kBlockHeadCount = 5u;
 constexpr std::uint32_t kMenuEntryType = 0x00u;
@@ -210,49 +207,10 @@ bool IsValidAlignedMenuNode(const RdramView& rdram, std::uint32_t ptr) noexcept
            rdram.TranslateAddress(ptr).has_value() &&
            rdram.TranslateAddress(ptr + kMenuEntryEndByte).has_value();
 }
-} // namespace
-
-std::optional<bool> ReadSaltyRunbackActive(const RdramView& rdram, RomVariant variant) noexcept
-{
-    const RemixLayout* layout = LayoutFor(variant);
-    if (layout == nullptr) { return std::nullopt; }
-    const auto v = rdram.ReadU32(layout->modeGlobalsTail[kTailSaltyRunback]);
-    return v ? std::optional<bool>{*v != 0u} : std::nullopt;
-}
-
-std::optional<std::uint32_t> ReadGlobalFrameCounter(
-    const RdramView& rdram, RomVariant variant) noexcept
-{
-    if (!IsRemix(variant)) { return std::nullopt; }
-    return rdram.ReadU32(kAddrGlobalFrameCounter);
-}
-
-std::optional<std::uint32_t> ReadExtendedItemToggles(
-    const RdramView& rdram, RomVariant variant) noexcept
-{
-    const RemixLayout* layout = LayoutFor(variant);
-    if (layout == nullptr) { return std::nullopt; }
-    return ReadIfPresent(rdram, layout->extendedItemToggles);
-}
-
-std::optional<std::array<std::uint8_t, kLegacyRemixToggleCount>> ReadLegacyRemixToggles(
-    const RdramView& rdram, RomVariant variant) noexcept
-{
-    const RemixLayout* layout = LayoutFor(variant);
-    if (layout == nullptr) { return std::nullopt; }
-
-    std::array<std::uint8_t, kLegacyRemixToggleCount> out{};
-    for (std::size_t i = 0; i < layout->legacyToggles.size(); ++i)
-    {
-        const auto v = ReadIfPresent(rdram, layout->legacyToggles[i]);
-        if (!v) { return std::nullopt; }
-        out[i] = static_cast<std::uint8_t>(*v);
-    }
-    return out;
-}
-
-ToggleWalkResult ReadRemixTogglesList(
-    const RdramView& rdram, RomVariant variant, std::span<std::uint32_t> out) noexcept
+// Walks Toggles.block_head_table[0..4] and stores pick(node, value) for each setting.
+template <typename Pick>
+ToggleWalkResult WalkRemixToggles(
+    const RdramView& rdram, RomVariant variant, std::span<std::uint32_t> out, Pick pick) noexcept
 {
     const RemixLayout* layout = LayoutFor(variant);
     if (layout == nullptr)
@@ -297,12 +255,109 @@ ToggleWalkResult ReadRemixTogglesList(
                 {
                     return {0u, ToggleWalkStatus::BufferTooSmall, listIdx};
                 }
-                out[written++] = *val;
+                out[written++] = pick(node, *val);
             }
             node = *next;
         }
     }
     return {written, ToggleWalkStatus::Ok, 0u};
+}
+} // namespace
+
+std::optional<bool> ReadSaltyRunbackActive(const RdramView& rdram, RomVariant variant) noexcept
+{
+    const RemixLayout* layout = LayoutFor(variant);
+    if (layout == nullptr) { return std::nullopt; }
+    const auto v = rdram.ReadU32(layout->modeGlobalsTail[kTailSaltyRunback]);
+    return v ? std::optional<bool>{*v != 0u} : std::nullopt;
+}
+
+std::optional<std::uint32_t> ReadGlobalFrameCounter(
+    const RdramView& rdram, RomVariant variant) noexcept
+{
+    if (!IsRemix(variant)) { return std::nullopt; }
+    return rdram.ReadU32(kRemixFrameCounterAddress);
+}
+
+std::optional<std::uint32_t> ReadExtendedItemToggles(
+    const RdramView& rdram, RomVariant variant) noexcept
+{
+    const RemixLayout* layout = LayoutFor(variant);
+    if (layout == nullptr) { return std::nullopt; }
+    return ReadIfPresent(rdram, layout->extendedItemToggles);
+}
+
+std::optional<std::array<std::uint8_t, kLegacyRemixToggleCount>> ReadLegacyRemixToggles(
+    const RdramView& rdram, RomVariant variant) noexcept
+{
+    const RemixLayout* layout = LayoutFor(variant);
+    if (layout == nullptr) { return std::nullopt; }
+
+    std::array<std::uint8_t, kLegacyRemixToggleCount> out{};
+    for (std::size_t i = 0; i < layout->legacyToggles.size(); ++i)
+    {
+        const auto v = ReadIfPresent(rdram, layout->legacyToggles[i]);
+        if (!v) { return std::nullopt; }
+        out[i] = static_cast<std::uint8_t>(*v);
+    }
+    return out;
+}
+
+ToggleWalkResult ReadRemixTogglesList(
+    const RdramView& rdram, RomVariant variant, std::span<std::uint32_t> out) noexcept
+{
+    return WalkRemixToggles(rdram, variant, out,
+        [](std::uint32_t, std::uint32_t value) noexcept { return value; });
+}
+
+ToggleWalkResult ReadRemixToggleAddresses(
+    const RdramView& rdram, RomVariant variant, std::span<std::uint32_t> out) noexcept
+{
+    return WalkRemixToggles(rdram, variant, out,
+        [](std::uint32_t node, std::uint32_t) noexcept { return node + kMenuEntryValue; });
+}
+
+std::optional<std::array<std::uint32_t, kRemixCssPanelElementCount>> RemixCssPanelAddresses(
+    RomVariant variant) noexcept
+{
+    const RemixLayout* layout = LayoutFor(variant);
+    if (layout == nullptr) { return std::nullopt; }
+
+    std::array<std::uint32_t, kRemixCssPanelElementCount> out{};
+    for (std::size_t i = 0; i < out.size(); ++i)
+    {
+        out[i] = layout->cssPanels[i / 4u] + static_cast<std::uint32_t>(i % 4u) * 4u;
+    }
+    return out;
+}
+
+std::optional<std::array<RemixGlobal, kRemixModeGlobalCount>> RemixModeGlobalAddresses(
+    RomVariant variant) noexcept
+{
+    const RemixLayout* layout = LayoutFor(variant);
+    if (layout == nullptr) { return std::nullopt; }
+
+    std::array<RemixGlobal, kRemixModeGlobalCount> out{};
+    for (std::size_t i = 0; i < layout->modeGlobalsHead.size(); ++i)
+    {
+        out[i] = {layout->modeGlobalsHead[i], 4u};
+    }
+    for (std::uint32_t port = 0; port < 4u; ++port)
+    {
+        out[6u + port] = {layout->stockModeCount + port, 1u};
+        out[10u + port] = {layout->stockModePrevCount + port, 1u};
+    }
+    for (std::size_t i = 0; i < layout->modeGlobalsTail.size(); ++i)
+    {
+        out[14u + i] = {layout->modeGlobalsTail[i], 4u};
+    }
+    return out;
+}
+
+std::uint32_t RemixExtendedItemTogglesAddress(RomVariant variant) noexcept
+{
+    const RemixLayout* layout = LayoutFor(variant);
+    return layout ? layout->extendedItemToggles : 0u;
 }
 
 std::optional<std::array<std::uint32_t, kRemixCssPanelElementCount>> ReadRemixCssPanelSettings(

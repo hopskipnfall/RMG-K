@@ -31,6 +31,9 @@ bool IsPifReplayFinished(void);
 // frames can't tell: many games read them in every second frame only, and
 // loading screens may not read them at all.
 bool HasPifReplayStalled(void);
+// Takes each frame's 4 inputs (buttons << 16 | stickX << 8 | stickY) from
+// source instead of the krec's records; call after InitializePifReplay.
+void SetPifReplayInputSource(void (*source)(uint32_t inputs[4]));
 void PifReplayCallback(struct pif* pifState);
 
 } // namespace KailleraExport

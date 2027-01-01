@@ -4,6 +4,8 @@
 
 namespace rmgk::replay::smash64
 {
+using namespace layout;
+
 namespace
 {
 // Ten global addresses that shift between NA-layout and JP-layout builds; all
@@ -45,34 +47,6 @@ constexpr std::uint32_t kSyControllerStride = 0x0Au;
 constexpr std::uint32_t kSyControllerButtonHold = 0x00u;
 constexpr std::uint32_t kSyControllerStickX = 0x08u;
 constexpr std::uint32_t kSyControllerStickY = 0x09u;
-
-// SCBattleState offsets (docs/RMGR_SPEC.md §5.1).
-constexpr std::uint32_t kMiStageId = 0x01u;
-constexpr std::uint32_t kMiTeamsEnabled = 0x02u;
-constexpr std::uint32_t kMiGameType = 0x03u;
-constexpr std::uint32_t kMiTimeLimit = 0x06u;
-constexpr std::uint32_t kMiStockCount = 0x07u;
-constexpr std::uint32_t kMiHandicapMode = 0x08u;
-constexpr std::uint32_t kMiTeamAttack = 0x09u;
-constexpr std::uint32_t kMiDamageRatio = 0x0Bu;
-constexpr std::uint32_t kMiItemToggles = 0x0Cu;
-constexpr std::uint32_t kMiGameStatus = 0x11u;
-constexpr std::uint32_t kMiItemFrequency = 0x1Cu;
-constexpr std::uint32_t kMiPortBase = 0x20u;
-constexpr std::uint32_t kMiPortStride = 0x74u;
-
-// Per-port SCPlayerData offsets (docs/RMGR_SPEC.md §5.1, §5.2).
-constexpr std::uint32_t kPortCpuLevel = 0x00u;
-constexpr std::uint32_t kPortHandicap = 0x01u;
-constexpr std::uint32_t kPortSlotType = 0x02u;
-constexpr std::uint32_t kPortCharacterId = 0x03u;
-constexpr std::uint32_t kPortTeam = 0x05u;       // SCPlayerData.player (team in teams, port in FFA)
-constexpr std::uint32_t kPortCostumeId = 0x06u;
-constexpr std::uint32_t kPortTeamColor = 0x08u;  // SCPlayerData.color (+0x07 is duplicate-teammate shade)
-constexpr std::uint32_t kPortStocksRemaining = 0x0Bu;
-constexpr std::uint32_t kPortComboDamage = 0x50u;
-constexpr std::uint32_t kPortComboHitCount = 0x54u;
-constexpr std::uint32_t kPortPlayerObject = 0x58u;
 
 // GObj, DObj, and FTStruct offsets (docs/RMGR_SPEC.md §5.2, §5.3).
 constexpr std::uint32_t kGObjNext = 0x04u;
@@ -175,6 +149,12 @@ std::optional<std::uint8_t> ReadCurrentScreen(const RdramView& rdram, RomVariant
 {
     const RegionAddrs* addrs = AddrsFor(variant);
     return addrs ? rdram.ReadU8(addrs->currentScreen) : std::nullopt;
+}
+
+std::optional<std::uint32_t> RngSeedAddress(RomVariant variant) noexcept
+{
+    const RegionAddrs* addrs = AddrsFor(variant);
+    return addrs ? std::optional<std::uint32_t>{addrs->rngSeed} : std::nullopt;
 }
 
 std::optional<std::int32_t> ReadRngSeed(const RdramView& rdram, RomVariant variant) noexcept

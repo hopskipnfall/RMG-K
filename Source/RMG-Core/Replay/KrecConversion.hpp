@@ -47,6 +47,9 @@ struct CoreKrecConversionResult
 // Whether matches of the ROM with this MD5, as the core gives it, can be recorded.
 bool CoreCanRecordRomMatches(const std::string& md5);
 
+// That ROM's name as .rmgr files give it, or empty when matches of it can't be recorded.
+std::string CoreGetRecordableRomName(const std::string& md5);
+
 // Points RMG-Core at the export's core, before its plugins are attached, so that the recorder
 // reads the game running there.
 bool CoreHookKrecConversion(void* coreLibraryHandle);

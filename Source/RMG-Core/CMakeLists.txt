@@ -83,6 +83,7 @@ set(RMG_CORE_SOURCES
     Replay/RollbackRecorder.cpp
     Replay/ReplaySession.cpp
     Replay/KrecConversion.cpp
+    Replay/MatchPlayback.cpp
 )
 
 if (NETPLAY)

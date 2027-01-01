@@ -37,6 +37,7 @@ static std::vector<unsigned char>* s_JoinState = nullptr;
 static bool s_JoinStateLoading = false; // queued in the core
 static bool s_JoinStateFailed = false;
 static void (*s_StateLoadedCallback)(void) = nullptr;
+static void (*s_InputSource)(uint32_t inputs[4]) = nullptr;
 
 static constexpr int kMaxFramesWithoutInput = 3600;
 static constexpr int kMaxFramesAfterLastInput = 120;
@@ -55,12 +56,18 @@ void InitializePifReplay(const KrecData* krecData)
     s_JoinStateLoading = false;
     s_JoinStateFailed = false;
     s_StateLoadedCallback = nullptr;
+    s_InputSource = nullptr;
 }
 
 void SetPifReplayJoinState(EmulatorProxy::CoreDoCommandFn doCommand, std::vector<unsigned char>* state)
 {
     s_DoCommand = doCommand;
     s_JoinState = (state != nullptr && !state->empty()) ? state : nullptr;
+}
+
+void SetPifReplayInputSource(void (*source)(uint32_t inputs[4]))
+{
+    s_InputSource = source;
 }
 
 void PifReplayStateLoaded(bool loaded)
@@ -179,7 +186,14 @@ void PifReplayCallback(struct pif* pifState)
         const int bytesPerFrame = numPlayers * 4;
         const int offset = s_InputFrameIndex * bytesPerFrame;
 
-        if (offset + bytesPerFrame <= static_cast<int>(s_KrecData->inputData.size()))
+        if (s_InputSource != nullptr)
+        {
+            s_CachedNumPlayers = numPlayers;
+            s_InputSource(s_CachedInput);
+            s_InputFrameIndex++;
+            s_FramesSinceInput = 0;
+        }
+        else if (offset + bytesPerFrame <= static_cast<int>(s_KrecData->inputData.size()))
         {
             s_CachedNumPlayers = numPlayers;
             for (int i = 0; i < numPlayers; ++i)

@@ -294,7 +294,7 @@ public:
     bool init(const EmulatorConfig& config);
     bool openRom(const std::filesystem::path& romPath);
     bool attachPlugins();
-    void applyDeterministicSettings();
+    void applyDeterministicSettings(int countPerOpDenomPot = 0);
     // Starts the game from the save its match did, in memory only. Each
     // buffer is EEPROM, SRAM, FlashRAM in turn; empty starts that one blank.
     bool setSaveData(const std::vector<std::vector<uint8_t>>& kinds);

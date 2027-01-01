@@ -454,7 +454,7 @@ bool EmulatorProxy::attachPlugins()
     return true;
 }
 
-void EmulatorProxy::applyDeterministicSettings()
+void EmulatorProxy::applyDeterministicSettings(int countPerOpDenomPot)
 {
     m64p_handle section = nullptr;
     if (m_ConfigOpenSection("Core", &section) == M64ERR_SUCCESS)
@@ -467,7 +467,7 @@ void EmulatorProxy::applyDeterministicSettings()
 
         value = 0;
         m_ConfigSetParameter(section, "CountPerOp", M64TYPE_INT, &value);
-        m_ConfigSetParameter(section, "CountPerOpDenomPot", M64TYPE_INT, &value);
+        m_ConfigSetParameter(section, "CountPerOpDenomPot", M64TYPE_INT, &countPerOpDenomPot);
 
         value = -1;
         m_ConfigSetParameter(section, "SiDmaDuration", M64TYPE_INT, &value);

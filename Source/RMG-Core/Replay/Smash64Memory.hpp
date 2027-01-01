@@ -1,7 +1,7 @@
 #ifndef CORE_REPLAY_SMASH64MEMORY_HPP
 #define CORE_REPLAY_SMASH64MEMORY_HPP
 
-#include "Replay/RdramView.hpp"
+#include "RdramView.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +37,42 @@ constexpr std::uint8_t kVsBattleScreenId = 0x16;
 
 // Upper bound on items + weapons collected in one frame (32 per GObj list x 2 lists).
 constexpr std::size_t kMaxItemObjects = 64;
+
+// SCBattleState and its SCPlayerData slots, as read and (for playback) written.
+namespace layout
+{
+// SCBattleState offsets (docs/RMGR_SPEC.md §5.1).
+inline constexpr std::uint32_t kMiStageId = 0x01u;
+inline constexpr std::uint32_t kMiTeamsEnabled = 0x02u;
+inline constexpr std::uint32_t kMiGameType = 0x03u;
+inline constexpr std::uint32_t kMiHumanCount = 0x04u;
+inline constexpr std::uint32_t kMiCpuCount = 0x05u;
+inline constexpr std::uint32_t kMiTimeLimit = 0x06u;
+inline constexpr std::uint32_t kMiStockCount = 0x07u;
+inline constexpr std::uint32_t kMiHandicapMode = 0x08u;
+inline constexpr std::uint32_t kMiTeamAttack = 0x09u;
+inline constexpr std::uint32_t kMiDamageRatio = 0x0Bu;
+inline constexpr std::uint32_t kMiItemToggles = 0x0Cu;
+inline constexpr std::uint32_t kMiGameStatus = 0x11u;
+inline constexpr std::uint32_t kMiItemFrequency = 0x1Cu;
+inline constexpr std::uint32_t kMiPortBase = 0x20u;
+inline constexpr std::uint32_t kMiPortStride = 0x74u;
+
+// Per-port SCPlayerData offsets (docs/RMGR_SPEC.md §5.1, §5.2).
+inline constexpr std::uint32_t kPortCpuLevel = 0x00u;
+inline constexpr std::uint32_t kPortHandicap = 0x01u;
+inline constexpr std::uint32_t kPortSlotType = 0x02u;
+inline constexpr std::uint32_t kPortCharacterId = 0x03u;
+inline constexpr std::uint32_t kPortTeamId = 0x04u;
+inline constexpr std::uint32_t kPortTeam = 0x05u;       // SCPlayerData.player (team in teams, port in FFA)
+inline constexpr std::uint32_t kPortCostumeId = 0x06u;
+inline constexpr std::uint32_t kPortTeamColor = 0x08u;  // SCPlayerData.color (+0x07 is duplicate-teammate shade)
+inline constexpr std::uint32_t kPortTag = 0x0Au;
+inline constexpr std::uint32_t kPortStocksRemaining = 0x0Bu;
+inline constexpr std::uint32_t kPortComboDamage = 0x50u;
+inline constexpr std::uint32_t kPortComboHitCount = 0x54u;
+inline constexpr std::uint32_t kPortPlayerObject = 0x58u;
+} // namespace layout
 
 // Top-level SCBattleState fields read from *gSCManagerBattleState (docs/RMGR_SPEC.md §5.1).
 struct MatchInfo
@@ -139,6 +175,9 @@ RomVariant ResolveRomVariant(std::string_view goodName) noexcept;
 
 // Reads gSCManagerSceneData.scene_curr, or nullopt if variant is Unknown or read fails.
 std::optional<std::uint8_t> ReadCurrentScreen(const RdramView& rdram, RomVariant variant) noexcept;
+
+// Address of sSYUtilsRandomSeed, or nullopt if variant is Unknown.
+std::optional<std::uint32_t> RngSeedAddress(RomVariant variant) noexcept;
 
 // Reads live sSYUtilsRandomSeed (§5.1, §5.6), or nullopt if variant is Unknown or read fails.
 std::optional<std::int32_t> ReadRngSeed(const RdramView& rdram, RomVariant variant) noexcept;

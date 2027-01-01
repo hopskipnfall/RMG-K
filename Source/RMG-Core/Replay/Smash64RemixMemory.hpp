@@ -28,6 +28,16 @@ constexpr std::size_t kRemixCssPanelElementCount = 76;
 // 22 scalar Remix mode/match globals (docs/RMGR_SPEC.md §5.8, kind 2).
 constexpr std::size_t kRemixModeGlobalCount = 22;
 
+// Global.frame_counter, the same in every supported version (docs/RMGR_SPEC.md §5.1).
+constexpr std::uint32_t kRemixFrameCounterAddress = 0x8003CB30u;
+
+// Where a kind 2 global lives; address 0 when the version doesn't have it.
+struct RemixGlobal
+{
+    std::uint32_t address = 0;
+    std::uint8_t bytes = 4; // 1 for the StockMode tables
+};
+
 enum class ToggleWalkStatus : std::uint8_t
 {
     Ok,
@@ -72,6 +82,19 @@ std::optional<std::array<std::uint8_t, kLegacyRemixToggleCount>> ReadLegacyRemix
 // reports NodeLimitExceeded). On any non-Ok status, count is 0.
 ToggleWalkResult ReadRemixTogglesList(
     const RdramView& rdram, RomVariant variant, std::span<std::uint32_t> out) noexcept;
+
+// The same walk, giving where each of those values is, for match playback to write them.
+ToggleWalkResult ReadRemixToggleAddresses(
+    const RdramView& rdram, RomVariant variant, std::span<std::uint32_t> out) noexcept;
+
+// Where the kind 1 and kind 2 values are, in their wire order, or nullopt if variant is not Remix.
+std::optional<std::array<std::uint32_t, kRemixCssPanelElementCount>> RemixCssPanelAddresses(
+    RomVariant variant) noexcept;
+std::optional<std::array<RemixGlobal, kRemixModeGlobalCount>> RemixModeGlobalAddresses(
+    RomVariant variant) noexcept;
+
+// Item.EXTENDED_ENABLED_BITMASK, or 0 when the variant doesn't have it.
+std::uint32_t RemixExtendedItemTogglesAddress(RomVariant variant) noexcept;
 
 // Reads the 19 VS CSS debug menu per-port u32[4] override arrays in item-major order (§5.8, kind 1).
 // Returns nullopt if variant is not Remix or any address is out of range.

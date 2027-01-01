@@ -199,6 +199,7 @@ if (NETPLAY)
         Utilities/KailleraExport/KrecMp4Export.cpp
         Utilities/KailleraExport/MatchVideo.cpp
         Utilities/KailleraExport/KrecRmgrExport.cpp
+        Utilities/KailleraExport/RmgrRecording.cpp
         Utilities/KailleraExport/EmulatorProxy.cpp
         Utilities/KailleraExport/PifReplay.cpp
         Utilities/KailleraExport/FrameCapture.cpp
@@ -223,6 +224,9 @@ else()
 endif()
 
 set_target_properties(RMG PROPERTIES OUTPUT_NAME "RMG-K")
+
+# the replay headers shared with RMG-Core need C++20, as the rest of it does
+target_compile_features(RMG PRIVATE cxx_std_20)
 
 target_link_libraries(RMG 
     RMG-Core

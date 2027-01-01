@@ -154,9 +154,62 @@ class RdramView
     std::size_t byteSize_ = 0;
 };
 
+// Bounds-checked writer over the same words, for match playback. Same lifetime
+// and threading rules as RdramView.
+class RdramWriter
+{
+  public:
+    RdramWriter() noexcept = default;
+
+    RdramWriter(std::uint32_t* words, std::size_t byteSize) noexcept
+        : view_(words, byteSize), words_(words)
+    {
+    }
+
+    const RdramView& View() const noexcept
+    {
+        return this->view_;
+    }
+
+    // Writes one byte at a KSEG0/KSEG1 RDRAM address; false when out of bounds.
+    bool WriteU8(std::uint32_t address, std::uint8_t value) const noexcept
+    {
+        const auto offset = this->view_.TranslateAddress(address);
+        if (!offset.has_value())
+        {
+            return false;
+        }
+
+        const unsigned shift = static_cast<unsigned>((3u - (*offset & 3u)) * 8u);
+        std::uint32_t& word = this->words_[*offset >> 2];
+        word = (word & ~(0xFFu << shift)) | (static_cast<std::uint32_t>(value) << shift);
+        return true;
+    }
+
+    // Writes a 4-byte-aligned word; false when unaligned or out of bounds.
+    bool WriteU32(std::uint32_t address, std::uint32_t value) const noexcept
+    {
+        const auto offset = this->view_.TranslateAddress(address);
+        if (!offset.has_value() || (*offset & 3u) != 0 || *offset + 4u > this->view_.ByteSize())
+        {
+            return false;
+        }
+
+        this->words_[*offset >> 2] = value;
+        return true;
+    }
+
+  private:
+    RdramView view_;
+    std::uint32_t* words_ = nullptr;
+};
+
 // Returns a live view of emulated N64 RDRAM, or an invalid view when emulation is stopped.
 // Must be called on the emulation thread and never cached across frames or threads.
 RdramView CoreGetRdramView(void) noexcept;
+
+// The live RDRAM for writing, empty when emulation is stopped.
+RdramWriter CoreGetRdramWriter(void) noexcept;
 
 // Returns a view of RDRAM after emulation has returned from its run loop, when
 // CoreGetRdramView() is already empty. The core keeps RDRAM mapped and unchanged until it

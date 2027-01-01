@@ -14,6 +14,9 @@
 #if defined(NETPLAY)
 #include <Utilities/KailleraExport/KrecMp4Export.hpp>
 #include <Utilities/KailleraExport/KrecRmgrExport.hpp>
+#if defined(RMGK_HAVE_REPLAY_MATCHES)
+#include <Utilities/KailleraExport/RmgrPlaybackExport.hpp>
+#endif
 #include <UserInterface/StreamViewer/StreamViewerProtocol.hpp>
 #endif
 
@@ -353,6 +356,7 @@ int main(int argc, char **argv)
     QCommandLineOption exportOutputOption("export-output", "Internal replay export mode: output MP4 file", "path");
     QCommandLineOption exportRmgrOption("export-rmgr", "Internal replay export mode: folder for .rmgr files, instead of an MP4", "path");
     QCommandLineOption exportRmgrSkipOption("export-rmgr-skip", "Internal replay export mode: input record of a match that already has a .rmgr (can be repeated)", "record");
+    QCommandLineOption exportPlayRmgrOption("export-play-rmgr", "Internal replay export mode: .rmgr file whose match is played and recorded again", "path");
     QCommandLineOption exportFfmpegOption("export-ffmpeg", "Internal replay export mode: FFmpeg executable", "path");
     QCommandLineOption exportWidthOption("export-width", "Internal replay export mode: render width", "pixels");
     QCommandLineOption exportHeightOption("export-height", "Internal replay export mode: render height", "pixels");
@@ -366,6 +370,7 @@ int main(int argc, char **argv)
     exportOutputOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportRmgrOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportRmgrSkipOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    exportPlayRmgrOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportFfmpegOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportWidthOption.setFlags(QCommandLineOption::HiddenFromHelp);
     exportHeightOption.setFlags(QCommandLineOption::HiddenFromHelp);
@@ -402,6 +407,7 @@ int main(int argc, char **argv)
     parser.addOption(exportOutputOption);
     parser.addOption(exportRmgrOption);
     parser.addOption(exportRmgrSkipOption);
+    parser.addOption(exportPlayRmgrOption);
     parser.addOption(exportFfmpegOption);
     parser.addOption(exportWidthOption);
     parser.addOption(exportHeightOption);
@@ -453,6 +459,17 @@ int main(int argc, char **argv)
         }
     }
 #endif
+
+    if (parser.isSet(exportPlayRmgrOption))
+    {
+#if defined(NETPLAY) && defined(RMGK_HAVE_REPLAY_MATCHES)
+        CoreClearInheritedEnhancedFrameBuffer();
+        return KailleraExport::RunRmgrPlaybackFromCommandLine(parser);
+#else
+        std::cerr << "Playing .rmgr files is supported only when built with netplay and match replays" << std::endl;
+        return 1;
+#endif
+    }
 
     if (parser.isSet(exportKrecOption))
     {

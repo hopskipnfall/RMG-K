@@ -103,6 +103,14 @@ rmgk_add_replay_test(test_smash64_remix_memory
         ${RP}/Smash64RemixMemory.cpp
 )
 
+rmgk_add_replay_test(test_smash64_match_playback
+    SOURCES
+        Replay/test_smash64_match_playback.cpp
+        ${RP}/MatchPlayback.cpp
+        ${RP}/Smash64Memory.cpp
+        ${RP}/Smash64RemixMemory.cpp
+)
+
 rmgk_add_replay_test(test_smash64_format
     SOURCES
         Replay/test_smash64_format.cpp
