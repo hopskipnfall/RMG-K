@@ -866,7 +866,8 @@ const QTreeWidgetItem* KailleraPlaybackDialog::shownMatch() const
     {
         const QTreeWidgetItem* item = recording->child(i);
         const int start = item->data(ColumnDate, kStartRole).toInt();
-        if (item->data(ColumnDate, kEntryRole).toInt() > 0 && record >= start &&
+        if (item->data(ColumnDate, kEntryRole).toInt() > 0 && item->data(ColumnDate, kStartRole).isValid() &&
+            record >= start &&
             record < start + item->data(ColumnDate, kLengthRole).toInt())
         {
             return item;
@@ -994,10 +995,14 @@ void KailleraPlaybackDialog::updateListState()
     m_btnShowFile->setText(hasFile ? tr("Show File") : tr("Open Folder"));
     m_btnShowFile->setToolTip(hasFile ? plainToolTip(entry->data(0, kPathRole).toString()) : QString());
     m_btnPlay->setText(match ? tr("Play Match") : tr("Play Entire Session"));
-    const bool playable = entry && !loose && !entry->data(0, kUnreadableRole).toBool();
-    m_btnPlay->setEnabled(playable);
-    m_btnPlay->setToolTip(loose ? tr("This version requires a session recording (.krec) for playback.") : QString());
-    m_btnExport->setEnabled(playable && !m_exportProcess);
+    const bool recorded = entry && !loose && !entry->data(0, kUnreadableRole).toBool();
+    const QString problem = recorded ? entry->data(0, kPlayProblemRole).toString() : QString();
+    // a match is exported from the recording, so it needs its position there
+    const bool unplaced = recorded && entry->parent() && !entry->data(0, kStartRole).isValid();
+    m_btnPlay->setEnabled(recorded && problem.isEmpty());
+    m_btnPlay->setToolTip(loose ? tr("This version requires a session recording (.krec) for playback.") : problem);
+    m_btnExport->setEnabled(recorded && !unplaced && !m_exportProcess);
+    m_btnExport->setToolTip(unplaced ? tr("This match couldn't be found in the recording.") : QString());
 
     const QString path = session ? session->data(0, kPathRole).toString() : QString();
     const auto state = m_replayExports->status(path).state;
@@ -1203,6 +1208,7 @@ void KailleraPlaybackDialog::populatePlaybackList()
     m_matchScanner.cancel();
     m_matchStarts.clear();
     m_buildRoms.clear();
+    m_recordableNames.clear();
     m_playbackList->setSortingEnabled(false);
     m_playbackList->clear();
 
@@ -1490,9 +1496,12 @@ void KailleraPlaybackDialog::startMatchScan()
             continue;
         item->setData(0, kScanningRole, true);
         updateBuildAction(item);
+        const QString game = item->data(0, kRomNameRole).toString();
+        resolveRom(game);
         recordings.append({recordsDir.absoluteFilePath(item->text(ColumnFile)),
                            item->data(ColumnDate, kTimestampRole).toLongLong(),
-                           item->data(ColumnDuration, Qt::UserRole).toLongLong()});
+                           item->data(ColumnDuration, Qt::UserRole).toLongLong(),
+                           m_recordableNames.value(game)});
     }
     m_matchScanner.start(recordings,
                          QDir(QString::fromStdU16String(CoreGetDefaultReplayDirectory().u16string())).absolutePath(),
@@ -1543,7 +1552,8 @@ void KailleraPlaybackDialog::takeMatchResults()
         QList<qint64> starts;
         for (const ReplayMatches::Match& match : result.matches)
         {
-            starts.append(match.start);
+            if (match.located)
+                starts.append(match.start);
         }
         m_matchStarts.insert(result.path, starts);
         (*row)->setData(0, kScanningRole, false);
@@ -1634,8 +1644,9 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
     QString key;
     for (const ReplayMatches::Match& match : matches)
     {
-        key += QStringLiteral("%1:%2:%3:%4:%5:%6;").arg(QString::fromStdString(match.path))
-            .arg(match.start).arg(match.size).arg(int(match.rating)).arg(int(match.desync)).arg(match.desyncFrame);
+        key += QStringLiteral("%1:%2:%3:%4:%5:%6:%7;").arg(QString::fromStdString(match.path))
+            .arg(match.start).arg(match.size).arg(int(match.rating)).arg(int(match.desync)).arg(match.desyncFrame)
+            .arg(int(match.located));
         for (const auto& copy : match.copies)
             key += QStringLiteral("%1:%2;").arg(QString::fromStdString(copy.path)).arg(copy.size);
     }
@@ -1700,8 +1711,12 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         auto* item = new PlaybackItem();
         const int number = static_cast<int>(i) + 1;
         item->setData(ColumnDate, kEntryRole, number);
-        item->setData(ColumnDate, kStartRole, static_cast<qint64>(match.start));
-        item->setData(ColumnDate, kLengthRole, static_cast<qint64>(match.length));
+        // one with no position in the recording has neither
+        if (match.located)
+        {
+            item->setData(ColumnDate, kStartRole, static_cast<qint64>(match.start));
+            item->setData(ColumnDate, kLengthRole, static_cast<qint64>(match.length));
+        }
         item->setText(ColumnDate, tr("Match %1").arg(number));
 
         // Keep a compact matchup for the transport and the full lineup for the list.
@@ -1767,6 +1782,13 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
             reasons.prepend(match.desyncFrame < 0 ? tr("Playback may differ from the original game.")
                 : tr("Playback may differ from the original game from about %1.").arg(PlaybackTimeText(match.desyncFrame)));
         }
+        if (!recording->data(0, kLooseRole).toBool())
+        {
+            const QString problem = playProblem(match);
+            item->setData(0, kPlayProblemRole, problem);
+            if (!problem.isEmpty())
+                reasons.prepend(problem);
+        }
         item->setData(0, kReasonRole, reasons.join(QLatin1Char(' ')));
         item->setText(ColumnDuration, playbackDurationText(match.length));
         item->setText(ColumnSize, playbackSizeText(static_cast<qint64>(match.size)));
@@ -1780,6 +1802,11 @@ void KailleraPlaybackDialog::setMatches(QTreeWidgetItem* recording,
         item->updateDescription();
         recording->addChild(item);
     }
+}
+
+QString KailleraPlaybackDialog::playProblem(const ReplayMatches::Match& match)
+{
+    return match.located ? QString() : tr("This match couldn't be found in the recording.");
 }
 
 QList<qint64> KailleraPlaybackDialog::matchStarts(const QString& krecPath) const
@@ -1917,6 +1944,16 @@ bool KailleraPlaybackDialog::promptForExportSettings(const QString& defaultOutpu
     };
     connect(scope, &QButtonGroup::idClicked, &dialog, updateScope);
     updateScope();
+
+    if (settings.leftOut)
+    {
+        auto* note = new QLabel(settings.leftOut == 1
+            ? tr("1 match couldn't be found in the recording and isn't exported on its own.")
+            : tr("%1 matches couldn't be found in the recording and aren't exported on their own.").arg(settings.leftOut),
+            &dialog);
+        note->setWordWrap(true);
+        body->addWidget(note);
+    }
 
     QPushButton* browseButton = makePlaybackButton(tr("Browse..."), LobbyButton::Kind::Secondary,
                                                    QStringLiteral(":/icons/white/svg/folder-open-line.svg"), &dialog);
@@ -2526,6 +2563,8 @@ void KailleraPlaybackDialog::onPlaybackPlay()
 
     // a match's entry: its recording, from where the match starts
     const QTreeWidgetItem* item = selectedPlaybackItem(m_playbackList);
+    if (!item->data(0, kPlayProblemRole).toString().isEmpty())
+        return;
     const bool match = item->data(ColumnDate, kEntryRole).toInt() > 0;
     const int start = match ? item->data(ColumnDate, kStartRole).toInt() : 0;
     const int length = match ? item->data(ColumnDate, kLengthRole).toInt() : 0;
@@ -3533,12 +3572,24 @@ void KailleraPlaybackDialog::onPlaybackExport()
         const auto append = [&](const QTreeWidgetItem* match) {
             if (match->data(0, kUnreadableRole).toBool())
                 return;
+            if (!match->data(0, kStartRole).isValid())
+            {
+                exportSettings.leftOut++;
+                return;
+            }
             const auto* session = match->parent();
             const int index = match->data(0, kEntryRole).toInt() - 1;
             const int start = match->data(0, kStartRole).toInt();
             qint64 end = std::min<qint64>(totalFrames, qint64(start) + match->data(0, kLengthRole).toInt() + kMatchTailRecords);
-            if (index + 1 < session->childCount() && !session->child(index + 1)->data(0, kUnreadableRole).toBool())
-                end = std::min(end, session->child(index + 1)->data(0, kStartRole).toLongLong());
+            // up to the next match that has a position
+            for (int next = index + 1; next < session->childCount(); ++next)
+            {
+                if (session->child(next)->data(0, kStartRole).isValid())
+                {
+                    end = std::min(end, session->child(next)->data(0, kStartRole).toLongLong());
+                    break;
+                }
+            }
             // The first match input still displays the stage selection
             // screen. Cut picture and sound together at the following read.
             const int first = end - start > 1 ? start + 1 : start;
@@ -3548,6 +3599,8 @@ void KailleraPlaybackDialog::onPlaybackExport()
         if (exportSettings.singleMatch)
         {
             append(entry);
+            if (exportSettings.matches.isEmpty())
+                return;
             defaultOutputPath.chop(4);
             defaultOutputPath += tr(" - Match %1.mp4").arg(exportSettings.matches.first().number);
         }
@@ -3591,21 +3644,7 @@ void KailleraPlaybackDialog::updateBuildAction(QTreeWidgetItem* session)
     else if (!session->data(0, kLooseRole).toBool()
              && CoreSettingsGetBoolValue(SettingsID::Replay_MatchRecordingEnabled))
     {
-        // Resolve each distinct ROM at most once per refresh. A name alone
-        // is insufficient evidence that this ROM can produce match files.
-        if (!m_buildRoms.contains(game))
-        {
-            auto* main = qobject_cast<UserInterface::MainWindow*>(parentWidget());
-            const QString found = main && !game.isEmpty() ? main->ResolveKailleraRomByName(game) : QString();
-            CoreRomSettings settings;
-            if (found.isEmpty() || !QFileInfo(found).isFile())
-                m_buildRoms.insert(game, QString());
-            else if (CoreGetCachedRomHeaderAndSettings(std::filesystem::path(found.toStdU16String()), nullptr,
-                                                       nullptr, nullptr, &settings) && CoreCanRecordRomMatches(settings.MD5))
-                m_buildRoms.insert(game, found);
-            else
-                m_buildRoms.insert(game, QStringLiteral(""));
-        }
+        resolveRom(game);
         rom = m_buildRoms.value(game);
         if (rom.isNull() && !session->childCount())
             label = tr("ROM needed: %1").arg(game);
@@ -3641,6 +3680,28 @@ void KailleraPlaybackDialog::updateBuildAction(QTreeWidgetItem* session)
     session->setData(0, kBuildReasonRole, reason);
     session->setData(0, kRomRole, rom);
     static_cast<PlaybackItem*>(session)->updateDescription();
+}
+
+void KailleraPlaybackDialog::resolveRom(const QString& game)
+{
+    // Resolve each distinct ROM at most once per refresh. A name alone
+    // is insufficient evidence that this ROM can produce match files.
+    if (m_buildRoms.contains(game))
+        return;
+    auto* main = qobject_cast<UserInterface::MainWindow*>(parentWidget());
+    const QString found = main && !game.isEmpty() ? main->ResolveKailleraRomByName(game) : QString();
+    if (found.isEmpty() || !QFileInfo(found).isFile())
+    {
+        m_buildRoms.insert(game, QString());
+        return;
+    }
+    CoreRomSettings settings;
+    std::string name;
+    if (CoreGetCachedRomHeaderAndSettings(std::filesystem::path(found.toStdU16String()), nullptr, nullptr, nullptr,
+                                          &settings))
+        name = CoreGetRecordableRomName(settings.MD5);
+    m_buildRoms.insert(game, name.empty() ? QStringLiteral("") : found);
+    m_recordableNames.insert(game, QString::fromStdString(name));
 }
 
 void KailleraPlaybackDialog::buildReplays(QTreeWidgetItem* session)

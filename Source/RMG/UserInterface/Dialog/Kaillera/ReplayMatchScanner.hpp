@@ -31,6 +31,7 @@ public:
         QString path;
         qint64 timestamp = 0; // its header's, in seconds
         qint64 records = 0;   // input records
+        QString game;         // the ROM's name as .rmgr files give it, empty when not known
     };
 
     struct Result
@@ -39,7 +40,7 @@ public:
         std::vector<ReplayMatches::Match> matches;
     };
 
-    // Matches no recording has. `start` is 0 and `length` is the file's.
+    // Matches no recording has. They aren't located, and `length` is the file's.
     struct LooseSession
     {
         QString folder;
@@ -76,8 +77,9 @@ public:
     // .rmgr files, in any layout; cachePath is where results are kept.
     void start(const QVector<Recording>& recordings, const QString& replaysDirectory, const QString& cachePath);
     void cancel();
-    // A recording comes a second time, at the end, when files of its matches
-    // turn up elsewhere: the later one has them in Match::copies, so copies
+    // A recording comes a second time, at the end, when its matches turn out
+    // to be others than first given: ones placed in it by time rather than by
+    // their inputs (Match::located is false), or with more Match::copies. Both
     // are complete once isRunning() is false.
     std::vector<Result> takeResults();
     // All of them, once, after every recording has been tried; a new start()

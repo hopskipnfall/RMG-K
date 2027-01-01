@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -65,8 +66,12 @@ struct Match
 
     std::string path; // the .rmgr file, UTF-8
     std::uint64_t size = 0;
+    // Whether its inputs were found in the recording. Without that it has no
+    // position there, and `start` means nothing.
+    bool located = true;
     std::int64_t start = 0;  // the input record its first frame read
     std::int64_t length = 0; // in records, 60 a second
+    std::uint64_t recordedAt = 0; // in milliseconds
     bool approximate = false; // never set now; the dialog still reads it
     bool aborted = false;
     int gameType = 0; // 1 time, 2 stock, 3 both
@@ -99,9 +104,11 @@ constexpr std::int64_t kSamePlaceRecords = 5;
 // timestamp (in seconds) and holds this many input records. Wide: pauses and
 // lag make a recording take longer than its records add up to.
 bool IsInTimeSpan(std::uint64_t recordedAtMillis, std::int64_t timestamp, std::int64_t records);
-// In the order played, one per match: of two files of one, the longer. The
-// other is among its copies if it starts at the same place and stage, players
-// and characters agree.
+// In the order played, by the time recorded; the located ones in the order of
+// where they start. Of those, one per match: of two files of one, the longer.
+// The other is among its copies if it starts at the same place and stage,
+// players and characters agree. Copies of matches with no position have to be
+// dropped before (DropCopies).
 void SortAndDeduplicate(std::vector<Match>& matches);
 
 // A match replay, and what tells it apart where there's no recording to place
@@ -149,11 +156,37 @@ struct ClaimedCopy
 };
 // Adds a file and its copies to a match's copies, once each.
 void AddCopy(Match& match, const Copy& copy);
-// The sessions of the matches no recording has, oldest first. `claimed` are
-// the matches recordings have: their other copies are left out, as are second
-// copies among `loose`. A session folder is one session; other files go
-// together by game and players, with short breaks. True copies of claimed
-// matches are listed in `claimedCopies`.
+// The files that are of matches of their own, oldest first. `claimed` are the
+// matches recordings have: their other copies are left out, as are second
+// copies among `loose`. True copies of claimed matches are listed in
+// `claimedCopies`.
+std::vector<ReplayEntry> DropCopies(std::vector<ReplayEntry> loose, const std::vector<ReplayEntry>& claimed,
+                                    std::vector<ClaimedCopy>* claimedCopies = nullptr,
+                                    const BeginsWith& beginsWith = {});
+
+// A recording, as far as placing a match in it by time goes.
+struct RecordingInfo
+{
+    std::int64_t timestamp = 0; // in seconds
+    std::int64_t records = 0;   // input records
+    std::string game;           // the ROM's name as .rmgr files give it, empty when not known
+    // everyone who played in it, empty when it names nobody
+    std::vector<std::string> players;
+    std::set<std::string> sessionFolders; // of the matches found in it by their inputs
+};
+
+// A name as a .krec keeps it: 31 bytes at most, with no character cut short.
+std::string KrecName(std::string name);
+// For files whose inputs no recording has, as DropCopies() leaves them: the
+// recording each was most likely played in, going by time, game and players,
+// as an index into `recordings`, or -1.
+std::vector<int> PlaceByTime(const std::vector<ReplayEntry>& files, const std::vector<RecordingInfo>& recordings);
+
+// The sessions of matches no recording has, oldest first, of files as
+// DropCopies() leaves them. A session folder is one session; other files go
+// together by game and players, with short breaks.
+std::vector<LooseSession> GroupSessions(std::vector<ReplayEntry> files);
+// DropCopies(), then GroupSessions().
 std::vector<LooseSession> GroupLooseMatches(std::vector<ReplayEntry> loose,
                                             const std::vector<ReplayEntry>& claimed,
                                             std::vector<ClaimedCopy>* claimedCopies = nullptr,

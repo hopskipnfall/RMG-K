@@ -334,6 +334,150 @@ void TestRating()
     CHECK(match.desync == Match::Desync::NotChecked && match.desyncFrame == -1);
 }
 
+// made-up times in seconds after 22:00 on the evening
+constexpr std::uint64_t At(int hours, int minutes)
+{
+    return static_cast<std::uint64_t>((hours - 22) * 3600 + minutes * 60);
+}
+
+RecordingInfo Recorded(std::uint64_t seconds, int minutes, std::vector<std::string> players,
+                       const char* game = "ssb")
+{
+    return {1800000000 + static_cast<std::int64_t>(seconds), std::int64_t(minutes) * 3600, game,
+            std::move(players), {}};
+}
+
+void TestPlacedByTimeEvening()
+{
+    // 22:04, 22:59 (23 min) and 23:22 (2 h 38 min), players taking turns in the last
+    const std::vector<RecordingInfo> recordings = {
+        Recorded(At(22, 4), 40, {"Alice", "Bob"}),
+        Recorded(At(22, 59), 23, {"Alice", "Bob"}),
+        Recorded(At(23, 22), 158, {"Alice", "Bob", "Carl"}),
+    };
+    std::vector<ReplayEntry> files;
+    const auto add = [&](std::uint64_t at, const char* first, const char* second) {
+        const std::string path = "r/" + std::to_string(files.size());
+        files.push_back(Entry(path.c_str(), at, path.c_str(), "", first, second));
+    };
+    // ten from 23:00 on, the last of them close enough to the next recording to fit it too
+    for (int i = 0; i < 10; i++)
+    {
+        add(At(23, 0) + i * 135, "Alice", "Bob");
+    }
+    add(At(23, 23), "Alice", "Bob");
+    add(At(24, 24), "Carl", "Alice");
+    add(At(24, 56), "Bob", "Carl");
+    add(At(25, 30), "Alice", "Carl");
+    const std::vector<int> placed = PlaceByTime(files, recordings);
+    CHECK(placed == (std::vector<int>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2}));
+    // the order the recordings are listed in doesn't matter
+    CHECK(PlaceByTime(files, {recordings[2], recordings[1], recordings[0]}) ==
+          (std::vector<int>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0}));
+}
+
+void TestPlacedByTimeRules()
+{
+    const std::vector<RecordingInfo> two = {Recorded(At(22, 0), 10, {"Alice", "Bob"}),
+                                            Recorded(At(23, 0), 10, {"Alice", "Bob"})};
+    const auto place = [](const ReplayEntry& file, const std::vector<RecordingInfo>& recordings) {
+        return PlaceByTime({file}, recordings)[0];
+    };
+    // adjacent recordings, the same players
+    CHECK(place(Entry("a", At(22, 5), "1"), two) == 0);
+    CHECK(place(Entry("a", At(23, 5), "1"), two) == 1);
+    // just before one starts, with nothing started earlier that fits
+    CHECK(place(Entry("a", At(22, 57), "1"), two) == 1);
+    CHECK(place(Entry("a", At(21, 50), "1"), two) == -1);
+    // none had started: the one starting soonest after
+    CHECK(place(Entry("a", At(21, 58), "1"),
+                {Recorded(At(22, 2), 10, {}), Recorded(At(22, 1), 10, {})}) == 1);
+
+    // someone who wasn't in the recording, unless they joined it later
+    CHECK(place(Entry("a", At(22, 5), "1", "", "Alice", "Dan"), two) == -1);
+    CHECK(place(Entry("a", At(22, 5), "1", "", "Alice", "Dan"),
+                {Recorded(At(22, 0), 10, {"Alice", "Bob", "Dan"})}) == 0);
+    // a recording that names nobody takes anyone
+    CHECK(place(Entry("a", At(22, 5), "1", "", "Alice", "Dan"), {Recorded(At(22, 0), 10, {})}) == 0);
+    // CPUs are nobody
+    ReplayEntry cpu = Entry("a", At(22, 5), "1");
+    cpu.match = MakeMatch({{"Alice", 1}, {"", 0, -1, true}});
+    CHECK(place(cpu, two) == 0);
+
+    // another game, unless the recording's isn't known
+    CHECK(place(Entry("a", At(22, 5), "1"), {Recorded(At(22, 0), 10, {"Alice", "Bob"}, "remix")}) == -1);
+    CHECK(place(Entry("a", At(22, 5), "1"), {Recorded(At(22, 0), 10, {"Alice", "Bob"}, "")}) == 0);
+
+    // names longer than the 31 bytes a .krec keeps, cut between characters
+    const std::string longName(40, 'x');
+    const std::string accented = std::string(30, 'y') + "\xC3\xA9" + "z";
+    CHECK(KrecName(longName) == std::string(31, 'x'));
+    CHECK(KrecName(accented) == std::string(30, 'y'));
+    CHECK(KrecName(accented.substr(0, 31)) == std::string(30, 'y'));
+    CHECK(KrecName("Zo\xC3\xA9") == "Zo\xC3\xA9");
+    CHECK(place(Entry("a", At(22, 5), "1", "", longName.c_str(), accented.c_str()),
+                {Recorded(At(22, 0), 10, {std::string(31, 'x'), std::string(30, 'y')})}) == 0);
+}
+
+void TestPlacedBySessionFolder()
+{
+    std::vector<RecordingInfo> recordings = {Recorded(At(22, 0), 30, {"Alice", "Bob"}),
+                                             Recorded(At(23, 0), 30, {"Alice", "Bob"})};
+    const auto in = [](const char* folder, std::uint64_t at, const char* second) {
+        return Entry(folder, at, "1", folder, "Alice", second);
+    };
+    // beside one placed by names
+    CHECK(PlaceByTime({in("s", At(22, 5), "Dan"), in("s", At(22, 6), "Bob")}, recordings) ==
+          (std::vector<int>{0, 0}));
+    CHECK(PlaceByTime({in("s", At(22, 5), "Dan"), in("t", At(22, 6), "Bob")}, recordings) ==
+          (std::vector<int>{-1, 0}));
+    // beside one found by its inputs
+    recordings[0].sessionFolders = {"s"};
+    CHECK(PlaceByTime({in("s", At(22, 5), "Dan")}, recordings) == std::vector<int>{0});
+    // still only within the recording's time and game
+    CHECK(PlaceByTime({in("s", At(23, 5), "Dan")}, {recordings[0]}) == std::vector<int>{-1});
+    recordings[0].game = "remix";
+    CHECK(PlaceByTime({in("s", At(22, 5), "Dan")}, recordings) == std::vector<int>{-1});
+}
+
+void TestUnlocatedOrderAndCopies()
+{
+    const auto make = [](const char* path, std::uint64_t at, std::int64_t start, bool located = true) {
+        Match match;
+        match.path = path;
+        match.recordedAt = at;
+        match.start = start;
+        match.located = located;
+        return match;
+    };
+    // by time, and none merged for having no position
+    std::vector<Match> matches = {make("d", 40, 9000), make("c", 30, 0, false), make("b", 20, 100),
+                                  make("e", 50, 0, false), make("a", 10, 0, false), make("c2", 31, 0, false)};
+    SortAndDeduplicate(matches);
+    std::string order;
+    for (const Match& match : matches)
+    {
+        order += match.path + " ";
+    }
+    CHECK(order == "a b c c2 d e ");
+
+    const auto unlocated = [](const char* path, std::uint64_t seconds, const char* inputs) {
+        ReplayEntry entry = File(path, seconds, inputs);
+        entry.match.located = false;
+        return entry;
+    };
+    // a file of a located match is left to it, and listed as its copy when certain
+    std::vector<ClaimedCopy> copies;
+    CHECK(DropCopies({unlocated("o/b", 60, "1")}, {File("r/a", 0, "1")}, &copies,
+                     Starts({{"o/b", "r/a"}, {"r/a", "o/b"}})).empty());
+    CHECK(copies.size() == 1u && copies[0].of == "r/a" && copies[0].copy.path == "o/b");
+    // two of one match with no position: one, with the other as its copy
+    const auto kept = DropCopies({unlocated("o/a", 0, "1"), unlocated("o/b", 60, "1"), unlocated("o/c", 70, "2")},
+                                 {}, nullptr, Starts({{"o/a", "o/b"}, {"o/b", "o/a"}}));
+    CHECK(kept.size() == 2u && CopiesOf(kept[0].match) == "b:7 " && kept[1].match.path == "o/c");
+    CHECK(!kept.empty() && !kept[0].match.located);
+}
+
 void TestProject64kRecording()
 {
     const auto is = [](const char* magic, std::size_t where, const char* name, const char* client = "") {
@@ -370,6 +514,10 @@ int main()
     TestRating();
     TestTrueCopies();
     TestCopiesKept();
+    TestPlacedByTimeEvening();
+    TestPlacedByTimeRules();
+    TestPlacedBySessionFolder();
+    TestUnlocatedOrderAndCopies();
     TestProject64kRecording();
     if (g_Failures != 0)
     {

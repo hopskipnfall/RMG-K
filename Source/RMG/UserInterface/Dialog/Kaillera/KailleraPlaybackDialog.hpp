@@ -93,6 +93,7 @@ private:
         bool singleMatch = false;
         bool split = false;
         bool merged = false;
+        int leftOut = 0; // matches with no position, not in `matches`
         int renderWidth = 960;
         int renderHeight = 720;
         bool includeChat = false;
@@ -143,6 +144,10 @@ private:
     // the list's row for a recording's file, null for none
     QTreeWidgetItem* itemForRecording(const QString& krecPath) const;
     void populatePlaybackList();
+    // finds a recording's ROM for its game's name, once per refresh
+    void resolveRom(const QString& game);
+    // why a recording's match can't be played, empty when it can
+    static QString playProblem(const ReplayMatches::Match& match);
     // looks for the listed recordings' match replays in the background
     void startMatchScan();
     // shows what the search has found so far
@@ -215,7 +220,10 @@ private:
     QAbstractButton* m_btnPBRefresh = nullptr;
     QPushButton* m_btnExport = nullptr;
     void updateBuildAction(QTreeWidgetItem* session);
+    // by game name: the ROM that builds its replays (null when there's none,
+    // empty when it can't), and that ROM's name as .rmgr files give it
     QHash<QString, QString> m_buildRoms;
+    QHash<QString, QString> m_recordableNames;
     ReplayBuildQueue* m_replayExports = nullptr;
     QPushButton* m_btnShowFile = nullptr;
     QLabel* m_frameLabel = nullptr;

@@ -7460,6 +7460,18 @@ When off, challenges and invites appear only in history. In-game chat stays visi
             <source>Rename...</source>
             <translation>名前を変更...</translation>
         </message>
+        <message>
+            <source>This match couldn&apos;t be found in the recording.</source>
+            <translation>この対戦は録画の中に見つかりませんでした。</translation>
+        </message>
+        <message>
+            <source>1 match couldn&apos;t be found in the recording and isn&apos;t exported on its own.</source>
+            <translation>1件の対戦は録画の中に見つからなかったため、単独では書き出されません。</translation>
+        </message>
+        <message>
+            <source>%1 matches couldn&apos;t be found in the recording and aren&apos;t exported on their own.</source>
+            <translation>%1件の対戦は録画の中に見つからなかったため、単独では書き出されません。</translation>
+        </message>
     </context>
     <context>
         <name>PlaybackTimeline</name>

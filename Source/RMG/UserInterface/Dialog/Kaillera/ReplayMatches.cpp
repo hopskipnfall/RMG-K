@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <set>
 
@@ -94,6 +95,14 @@ static bool sameCharacters(const Match& a, const Match& b)
 
 void SortAndDeduplicate(std::vector<Match>& matches)
 {
+    // without a position there's nothing to compare the others by
+    const auto rest = std::stable_partition(matches.begin(), matches.end(),
+                                            [](const Match& match) { return match.located; });
+    std::vector<Match> unlocated(std::make_move_iterator(rest), std::make_move_iterator(matches.end()));
+    matches.erase(rest, matches.end());
+    std::sort(unlocated.begin(), unlocated.end(), [](const Match& a, const Match& b) {
+        return a.recordedAt != b.recordedAt ? a.recordedAt < b.recordedAt : a.path < b.path;
+    });
     std::sort(matches.begin(), matches.end(), [](const Match& a, const Match& b) {
         return a.start != b.start ? a.start < b.start : a.path < b.path;
     });
@@ -122,7 +131,17 @@ void SortAndDeduplicate(std::vector<Match>& matches)
             takeCopies(other, match);
         }
     }
-    matches = std::move(kept);
+    matches.clear();
+    auto next = unlocated.begin();
+    for (Match& match : kept)
+    {
+        while (next != unlocated.end() && next->recordedAt < match.recordedAt)
+        {
+            matches.push_back(std::move(*next++));
+        }
+        matches.push_back(std::move(match));
+    }
+    std::move(next, unlocated.end(), std::back_inserter(matches));
 }
 
 // the players' clocks may differ
@@ -179,10 +198,8 @@ bool IsTrueCopy(const ReplayEntry& a, const ReplayEntry& b, const BeginsWith& be
     return beginsWith(longer.match.path, shorter.match.path);
 }
 
-std::vector<LooseSession> GroupLooseMatches(std::vector<ReplayEntry> loose,
-                                            const std::vector<ReplayEntry>& claimed,
-                                            std::vector<ClaimedCopy>* claimedCopies,
-                                            const BeginsWith& beginsWith)
+std::vector<ReplayEntry> DropCopies(std::vector<ReplayEntry> loose, const std::vector<ReplayEntry>& claimed,
+                                    std::vector<ClaimedCopy>* claimedCopies, const BeginsWith& beginsWith)
 {
     const auto earlier = [](const ReplayEntry& a, const ReplayEntry& b) {
         return a.recordedAt != b.recordedAt ? a.recordedAt < b.recordedAt : a.match.path < b.match.path;
@@ -239,7 +256,107 @@ std::vector<LooseSession> GroupLooseMatches(std::vector<ReplayEntry> loose,
             kept.push_back(std::move(entry));
         }
     }
+    return kept;
+}
 
+std::string KrecName(std::string name)
+{
+    constexpr std::size_t kBytes = 31;
+    if (name.size() > kBytes)
+    {
+        name.resize(kBytes);
+    }
+    // drop a character cut short: its first byte says how long it should be
+    std::size_t first = name.size();
+    while (first > 0 && (static_cast<unsigned char>(name[first - 1]) & 0xC0) == 0x80)
+    {
+        first--;
+    }
+    if (first > 0 && static_cast<unsigned char>(name[first - 1]) >= 0xC0)
+    {
+        const auto lead = static_cast<unsigned char>(name[first - 1]);
+        const std::size_t length = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+        if (name.size() - (first - 1) < length)
+        {
+            name.resize(first - 1);
+        }
+    }
+    return name;
+}
+
+std::vector<int> PlaceByTime(const std::vector<ReplayEntry>& files, const std::vector<RecordingInfo>& recordings)
+{
+    std::vector<std::set<std::string>> players, folders;
+    for (const RecordingInfo& recording : recordings)
+    {
+        std::set<std::string> names;
+        for (const std::string& name : recording.players)
+        {
+            names.insert(KrecName(name));
+        }
+        players.push_back(std::move(names));
+        folders.push_back(recording.sessionFolders);
+    }
+    const auto played = [&](const ReplayEntry& file, std::size_t r) {
+        return players[r].empty() ||
+            std::all_of(file.match.ports.begin(), file.match.ports.end(), [&](const Port& port) {
+                return port.slot != Port::Slot::Human || players[r].count(KrecName(port.name)) != 0;
+            });
+    };
+    // of the recordings that fit, the one that started last before the match,
+    // or with none the one starting soonest after it
+    const auto choose = [&](const ReplayEntry& file, const auto& fits) {
+        const auto at = static_cast<std::int64_t>(file.recordedAt / 1000);
+        int best = -1;
+        for (std::size_t r = 0; r < recordings.size(); r++)
+        {
+            const RecordingInfo& recording = recordings[r];
+            if (!IsInTimeSpan(file.recordedAt, recording.timestamp, recording.records) ||
+                (!recording.game.empty() && recording.game != file.game) || !fits(r))
+            {
+                continue;
+            }
+            const std::int64_t start = recording.timestamp;
+            const std::int64_t chosen = best < 0 ? 0 : recordings[best].timestamp;
+            if (best < 0 || (start <= at ? chosen > at || start > chosen : chosen > at && start < chosen))
+            {
+                best = static_cast<int>(r);
+            }
+        }
+        return best;
+    };
+
+    std::vector<int> placed;
+    for (const ReplayEntry& file : files)
+    {
+        const int r = choose(file, [&](std::size_t r) { return played(file, r); });
+        placed.push_back(r);
+        if (r >= 0 && !file.sessionFolder.empty())
+        {
+            folders[r].insert(file.sessionFolder);
+        }
+    }
+    // the rest of a recorder's session goes where its other matches are
+    for (std::size_t i = 0; i < files.size(); i++)
+    {
+        if (placed[i] < 0 && !files[i].sessionFolder.empty())
+        {
+            placed[i] = choose(files[i], [&](std::size_t r) { return folders[r].count(files[i].sessionFolder) != 0; });
+        }
+    }
+    return placed;
+}
+
+std::vector<LooseSession> GroupLooseMatches(std::vector<ReplayEntry> loose,
+                                            const std::vector<ReplayEntry>& claimed,
+                                            std::vector<ClaimedCopy>* claimedCopies,
+                                            const BeginsWith& beginsWith)
+{
+    return GroupSessions(DropCopies(std::move(loose), claimed, claimedCopies, beginsWith));
+}
+
+std::vector<LooseSession> GroupSessions(std::vector<ReplayEntry> files)
+{
     struct Open
     {
         std::size_t session = 0;
@@ -248,7 +365,7 @@ std::vector<LooseSession> GroupLooseMatches(std::vector<ReplayEntry> loose,
     std::vector<LooseSession> sessions;
     std::map<std::string, std::size_t> folders;
     std::map<std::pair<std::string, std::vector<std::string>>, Open> elsewhere;
-    for (ReplayEntry& entry : kept)
+    for (ReplayEntry& entry : files)
     {
         const auto begin = [&]() {
             // paths come from Qt, which separates them with /

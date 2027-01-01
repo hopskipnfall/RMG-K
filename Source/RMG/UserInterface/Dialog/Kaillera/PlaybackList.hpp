@@ -52,7 +52,8 @@ enum PlaybackRole
     kDesyncRole,
     kRomNameRole,
     kCopiesRole,
-    kUnreadableRole
+    kUnreadableRole,
+    kPlayProblemRole // why a match can't be played, empty when it can
 };
 
 class PlaybackItem final : public QTreeWidgetItem
